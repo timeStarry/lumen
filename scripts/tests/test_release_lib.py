@@ -268,7 +268,7 @@ class PackageReleaseTest(unittest.TestCase):
         with tarfile.open(updater_tar, "w:gz") as archive:
             for member_name, payload in (
                 ("Lumen.app/Contents/Info.plist", b"<plist/>"),
-                ("Lumen.app/Contents/MacOS/nebulume", b"\xcf\xfa\xed\xfe"),
+                ("Lumen.app/Contents/MacOS/lumen", b"\xcf\xfa\xed\xfe"),
                 ("Lumen.app/Contents/_CodeSignature/CodeResources", b"<plist/>"),
             ):
                 info = tarfile.TarInfo(member_name)
