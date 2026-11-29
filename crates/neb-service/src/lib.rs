@@ -302,6 +302,25 @@ pub struct QuiesceReport {
     pub timed_out: bool,
 }
 
+pub enum PreviewProtocolResponse {
+    NotModified {
+        etag: String,
+    },
+    Image {
+        etag: String,
+        image: Arc<PreviewImage>,
+    },
+}
+
+fn etag_header_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    if_none_match.is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|candidate| candidate == etag || candidate == "*")
+    })
+}
+
 impl Service {
     /// Cancels running capture-index jobs, then waits (polling every 50 ms)
     /// until they have stopped and no preview write is pending, or `timeout`.
@@ -601,6 +620,37 @@ impl Service {
             self.preview_etag_for(&asset, tier, uncropped, prefer_raw)
         })()
         .map_err(Into::into)
+    }
+
+    /// Single-pass preview protocol helper: computes the live cache key / ETag once,
+    /// honors `If-None-Match` (304), serves an already-warm memory hit directly
+    /// without re-acquiring file locks or repeating SMB stat/canonicalize calls,
+    /// and falls back to full locked rendering only on cache miss.
+    pub fn preview_response_with_mode(
+        &self,
+        id: &str,
+        tier: PreviewTier,
+        uncropped: bool,
+        prefer_raw: bool,
+        if_none_match: Option<&str>,
+    ) -> Result<PreviewProtocolResponse, CommandError> {
+        let (key, etag) = (|| -> Result<(String, String)> {
+            let asset = self.core.asset(id)?;
+            let key = self.preview_key_with_mode(&asset, tier, uncropped, prefer_raw)?;
+            let etag = Self::etag_for_key(&key);
+            Ok((key, etag))
+        })()
+        .map_err(CommandError::from)?;
+        if etag_header_matches(if_none_match, &etag) {
+            return Ok(PreviewProtocolResponse::NotModified { etag });
+        }
+        // `key` already encodes the live file mtime + size + crop (for local) or
+        // catalog/snapshot fingerprint (for remote), so an in-memory hit is guaranteed fresh.
+        if let Some(image) = self.previews.get(&key) {
+            return Ok(PreviewProtocolResponse::Image { etag, image });
+        }
+        let image = self.preview_image_with_mode(id, tier, uncropped, prefer_raw)?;
+        Ok(PreviewProtocolResponse::Image { etag, image })
     }
 
     pub fn flush_xmp_for_external(&self, id: &str) -> Result<(), CommandError> {

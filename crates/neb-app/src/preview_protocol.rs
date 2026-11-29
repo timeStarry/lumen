@@ -151,32 +151,21 @@ fn command_error(error: &CommandError) -> Response<Vec<u8>> {
     error_response(status_for(error.code), error.code, &error.message)
 }
 
-fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
-    if_none_match.is_some_and(|value| {
-        value
-            .split(',')
-            .map(str::trim)
-            .any(|candidate| candidate == etag || candidate == "*")
-    })
-}
-
-/// Checks the ETag first so a revalidation never decodes pixels.
+/// Checks the ETag first so a revalidation never decodes pixels, and serves
+/// already-rendered memory hits in a single pass without repeating stat/locks.
 pub fn respond(
     request: &PreviewRequest,
     if_none_match: Option<&str>,
     service: &Service,
 ) -> Response<Vec<u8>> {
-    let etag = match service.preview_etag_with_mode(
+    match service.preview_response_with_mode(
         &request.id,
         request.tier,
         request.uncropped,
         request.prefer_raw,
+        if_none_match,
     ) {
-        Ok(etag) => etag,
-        Err(error) => return command_error(&error),
-    };
-    if etag_matches(if_none_match, &etag) {
-        return Response::builder()
+        Ok(neb_service::PreviewProtocolResponse::NotModified { etag }) => Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, &etag)
             .header(header::CACHE_CONTROL, "no-cache")
@@ -187,33 +176,25 @@ pub fn respond(
                     "E_OPERATION",
                     "Invalid ETag",
                 )
-            });
+            }),
+        Ok(neb_service::PreviewProtocolResponse::Image { etag, image }) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::ETAG, &etag)
+            .header("X-Neb-Width", image.width)
+            .header("X-Neb-Height", image.height)
+            .header("X-Neb-Source", image.source.as_str())
+            .body(image.jpeg.clone())
+            .unwrap_or_else(|_| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "E_OPERATION",
+                    "Invalid preview response headers",
+                )
+            }),
+        Err(error) => command_error(&error),
     }
-    let image = match service.preview_image_with_mode(
-        &request.id,
-        request.tier,
-        request.uncropped,
-        request.prefer_raw,
-    ) {
-        Ok(image) => image,
-        Err(error) => return command_error(&error),
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::ETAG, &etag)
-        .header("X-Neb-Width", image.width)
-        .header("X-Neb-Height", image.height)
-        .header("X-Neb-Source", image.source.as_str())
-        .body(image.jpeg.clone())
-        .unwrap_or_else(|_| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "E_OPERATION",
-                "Invalid preview response headers",
-            )
-        })
 }
 
 fn range_not_satisfiable(total: &str) -> Response<Vec<u8>> {

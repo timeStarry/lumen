@@ -4,7 +4,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -289,32 +289,71 @@ fn jpeg_reader(bytes: &[u8]) -> ImageReader<Cursor<&[u8]>> {
     reader
 }
 
+const IO_BUF_CAPACITY: usize = 256 * 1024;
+const JPEG_PASSTHROUGH_MAX_BYTES: usize = 24 * 1024 * 1024;
+
 pub(crate) struct EmbeddedPreview {
     pub image: DynamicImage,
+    pub full_width: u32,
+    pub full_height: u32,
     pub orientation: u8,
     pub icc: Option<Vec<u8>>,
 }
 
+pub(crate) struct EmbeddedPassthrough {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub orientation: u8,
+    pub has_icc: bool,
+}
+
+pub(crate) enum EmbeddedPreviewResult {
+    Passthrough(EmbeddedPassthrough),
+    Decoded(EmbeddedPreview),
+}
+
 pub(crate) fn read_embedded(path: &Path) -> Result<EmbeddedPreview> {
+    match read_embedded_for_tier(path, None, false)? {
+        EmbeddedPreviewResult::Decoded(preview) => Ok(preview),
+        EmbeddedPreviewResult::Passthrough(_) => unreachable!("passthrough disabled"),
+    }
+}
+
+pub(crate) fn read_embedded_for_tier(
+    path: &Path,
+    max_side: Option<u32>,
+    allow_passthrough: bool,
+) -> Result<EmbeddedPreviewResult> {
     let file = File::open(path)?;
     let info = file.metadata()?;
     ensure!(
         info.is_file() && info.len() <= super::imaging::MAX_FILE_BYTES,
         "E_LIMIT: Invalid or oversized RAW preview source"
     );
-    read_embedded_from(file, info.len())
+    let buffered = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    read_embedded_from_with_options(buffered, info.len(), max_side, allow_passthrough)
 }
 
-pub(crate) fn read_embedded_from<R: Read + Seek>(
+pub(crate) fn read_embedded_from<R: Read + Seek>(input: R, length: u64) -> Result<EmbeddedPreview> {
+    match read_embedded_from_with_options(input, length, None, false)? {
+        EmbeddedPreviewResult::Decoded(preview) => Ok(preview),
+        EmbeddedPreviewResult::Passthrough(_) => unreachable!("passthrough disabled"),
+    }
+}
+
+fn read_embedded_from_with_options<R: Read + Seek>(
     mut input: R,
     length: u64,
-) -> Result<EmbeddedPreview> {
+    max_side: Option<u32>,
+    allow_passthrough: bool,
+) -> Result<EmbeddedPreviewResult> {
     ensure!(
         length <= super::imaging::MAX_FILE_BYTES,
         "E_LIMIT: Oversized RAW preview source"
     );
     if crate::cr3::is_cr3(&mut input, length)? {
-        return decode_cr3_embedded(&mut input, length);
+        return decode_cr3_embedded(&mut input, length, max_side, allow_passthrough);
     }
     input.seek(SeekFrom::Start(0))?;
     decode_with_orientation(
@@ -326,15 +365,25 @@ pub(crate) fn read_embedded_from<R: Read + Seek>(
             metadata_bytes: 0,
         },
         false,
+        max_side,
+        allow_passthrough,
     )
 }
 
 #[cfg(test)]
 fn decode<R: Read + Seek>(reader: TiffReader<R>) -> Result<DynamicImage> {
-    decode_with_orientation(reader, false).map(|preview| preview.image)
+    match decode_with_orientation(reader, false, None, false)? {
+        EmbeddedPreviewResult::Decoded(preview) => Ok(preview.image),
+        EmbeddedPreviewResult::Passthrough(_) => unreachable!("passthrough disabled"),
+    }
 }
 
-fn decode_cr3_embedded<R: Read + Seek>(input: &mut R, length: u64) -> Result<EmbeddedPreview> {
+fn decode_cr3_embedded<R: Read + Seek>(
+    input: &mut R,
+    length: u64,
+    max_side: Option<u32>,
+    allow_passthrough: bool,
+) -> Result<EmbeddedPreviewResult> {
     let container = crate::cr3::parse_cr3(input, length)?;
     ensure!(
         !container.jpeg_candidates.is_empty(),
@@ -400,13 +449,15 @@ fn decode_cr3_embedded<R: Read + Seek>(input: &mut R, length: u64) -> Result<Emb
             bytes,
         ));
     }
-    select_largest_jpeg(candidates, container_adobe_rgb)
+    select_largest_jpeg(candidates, container_adobe_rgb, max_side, allow_passthrough)
 }
 
 fn decode_with_orientation<R: Read + Seek>(
     mut reader: TiffReader<R>,
     container_adobe_rgb: bool,
-) -> Result<EmbeddedPreview> {
+    max_side: Option<u32>,
+    allow_passthrough: bool,
+) -> Result<EmbeddedPreviewResult> {
     let mut images = Vec::new();
     for candidate in reader.candidates()? {
         let bytes = reader.read_at(candidate.offset, candidate.length, false)?;
@@ -424,13 +475,15 @@ fn decode_with_orientation<R: Read + Seek>(
         drop(decoder);
         images.push((pixels, candidate, bytes));
     }
-    select_largest_jpeg(images, container_adobe_rgb)
+    select_largest_jpeg(images, container_adobe_rgb, max_side, allow_passthrough)
 }
 
 fn select_largest_jpeg(
     mut images: Vec<(u64, Candidate, Vec<u8>)>,
     container_adobe_rgb: bool,
-) -> Result<EmbeddedPreview> {
+    max_side: Option<u32>,
+    allow_passthrough: bool,
+) -> Result<EmbeddedPreviewResult> {
     images.sort_by_key(|(pixels, _, _)| std::cmp::Reverse(*pixels));
     let mut decoded_pixels = 0_u64;
     for (pixels, candidate, bytes) in images {
@@ -440,6 +493,7 @@ fn select_largest_jpeg(
             "E_LIMIT: Embedded JPEG decode pixel budget exceeded"
         );
         let mut decoder = jpeg_reader(&bytes).into_decoder()?;
+        let (raw_w, raw_h) = decoder.dimensions();
         let icc = decoder.icc_profile().ok().flatten();
         let raw_exif = decoder.exif_metadata().ok().flatten();
         let parsed_exif = raw_exif.as_deref().and_then(|data| {
@@ -460,22 +514,56 @@ fn select_largest_jpeg(
         let jpeg_adobe_rgb = parsed_exif
             .as_ref()
             .is_some_and(crate::icc::is_adobe_rgb_exif);
-        let final_icc = icc.or_else(|| {
-            (jpeg_adobe_rgb || container_adobe_rgb).then(crate::icc::adobe_rgb_1998_icc)
-        });
+        let needs_synth_icc = icc.is_none() && (jpeg_adobe_rgb || container_adobe_rgb);
+        let final_icc = icc
+            .clone()
+            .or_else(|| needs_synth_icc.then(crate::icc::adobe_rgb_1998_icc));
         let orientation = jpeg_orientation
             .or(candidate.orientation.map(u32::from))
             .or(candidate.inherited_orientation.map(u32::from))
             .unwrap_or(1);
+        let orient_enum =
+            Orientation::from_exif(orientation as u8).unwrap_or(Orientation::NoTransforms);
+        let (full_width, full_height) = match orient_enum {
+            Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH => (raw_h, raw_w),
+            _ => (raw_w, raw_h),
+        };
+        // Zero-decode passthrough when the embedded JPEG itself encodes the final orientation
+        // (or is upright orientation 1) and does not require synthesized Adobe RGB ICC injection.
+        let jpeg_self_oriented = orientation == 1 || jpeg_orientation == Some(orientation);
+        if allow_passthrough
+            && jpeg_self_oriented
+            && !needs_synth_icc
+            && bytes.len() <= JPEG_PASSTHROUGH_MAX_BYTES
+        {
+            drop(decoder);
+            return Ok(EmbeddedPreviewResult::Passthrough(EmbeddedPassthrough {
+                jpeg: bytes,
+                width: full_width,
+                height: full_height,
+                orientation: orientation as u8,
+                has_icc: icc.is_some(),
+            }));
+        }
         if let Ok(mut image) = DynamicImage::from_decoder(decoder) {
-            image.apply_orientation(
-                Orientation::from_exif(orientation as u8).unwrap_or(Orientation::NoTransforms),
-            );
-            return Ok(EmbeddedPreview {
+            // Downsample BEFORE rotating/flipping so portrait RAWs rotate a small
+            // preview buffer instead of the full 20+ MP decoded frame.
+            if let Some(limit) = max_side {
+                if image.width() > limit || image.height() > limit {
+                    image = image.thumbnail(limit, limit);
+                }
+            }
+            image.apply_orientation(orient_enum);
+            return Ok(EmbeddedPreviewResult::Decoded(EmbeddedPreview {
                 image,
+                full_width,
+                full_height,
                 orientation: orientation as u8,
                 icc: final_icc,
-            });
+            }));
         }
     }
     bail!("E_UNSUPPORTED_CODEC: No decodable standard TIFF embedded JPEG preview")
@@ -644,11 +732,11 @@ mod tests {
         bytes.extend(payload);
         bytes.extend(&original[2..]);
         let file = tiff(true, &[bytes], 6, false);
-        let EmbeddedPreview {
+        let EmbeddedPreviewResult::Decoded(EmbeddedPreview {
             image,
             orientation: effective_orientation,
             ..
-        } = decode_with_orientation(
+        }) = decode_with_orientation(
             TiffReader {
                 length: file.len() as u64,
                 input: Cursor::new(file),
@@ -657,8 +745,13 @@ mod tests {
                 metadata_bytes: 0,
             },
             false,
+            None,
+            false,
         )
-        .unwrap();
+        .unwrap()
+        else {
+            panic!("expected decoded embedded preview when passthrough is disabled");
+        };
         assert_eq!((image.width(), image.height()), (8, 5));
         assert_eq!(effective_orientation, 1);
     }

@@ -658,10 +658,17 @@ export default function PhotoView(props: {
   createEffect(() => {
     const key = requestKey();
     const src = sourceDims();
+    const frame = displayed();
+    const alreadyFull =
+      !!frame &&
+      frame.requestKey === key &&
+      frame.data.width >= src.width &&
+      frame.data.height >= src.height;
     const wantFull =
       !props.cropMode &&
       showingCurrentFrame() &&
       !pendingLoading() &&
+      !alreadyFull &&
       needsFullTier(
         imageSize().width,
         imageSize().height,

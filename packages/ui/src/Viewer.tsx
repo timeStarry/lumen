@@ -2105,6 +2105,7 @@ export default function Viewer(props: {
               visible={overlayVisible()}
               editing={editingOverlay()}
               suppressHistogram={info() && !editingOverlay()}
+              deferHistogram={previewPending()}
               onEditing={(value) => {
                 setEditingOverlay(value);
                 if (!value) container.focus({ preventScroll: true });
@@ -2372,6 +2373,7 @@ export default function Viewer(props: {
         <AssetInspector
           asset={asset()!}
           busy={!!busy()}
+          deferHistogram={previewPending()}
           cropMode={cropMode()}
           crop={crop()}
           setCrop={setCrop}

@@ -268,11 +268,12 @@ impl Service {
     fn refresh_local(&self, asset: Asset, force: bool) -> Result<Asset> {
         if force {
             self.core.invalidate_asset(&asset.id)?;
+            return self.core.refresh_asset(&asset.id);
         }
-        if force || Path::new(&asset.path).is_file() {
-            self.core.refresh_asset(&asset.id)
-        } else {
-            Ok(asset)
+        match self.core.refresh_asset(&asset.id) {
+            Ok(fresh) => Ok(fresh),
+            Err(error) if error.to_string().starts_with("E_OFFLINE:") => Ok(asset),
+            Err(error) => Err(error),
         }
     }
 
@@ -432,6 +433,24 @@ impl Service {
         ))
     }
 
+    fn format_local_preview_key(
+        asset: &Asset,
+        base_fp: &str,
+        tier: PreviewTier,
+        prefer_raw: bool,
+    ) -> String {
+        let kind_suffix = if asset.kind == "video" { ":vid2" } else { "" };
+        let mode_suffix = if prefer_raw { ":raw" } else { "" };
+        format!(
+            "preview-v3:{base_fp}:{}{kind_suffix}{mode_suffix}",
+            tier.as_str()
+        )
+    }
+
+    pub(super) fn etag_for_key(key: &str) -> String {
+        format!("\"{}\"", hex::encode(Sha256::digest(key.as_bytes())))
+    }
+
     pub(super) fn preview_etag_for(
         &self,
         asset: &Asset,
@@ -440,10 +459,7 @@ impl Service {
         prefer_raw: bool,
     ) -> Result<String> {
         let key = self.preview_key_with_mode(asset, tier, uncropped, prefer_raw)?;
-        Ok(format!(
-            "\"{}\"",
-            hex::encode(Sha256::digest(key.as_bytes()))
-        ))
+        Ok(Self::etag_for_key(&key))
     }
 
     /// Memory first, then disk. Local lookups never wait for a busy cache.
@@ -534,6 +550,31 @@ impl Service {
         self.render_preview_with_mode(asset, tier, uncropped, false)
     }
 
+    fn try_cascade_local_preview(
+        &self,
+        asset: &Asset,
+        base_fp: &str,
+        tier: PreviewTier,
+        prefer_raw: bool,
+        memory_only: bool,
+    ) -> Result<Option<Arc<PreviewImage>>> {
+        for higher_tier in tier.higher_standard_tiers() {
+            let higher_key =
+                Self::format_local_preview_key(asset, base_fp, *higher_tier, prefer_raw);
+            let higher = if memory_only {
+                self.previews.get(&higher_key)
+            } else {
+                self.stored_preview(&higher_key, true)?
+            };
+            if let Some(higher) = higher {
+                if let Ok(downsampled) = neb_core::downsample_preview(&higher, tier) {
+                    return Ok(Some(Arc::new(downsampled)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn try_cascade_preview(
         &self,
         asset: &Asset,
@@ -567,8 +608,14 @@ impl Service {
         uncropped: bool,
         prefer_raw: bool,
     ) -> Result<Arc<PreviewImage>> {
-        let key = self.preview_key_with_mode(asset, tier, uncropped, prefer_raw)?;
         if asset.source_key.is_none() {
+            // Compute canonicalized path + live stat fingerprint ONCE for the
+            // primary lookup, higher-tier cascade, and Core decode (avoiding up
+            // to 5 redundant SMB canonicalize+stat round-trips per preview).
+            let (resolved_path, base_fp) = self
+                .core
+                .preview_fingerprint_with_path(&asset.id, uncropped)?;
+            let key = Self::format_local_preview_key(asset, &base_fp, tier, prefer_raw);
             let local_policy = self
                 .cache
                 .try_preview_policy()
@@ -582,7 +629,7 @@ impl Service {
                 return Ok(image);
             }
             if let Some(cascaded) =
-                self.try_cascade_preview(asset, tier, uncropped, prefer_raw, true, memory_only)?
+                self.try_cascade_local_preview(asset, &base_fp, tier, prefer_raw, memory_only)?
             {
                 self.previews.put(key.clone(), Arc::clone(&cascaded));
                 if !memory_only {
@@ -590,15 +637,22 @@ impl Service {
                 }
                 return Ok(cascaded);
             }
-            let image = self
-                .core
-                .preview_image_with_mode(&asset.id, tier, uncropped, prefer_raw)?;
+            let image = self.core.preview_image_for_resolved(
+                asset,
+                &resolved_path,
+                &base_fp,
+                tier,
+                uncropped,
+                prefer_raw,
+            )?;
             self.previews.put(key.clone(), Arc::clone(&image));
             if !memory_only {
                 self.persist_local_preview(key, &image);
             }
             return Ok(image);
         }
+
+        let key = self.preview_key_with_mode(asset, tier, uncropped, prefer_raw)?;
 
         let policy = self.cache.preview_policy()?;
         let memory_only = policy == "memory_only";

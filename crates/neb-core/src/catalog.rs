@@ -1822,9 +1822,15 @@ impl Core {
     }
 
     fn checked_asset_path(&self, asset: &Asset) -> Result<PathBuf> {
+        Ok(self.checked_asset_path_and_meta(asset)?.0)
+    }
+
+    fn checked_asset_path_and_meta(&self, asset: &Asset) -> Result<(PathBuf, fs::Metadata)> {
         if asset.source_key.is_some() {
             if let Some(path) = crate::cache::resolve_asset_path(&*self.db()?, &asset.id)? {
-                return Ok(path);
+                let meta = fs::metadata(&path)
+                    .context("E_OFFLINE: Cached original is missing or unavailable")?;
+                return Ok((path, meta));
             }
         }
         let library = self.library(&asset.library_id)?;
@@ -1840,8 +1846,10 @@ impl Core {
             path_is_within(&path, &root),
             "E_PATH: Original now resolves outside the registered library"
         );
-        ensure!(path.is_file(), "E_OFFLINE: Original is not a regular file");
-        Ok(path)
+        let meta = fs::metadata(&path)
+            .context("E_OFFLINE: Original is missing or storage is disconnected")?;
+        ensure!(meta.is_file(), "E_OFFLINE: Original is not a regular file");
+        Ok((path, meta))
     }
 
     pub(super) fn backfill_created_at(&self, library_id: Option<&str>) -> Result<()> {
@@ -2226,11 +2234,21 @@ impl Core {
         Ok(summaries)
     }
 
+    /// Source path, fingerprint and crop recipe of a preview, without decoding pixels.
+    pub fn preview_fingerprint_with_path(
+        &self,
+        id: &str,
+        uncropped: bool,
+    ) -> Result<(PathBuf, String)> {
+        let asset = self.asset(id)?;
+        let (path, meta) = self.checked_asset_path_and_meta(&asset)?;
+        let fp = Self::fingerprint_from_meta(&asset, &meta, uncropped)?;
+        Ok((path, fp))
+    }
+
     /// Source fingerprint and crop recipe of a preview, without decoding pixels.
     pub fn preview_fingerprint(&self, id: &str, uncropped: bool) -> Result<String> {
-        let asset = self.asset(id)?;
-        let path = self.checked_asset_path(&asset)?;
-        self.fingerprint(&asset, &path, uncropped)
+        Ok(self.preview_fingerprint_with_path(id, uncropped)?.1)
     }
 
     pub fn preview_image(
@@ -2250,8 +2268,22 @@ impl Core {
         prefer_raw: bool,
     ) -> Result<Arc<PreviewImage>> {
         let asset = self.asset(id)?;
-        let path = self.checked_asset_path(&asset)?;
-        let fp = self.fingerprint(&asset, &path, uncropped)?;
+        let (path, meta) = self.checked_asset_path_and_meta(&asset)?;
+        let fp = Self::fingerprint_from_meta(&asset, &meta, uncropped)?;
+        self.preview_image_for_resolved(&asset, &path, &fp, tier, uncropped, prefer_raw)
+    }
+
+    /// Renders a local preview using an already-verified `(path, fp)` so callers
+    /// that just computed the cache key do not repeat `canonicalize` + `stat` on SMB.
+    pub fn preview_image_for_resolved(
+        &self,
+        asset: &Asset,
+        path: &Path,
+        fp: &str,
+        tier: PreviewTier,
+        uncropped: bool,
+        prefer_raw: bool,
+    ) -> Result<Arc<PreviewImage>> {
         let suffix = if prefer_raw { ":raw" } else { "" };
         let key = format!("{fp}:{}{suffix}", tier.as_str());
         if let Some(image) = self.previews.get(&key) {
@@ -2268,15 +2300,16 @@ impl Core {
             }
         }
         let crop = if uncropped { None } else { asset.crop };
-        let image = Arc::new(imaging::preview_with_options(
-            &path, crop, tier, prefer_raw,
-        )?);
+        let image = Arc::new(imaging::preview_with_options(path, crop, tier, prefer_raw)?);
         self.previews.put(key, Arc::clone(&image));
         Ok(image)
     }
 
-    fn fingerprint(&self, asset: &Asset, path: &Path, uncropped: bool) -> Result<String> {
-        let info = fs::metadata(path)?;
+    fn fingerprint_from_meta(
+        asset: &Asset,
+        info: &fs::Metadata,
+        uncropped: bool,
+    ) -> Result<String> {
         let stamp = info
             .modified()?
             .duration_since(SystemTime::UNIX_EPOCH)?

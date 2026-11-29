@@ -17,6 +17,9 @@ use crate::{Crop, PreviewImage, PreviewTier};
 
 pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 120_000_000;
+const IO_BUF_CAPACITY: usize = 512 * 1024;
+const IN_MEMORY_RASTER_LIMIT: u64 = 32 * 1024 * 1024;
+const JPEG_PASSTHROUGH_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Inspection {
@@ -37,7 +40,7 @@ pub fn kind(extension: &str) -> Option<&'static str> {
     }
 }
 
-fn check_file(path: &Path) -> Result<()> {
+fn check_file_len(path: &Path) -> Result<u64> {
     let info = path
         .metadata()
         .with_context(|| format!("E_OFFLINE: Cannot read {}", path.display()))?;
@@ -46,7 +49,22 @@ fn check_file(path: &Path) -> Result<()> {
         info.len() <= MAX_FILE_BYTES,
         "E_LIMIT: Image exceeds the 512 MiB decode limit"
     );
+    Ok(info.len())
+}
+
+fn check_file(path: &Path) -> Result<()> {
+    let _ = check_file_len(path)?;
     Ok(())
+}
+
+fn oriented_dimensions(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    }
 }
 
 fn check_dimensions(width: u32, height: u32) -> Result<()> {
@@ -71,35 +89,46 @@ pub fn read_exif(path: &Path) -> BTreeMap<String, String> {
 }
 
 fn read_parsed_exif(path: &Path) -> Option<exif::Exif> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
     if extension(path) == "nef" {
         // kamadak-exif reads a whole TIFF container into a Vec. Use the bounded
         // public-field reader for this adapter, retaining other cameras' path.
-        if let Ok(Some(exif)) = crate::remote_exif::read(&mut file, len) {
+        if let Ok(Some(exif)) = crate::remote_exif::read(&mut reader, len) {
             if crate::nikon_raw::supports(&exif) {
                 return Some(exif);
             }
         }
-        file.seek(SeekFrom::Start(0)).ok()?;
+        reader.seek(SeekFrom::Start(0)).ok()?;
     }
-    if let Ok(Some(merged)) = crate::cr3::merged_exif_tiff(&mut file, len) {
+    if let Ok(Some(merged)) = crate::cr3::merged_exif_tiff(&mut reader, len) {
         return exif::Reader::new()
             .continue_on_error(true)
             .read_raw(merged)
             .or_else(|e| e.distill_partial_result(|_| {}))
             .ok();
     }
-    file.seek(SeekFrom::Start(0)).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
     exif::Reader::new()
         .continue_on_error(true)
-        .read_from_container(&mut BufReader::new(file))
+        .read_from_container(&mut reader)
         .or_else(|e| e.distill_partial_result(|_| {}))
         .ok()
 }
 
 fn is_file_adobe_rgb(path: &Path) -> bool {
     read_parsed_exif(path).is_some_and(|exif| crate::icc::is_adobe_rgb_exif(&exif))
+}
+
+fn is_bytes_adobe_rgb(bytes: &[u8]) -> bool {
+    let mut cursor = Cursor::new(bytes);
+    exif::Reader::new()
+        .continue_on_error(true)
+        .read_from_container(&mut cursor)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()
+        .is_some_and(|exif| crate::icc::is_adobe_rgb_exif(&exif))
 }
 
 #[cfg(test)]
@@ -338,13 +367,25 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
     })
 }
 
-fn image_reader(path: &Path) -> Result<ImageReader<BufReader<File>>> {
-    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(65_536);
     limits.max_image_height = Some(65_536);
     limits.max_alloc = Some(MAX_PIXELS * 8);
-    reader.limits(limits);
+    limits
+}
+
+fn image_reader(path: &Path) -> Result<ImageReader<BufReader<File>>> {
+    let file = File::open(path)?;
+    let buffered = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    let mut reader = ImageReader::new(buffered).with_guessed_format()?;
+    reader.limits(image_limits());
+    Ok(reader)
+}
+
+fn image_reader_from_bytes(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(image_limits());
     Ok(reader)
 }
 
@@ -439,6 +480,23 @@ fn scaled_decode_limit(max_side: Option<u32>, crop: Option<Crop>) -> Option<u32>
     })
 }
 
+fn should_upgrade_embedded_to_sensor(path: &Path, emb_long: u32, max_side: Option<u32>) -> bool {
+    let Some(limit) = max_side else {
+        return false;
+    };
+    if limit <= 1024 {
+        return false;
+    }
+    let min_emb = if limit > 2560 { 2560 } else { 1280 };
+    if emb_long >= min_emb {
+        return false;
+    }
+    raw_header(path)
+        .ok()
+        .and_then(|raw_hdr| raw_dimensions(&raw_hdr).ok())
+        .is_some_and(|(sw, sh)| sw.max(sh) > emb_long.saturating_mul(2))
+}
+
 fn render_frame(
     path: &Path,
     crop: Option<Crop>,
@@ -446,9 +504,9 @@ fn render_frame(
     prefers_embedded: bool,
     force_raw_sensor: bool,
 ) -> Result<RenderedFrame> {
-    check_file(path)?;
+    let file_len = check_file_len(path)?;
     let ext = extension(path);
-    let (image, source, orientation, icc) = if kind(&ext) == Some("raw") {
+    if kind(&ext) == Some("raw") {
         // Keep enough full-frame pixels that a small saved crop can still fill
         // the requested preview. Exports pass None and render all sensor pixels.
         let raw_limit = scaled_decode_limit(max_side, crop);
@@ -458,60 +516,97 @@ fn render_frame(
             return finish_frame(image, "raw_demosaic", orientation, crop, None);
         }
         let mut embedded = if prefers_embedded && max_side.is_some() {
-            crate::embedded_preview::read_embedded(path).ok()
+            let emb_limit = crop.is_none().then_some(max_side).flatten();
+            crate::embedded_preview::read_embedded_for_tier(path, emb_limit, false)
+                .ok()
+                .and_then(|result| match result {
+                    crate::embedded_preview::EmbeddedPreviewResult::Decoded(emb) => Some(emb),
+                    crate::embedded_preview::EmbeddedPreviewResult::Passthrough(_) => None,
+                })
         } else {
             None
         };
         // If a RAW file only embeds a tiny thumbnail (e.g. 160x120 or half-size)
         // while sensor decoding is available at much higher resolution, upgrade
         // viewer/full tiers to sensor development automatically.
-        if let (Some(emb), Some(limit)) = (&embedded, max_side) {
-            if limit > 1024 {
-                let min_emb = if limit > 2560 { 2560 } else { 1280 };
-                let emb_long = emb.image.width().max(emb.image.height());
-                if emb_long < min_emb {
-                    if let Ok(raw_hdr) = raw_header(path) {
-                        if let Ok((sw, sh)) = raw_dimensions(&raw_hdr) {
-                            if sw.max(sh) > emb_long.saturating_mul(2) {
-                                embedded = None;
-                            }
-                        }
-                    }
-                }
+        if let Some(emb) = &embedded {
+            if should_upgrade_embedded_to_sensor(
+                path,
+                emb.full_width.max(emb.full_height),
+                max_side,
+            ) {
+                embedded = None;
             }
         }
         if let Some(emb) = embedded {
             let icc = emb
                 .icc
                 .or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
-            (emb.image, "embedded_jpeg", emb.orientation, icc)
-        } else {
-            match render_sensor(path, raw_limit) {
-                Ok((image, orientation)) => (image, "raw_demosaic", orientation, None),
-                Err(raw_error) if max_side.is_some() => {
-                    let emb = crate::embedded_preview::read_embedded(path).with_context(|| {
-                        format!("RAW sensor decoding unavailable ({raw_error:#}); embedded preview fallback failed")
-                    })?;
-                    let icc = emb
-                        .icc
-                        .or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
-                    (emb.image, "embedded_jpeg", emb.orientation, icc)
-                }
-                Err(error) => {
-                    return Err(error.context(
-                        "RAW 原始解码不可用，不能导出原始分辨率 JPEG；相机内嵌预览仅用于查看。",
-                    ))
-                }
+            return finish_frame_with_full_dims(
+                emb.image,
+                emb.full_width,
+                emb.full_height,
+                "embedded_jpeg",
+                emb.orientation,
+                crop,
+                icc,
+            );
+        }
+        return match render_sensor(path, raw_limit) {
+            Ok((image, orientation)) => {
+                finish_frame(image, "raw_demosaic", orientation, crop, None)
             }
-        }
+            Err(raw_error) if max_side.is_some() => {
+                let emb = crate::embedded_preview::read_embedded(path).with_context(|| {
+                    format!("RAW sensor decoding unavailable ({raw_error:#}); embedded preview fallback failed")
+                })?;
+                let icc = emb
+                    .icc
+                    .or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
+                finish_frame_with_full_dims(
+                    emb.image,
+                    emb.full_width,
+                    emb.full_height,
+                    "embedded_jpeg",
+                    emb.orientation,
+                    crop,
+                    icc,
+                )
+            }
+            Err(error) => Err(error
+                .context("RAW 原始解码不可用，不能导出原始分辨率 JPEG；相机内嵌预览仅用于查看。")),
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    if matches!(ext.as_str(), "heic" | "heif" | "avif") {
+        let decode_limit = scaled_decode_limit(max_side, crop);
+        let (image, orientation, icc) = crate::macos_imageio::decode(path, decode_limit)?;
+        let icc = icc.or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
+        return finish_frame(image, "raster", orientation, crop, icc);
+    }
+
+    let (mut image, full_w, full_h, orientation, icc) = if file_len <= IN_MEMORY_RASTER_LIMIT {
+        // Single sequential read maximizes SMB throughput and avoids a second
+        // File::open when checking EXIF Adobe RGB metadata.
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("E_OFFLINE: Cannot read {}", path.display()))?;
+        let mut decoder = image_reader_from_bytes(&bytes)?
+            .into_decoder()
+            .context("E_UNSUPPORTED_CODEC: Image codec unavailable or invalid file")?;
+        let (width, height) = decoder.dimensions();
+        check_dimensions(width, height)?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let icc = decoder
+            .icc_profile()
+            .ok()
+            .flatten()
+            .or_else(|| is_bytes_adobe_rgb(&bytes).then(crate::icc::adobe_rgb_1998_icc));
+        let image =
+            DynamicImage::from_decoder(decoder).context("E_DECODE: Image decoding failed")?;
+        let (full_w, full_h) = oriented_dimensions(width, height, orientation);
+        (image, full_w, full_h, orientation, icc)
     } else {
-        #[cfg(target_os = "macos")]
-        if matches!(ext.as_str(), "heic" | "heif" | "avif") {
-            let decode_limit = scaled_decode_limit(max_side, crop);
-            let (image, orientation, icc) = crate::macos_imageio::decode(path, decode_limit)?;
-            let icc = icc.or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
-            return finish_frame(image, "raster", orientation, crop, icc);
-        }
         let mut decoder = image_reader(path)?
             .into_decoder()
             .context("E_UNSUPPORTED_CODEC: Image codec unavailable or invalid file")?;
@@ -523,16 +618,54 @@ fn render_frame(
             .ok()
             .flatten()
             .or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
-        let mut image =
+        let image =
             DynamicImage::from_decoder(decoder).context("E_DECODE: Image decoding failed")?;
-        image.apply_orientation(orientation);
-        (image, "raster", orientation.to_exif(), icc)
+        let (full_w, full_h) = oriented_dimensions(width, height, orientation);
+        (image, full_w, full_h, orientation, icc)
     };
-    finish_frame(image, source, orientation, crop, icc)
+
+    // For uncropped previews, downsample BEFORE rotating/flipping so portrait
+    // photos transform only the target preview buffer rather than the full 20+ MP frame.
+    if crop.is_none() {
+        if let Some(limit) = max_side {
+            image = downsample(image, limit);
+        }
+    }
+    image.apply_orientation(orientation);
+    finish_frame_with_full_dims(
+        image,
+        full_w,
+        full_h,
+        "raster",
+        orientation.to_exif(),
+        crop,
+        icc,
+    )
 }
 
 fn finish_frame(
+    image: DynamicImage,
+    source: &'static str,
+    orientation: u8,
+    crop: Option<Crop>,
+    icc: Option<Vec<u8>>,
+) -> Result<RenderedFrame> {
+    let (full_width, full_height) = (image.width(), image.height());
+    finish_frame_with_full_dims(
+        image,
+        full_width,
+        full_height,
+        source,
+        orientation,
+        crop,
+        icc,
+    )
+}
+
+fn finish_frame_with_full_dims(
     mut image: DynamicImage,
+    full_width: u32,
+    full_height: u32,
     source: &'static str,
     orientation: u8,
     crop: Option<Crop>,
@@ -540,8 +673,8 @@ fn finish_frame(
 ) -> Result<RenderedFrame> {
     let mut coordinate_mapping = CoordinateMapping {
         orientation,
-        full_width: image.width(),
-        full_height: image.height(),
+        full_width,
+        full_height,
         crop: Crop {
             x: 0.0,
             y: 0.0,
@@ -745,14 +878,184 @@ pub fn preview(path: &Path, crop: Option<Crop>, tier: PreviewTier) -> Result<Pre
     preview_with_options(path, crop, tier, false)
 }
 
+fn passthrough_preview(
+    jpeg: Vec<u8>,
+    width: u32,
+    height: u32,
+    orientation: u8,
+    source: &'static str,
+) -> Result<PreviewImage> {
+    let coordinate_mapping = CoordinateMapping {
+        orientation,
+        full_width: width,
+        full_height: height,
+        crop: Crop {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        },
+    };
+    Ok(PreviewImage {
+        jpeg,
+        width,
+        height,
+        source: source.to_owned(),
+        coordinate_mapping: Some(serde_json::to_value(&coordinate_mapping)?),
+        extras: serde_json::Map::new(),
+    })
+}
+
 pub fn preview_with_options(
     path: &Path,
     crop: Option<Crop>,
     tier: PreviewTier,
     prefer_raw: bool,
 ) -> Result<PreviewImage> {
-    if kind(&extension(path)) == Some("video") {
+    let ext = extension(path);
+    if kind(&ext) == Some("video") {
         return video_preview(path, tier);
+    }
+    // Fast path for uncropped local JPEGs: read once sequentially into memory
+    // (maximizing SMB throughput). For viewer/full tiers that don't require
+    // synthesized Adobe RGB ICC injection, return the original JPEG bytes
+    // directly so WebView2's hardware-accelerated SIMD decoder handles decoding
+    // with zero Rust decode/downsample/re-encode overhead.
+    if crop.is_none() && matches!(ext.as_str(), "jpg" | "jpeg") {
+        let file_len = check_file_len(path)?;
+        if file_len <= IN_MEMORY_RASTER_LIMIT {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("E_OFFLINE: Cannot read {}", path.display()))?;
+            let inspected = {
+                let mut reader =
+                    ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Jpeg);
+                reader.limits(image_limits());
+                match reader.into_decoder() {
+                    Ok(mut decoder) => {
+                        let (raw_w, raw_h) = decoder.dimensions();
+                        check_dimensions(raw_w, raw_h)?;
+                        let orientation =
+                            decoder.orientation().unwrap_or(Orientation::NoTransforms);
+                        let icc = decoder.icc_profile().ok().flatten();
+                        let needs_adobe_icc = icc.is_none() && is_bytes_adobe_rgb(&bytes);
+                        let (full_w, full_h) = oriented_dimensions(raw_w, raw_h, orientation);
+                        if matches!(tier, PreviewTier::P2560 | PreviewTier::Full)
+                            && !needs_adobe_icc
+                            && bytes.len() <= JPEG_PASSTHROUGH_MAX_BYTES
+                        {
+                            Some(Ok((full_w, full_h, orientation.to_exif())))
+                        } else {
+                            let final_icc = icc
+                                .or_else(|| needs_adobe_icc.then(crate::icc::adobe_rgb_1998_icc));
+                            let mut image = DynamicImage::from_decoder(decoder)
+                                .context("E_DECODE: Image decoding failed")?;
+                            image = downsample(image, tier.pixels());
+                            image.apply_orientation(orientation);
+                            let frame = finish_frame_with_full_dims(
+                                image,
+                                full_w,
+                                full_h,
+                                "raster",
+                                orientation.to_exif(),
+                                None,
+                                final_icc,
+                            )?;
+                            Some(Err(encode_preview_tier_owned(frame, tier)?))
+                        }
+                    }
+                    Err(_) => None,
+                }
+            };
+            match inspected {
+                Some(Ok((full_w, full_h, orient_exif))) => {
+                    return passthrough_preview(bytes, full_w, full_h, orient_exif, "raster");
+                }
+                Some(Err(preview)) => return Ok(preview),
+                None => {}
+            }
+        }
+    }
+    // Fast path for uncropped RAW embedded previews at viewer/full tiers: when
+    // the camera's embedded JPEG is self-oriented, large enough, and doesn't
+    // need container-synthesized Adobe RGB ICC, return it with zero re-encoding.
+    if crop.is_none()
+        && !prefer_raw
+        && kind(&ext) == Some("raw")
+        && tier.prefers_embedded()
+        && matches!(tier, PreviewTier::P2560 | PreviewTier::Full)
+    {
+        check_file(path)?;
+        if let Ok(embedded) =
+            crate::embedded_preview::read_embedded_for_tier(path, Some(tier.pixels()), true)
+        {
+            match embedded {
+                crate::embedded_preview::EmbeddedPreviewResult::Passthrough(pass) => {
+                    if !should_upgrade_embedded_to_sensor(
+                        path,
+                        pass.width.max(pass.height),
+                        Some(tier.pixels()),
+                    ) {
+                        if pass.has_icc || !is_file_adobe_rgb(path) {
+                            return passthrough_preview(
+                                pass.jpeg,
+                                pass.width,
+                                pass.height,
+                                pass.orientation,
+                                "embedded_jpeg",
+                            );
+                        }
+                        // Container EXIF indicates Adobe RGB without embedded ICC:
+                        // decode the already-read embedded JPEG bytes in memory and
+                        // attach synthesized Adobe RGB ICC without re-reading the RAW.
+                        let mut reader = ImageReader::with_format(
+                            Cursor::new(&pass.jpeg),
+                            image::ImageFormat::Jpeg,
+                        );
+                        reader.limits(image_limits());
+                        if let Ok(decoder) = reader.into_decoder() {
+                            if let Ok(mut image) = DynamicImage::from_decoder(decoder) {
+                                image = downsample(image, tier.pixels());
+                                image.apply_orientation(
+                                    Orientation::from_exif(pass.orientation)
+                                        .unwrap_or(Orientation::NoTransforms),
+                                );
+                                let frame = finish_frame_with_full_dims(
+                                    image,
+                                    pass.width,
+                                    pass.height,
+                                    "embedded_jpeg",
+                                    pass.orientation,
+                                    None,
+                                    Some(crate::icc::adobe_rgb_1998_icc()),
+                                )?;
+                                return encode_preview_tier_owned(frame, tier);
+                            }
+                        }
+                    }
+                }
+                crate::embedded_preview::EmbeddedPreviewResult::Decoded(emb) => {
+                    if !should_upgrade_embedded_to_sensor(
+                        path,
+                        emb.full_width.max(emb.full_height),
+                        Some(tier.pixels()),
+                    ) {
+                        let icc = emb.icc.or_else(|| {
+                            is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc)
+                        });
+                        let frame = finish_frame_with_full_dims(
+                            emb.image,
+                            emb.full_width,
+                            emb.full_height,
+                            "embedded_jpeg",
+                            emb.orientation,
+                            None,
+                            icc,
+                        )?;
+                        return encode_preview_tier_owned(frame, tier);
+                    }
+                }
+            }
+        }
     }
     let frame = render_frame(
         path,
@@ -761,7 +1064,7 @@ pub fn preview_with_options(
         !prefer_raw && tier.prefers_embedded(),
         prefer_raw,
     )?;
-    encode_preview_tier(&frame, tier)
+    encode_preview_tier_owned(frame, tier)
 }
 
 fn video_preview(path: &Path, tier: PreviewTier) -> Result<PreviewImage> {
@@ -769,15 +1072,33 @@ fn video_preview(path: &Path, tier: PreviewTier) -> Result<PreviewImage> {
     #[cfg(target_os = "macos")]
     if let Ok((image, icc)) = crate::macos_video::extract_poster_frame(path, tier.pixels()) {
         let frame = finish_frame(image, "video_frame", 1, None, icc)?;
-        return encode_preview_tier(&frame, tier);
+        return encode_preview_tier_owned(frame, tier);
     }
     if let Some((image, icc)) = crate::video::extract_embedded_cover_path(path, tier.pixels()) {
         let frame = finish_frame(image, "video_embedded_jpeg", 1, None, icc)?;
-        return encode_preview_tier(&frame, tier);
+        return encode_preview_tier_owned(frame, tier);
     }
     let slate = crate::video::render_slate_poster(info.width, info.height, tier.pixels());
     let frame = finish_frame(slate, "video_slate", 1, None, None)?;
-    encode_preview_tier(&frame, tier)
+    encode_preview_tier_owned(frame, tier)
+}
+
+fn encode_preview_tier_owned(frame: RenderedFrame, tier: PreviewTier) -> Result<PreviewImage> {
+    let image = downsample(frame.image, tier.pixels());
+    let mut bytes = Cursor::new(Vec::new());
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, tier.jpeg_quality());
+    if let Some(icc) = frame.icc {
+        encoder.set_icc_profile(icc)?;
+    }
+    encoder.encode_image(&image.to_rgb8())?;
+    Ok(PreviewImage {
+        jpeg: bytes.into_inner(),
+        width: image.width(),
+        height: image.height(),
+        source: frame.source.to_owned(),
+        coordinate_mapping: Some(serde_json::to_value(&frame.coordinate_mapping)?),
+        extras: serde_json::Map::new(),
+    })
 }
 
 fn encode_preview_tier(frame: &RenderedFrame, tier: PreviewTier) -> Result<PreviewImage> {
@@ -800,8 +1121,8 @@ fn encode_preview_tier(frame: &RenderedFrame, tier: PreviewTier) -> Result<Previ
 
 /// Downsamples an already-rendered higher-tier preview (e.g. `P2560` or `T1024`)
 /// in memory into a smaller grid tier (`T256` / `T512` / `T1024`), preserving
-/// its ICC profile, coordinate mapping, source, and inspection metadata without
-/// touching the original file or remote network.
+/// its ICC profile, EXIF orientation, coordinate mapping, source, and inspection
+/// metadata without touching the original file or remote network.
 pub fn downsample_preview(higher: &PreviewImage, tier: PreviewTier) -> Result<PreviewImage> {
     let mut reader = ImageReader::with_format(Cursor::new(&higher.jpeg), image::ImageFormat::Jpeg);
     let mut limits = image::Limits::default();
@@ -812,10 +1133,12 @@ pub fn downsample_preview(higher: &PreviewImage, tier: PreviewTier) -> Result<Pr
     let mut decoder = reader
         .into_decoder()
         .context("E_DECODE: Cached higher-tier preview is not a readable JPEG")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
     let decoded = DynamicImage::from_decoder(decoder)
         .context("E_DECODE: Failed to decode higher-tier preview")?;
-    let scaled = downsample(decoded, tier.pixels());
+    let mut scaled = downsample(decoded, tier.pixels());
+    scaled.apply_orientation(orientation);
     let mut bytes = Cursor::new(Vec::new());
     let mut encoder = JpegEncoder::new_with_quality(&mut bytes, tier.jpeg_quality());
     if let Some(icc) = icc {
@@ -846,23 +1169,41 @@ pub fn histogram_from_jpeg(jpeg: &[u8], source: &str) -> Result<Value> {
 }
 
 fn histogram_image(image: DynamicImage, source: &str) -> Result<Value> {
-    let image = downsample(image, 2048).to_rgb8();
+    let rgb = image.to_rgb8();
+    let width = rgb.width() as usize;
+    let height = rgb.height() as usize;
+    let max_dim = width.max(height);
+    let step = if max_dim > 2048 {
+        max_dim.div_ceil(2048)
+    } else {
+        1
+    };
+    let raw = rgb.as_raw();
+    let row_bytes = width * 3;
     let mut red = vec![0_u64; 256];
     let mut green = vec![0_u64; 256];
     let mut blue = vec![0_u64; 256];
     let mut luminance = vec![0_u64; 256];
-    for pixel in image.pixels() {
-        let [r, g, b] = pixel.0;
-        red[r as usize] += 1;
-        green[g as usize] += 1;
-        blue[b as usize] += 1;
-        let luma = (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)).round()
-            as usize;
-        luminance[luma.min(255)] += 1;
+    let mut pixels = 0_u64;
+    for y in (0..height).step_by(step) {
+        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        for x in (0..width).step_by(step) {
+            let off = x * 3;
+            let r = row[off];
+            let g = row[off + 1];
+            let b = row[off + 2];
+            red[r as usize] += 1;
+            green[g as usize] += 1;
+            blue[b as usize] += 1;
+            let luma = (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b))
+                .round() as usize;
+            luminance[luma.min(255)] += 1;
+            pixels += 1;
+        }
     }
     Ok(
         json!({"red": red, "green": green, "blue": blue, "luminance": luminance,
-        "pixels": u64::from(image.width()) * u64::from(image.height()), "source": source}),
+        "pixels": pixels, "source": source}),
     )
 }
 
@@ -1529,6 +1870,58 @@ mod coordinate_tests {
         assert_eq!(uncropped["coordinate_mapping"]["full_width"], 70);
         assert_eq!(uncropped["coordinate_mapping"]["crop"]["width"], 1.0);
         assert_eq!(uncropped["width"], 70);
+    }
+
+    #[test]
+    fn uncropped_jpeg_p2560_passes_through_oriented_bytes_and_cascades_upright_thumbnail() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("portrait.jpg");
+        // Encode a 400x200 landscape buffer and tag it with EXIF Orientation 6 (90° CW -> 200x400).
+        let mut raw_jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw_jpeg, 90)
+            .encode_image(&RgbImage::from_pixel(400, 200, Rgb([40, 120, 200])))
+            .unwrap();
+        let mut tiff = vec![0_u8; 8 + 2 + 12 + 4];
+        tiff[0..4].copy_from_slice(b"II\x2a\x00");
+        tiff[4..8].copy_from_slice(&8_u32.to_le_bytes());
+        tiff[8..10].copy_from_slice(&1_u16.to_le_bytes());
+        tiff[10..12].copy_from_slice(&0x0112_u16.to_le_bytes()); // Orientation
+        tiff[12..14].copy_from_slice(&3_u16.to_le_bytes()); // SHORT
+        tiff[14..18].copy_from_slice(&1_u32.to_le_bytes());
+        tiff[18..20].copy_from_slice(&6_u16.to_le_bytes()); // Rotate90
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xff, 0xe1]);
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&seg_len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let mut oriented_jpeg = Vec::new();
+        oriented_jpeg.extend_from_slice(&raw_jpeg[..2]);
+        oriented_jpeg.extend_from_slice(&app1);
+        oriented_jpeg.extend_from_slice(&raw_jpeg[2..]);
+        std::fs::write(&path, &oriented_jpeg).unwrap();
+
+        let p2560 = preview(&path, None, PreviewTier::P2560).unwrap();
+        // Zero-reencode passthrough preserves exact source JPEG bytes while reporting oriented dims.
+        assert_eq!(p2560.jpeg, oriented_jpeg);
+        assert_eq!((p2560.width, p2560.height), (200, 400));
+        let mapping = p2560.coordinate_mapping.as_ref().unwrap();
+        assert_eq!(mapping["orientation"], 6);
+        assert_eq!(mapping["full_width"], 200);
+        assert_eq!(mapping["full_height"], 400);
+
+        // Cascading P2560 -> T256 must apply EXIF orientation so the re-encoded thumbnail is upright.
+        let thumb = downsample_preview(&p2560, PreviewTier::T256).unwrap();
+        assert_eq!((thumb.width, thumb.height), (128, 256));
+        let decoded = image::load_from_memory(&thumb.jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (128, 256));
+
+        // Direct T256 decode also produces upright 128x256 with full_width=200, full_height=400.
+        let direct_thumb = preview(&path, None, PreviewTier::T256).unwrap();
+        assert_eq!((direct_thumb.width, direct_thumb.height), (128, 256));
+        let direct_mapping = direct_thumb.coordinate_mapping.as_ref().unwrap();
+        assert_eq!(direct_mapping["full_width"], 200);
+        assert_eq!(direct_mapping["full_height"], 400);
     }
 }
 
