@@ -44,6 +44,7 @@ const LIBRARY_COLUMNS: &str =
 // Bump when inspection semantics change. This lives only in the private cache
 // fingerprint, so old catalogs upgrade on access without rewriting user EXIF.
 pub(super) const INSPECTION_VERSION: &str = "inspect-v2";
+pub(super) const VIDEO_INSPECTION_VERSION: &str = "inspect-v3";
 const PREVIEW_MEMORY_ENTRIES: usize = 256;
 const PREVIEW_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 
@@ -484,6 +485,12 @@ impl Core {
             "CREATE TABLE IF NOT EXISTS app_settings(
                 key TEXT PRIMARY KEY NOT NULL,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS library_dir_watermarks(
+                library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+                dir_key TEXT NOT NULL,
+                mtime_nanos INTEGER NOT NULL,
+                PRIMARY KEY(library_id, dir_key)
             );",
         )?;
         nikon_upgrade::invalidate(&migration)?;

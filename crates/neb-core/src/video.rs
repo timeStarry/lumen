@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset, Local, Offset};
 use exif::{In, Tag};
 use image::{
     metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage,
@@ -257,6 +257,7 @@ struct BmffVideoInfo {
     white_balance: Option<String>,
     creation_iso: Option<String>,
     camera_captured_exif: Option<String>,
+    camera_captured_tz: Option<String>,
     embedded_jpegs: Vec<(u64, u64)>,
     ftyp_box: Option<Vec<u8>>,
     first_sample: Option<FirstVideoSample>,
@@ -320,8 +321,12 @@ fn inspect_bmff_detail<R: Read + Seek>(
     info.embedded_jpegs.sort_by_key(|a| std::cmp::Reverse(a.1));
     info.embedded_jpegs.dedup();
 
-    // Supplement missing camera/lens/exposure fields from the embedded preview JPEG's APP1 EXIF header.
-    if (info.model.is_none() || info.lens.is_none() || info.focal_length.is_none())
+    // Supplement missing camera/lens/exposure/capture-time fields from the embedded preview
+    // JPEG's APP1 EXIF header (crucial for Nikon Z-series MP4/MOV when NCTG omits or splits DateTimeOriginal).
+    if (info.model.is_none()
+        || info.lens.is_none()
+        || info.focal_length.is_none()
+        || info.camera_captured_exif.is_none())
         && !info.embedded_jpegs.is_empty()
     {
         let (off, len) = info.embedded_jpegs[0];
@@ -378,7 +383,7 @@ fn inspect_bmff_detail<R: Read + Seek>(
     }
     if !metadata.contains_key("Captured") {
         if let Some(exif_dt) = info.camera_captured_exif.as_deref() {
-            apply_exif_creation_date(exif_dt, &mut metadata);
+            apply_exif_creation_date(exif_dt, info.camera_captured_tz.as_deref(), &mut metadata);
         }
     }
     if !metadata.contains_key("Captured") {
@@ -389,10 +394,17 @@ fn inspect_bmff_detail<R: Read + Seek>(
             let unix_secs = (qt_secs - QUICKTIME_EPOCH_OFFSET) as i64;
             // Guard against implausible dates before 1980 or far future (> 2100).
             if (315_532_800..=4_102_444_800).contains(&unix_secs) {
-                if let Some(dt) = DateTime::from_timestamp(unix_secs, 0) {
+                // ISO/IEC 14496-12 defines mvhd.creation_time in UTC; convert to local
+                // wall-clock time so videos align with camera-local EXIF photo timelines.
+                if let Some(dt_utc) = DateTime::from_timestamp(unix_secs, 0) {
+                    let local = dt_utc.with_timezone(&Local);
                     metadata.insert(
                         "Captured".into(),
-                        dt.format("%Y:%m:%d %H:%M:%S").to_string(),
+                        local.format("%Y:%m:%d %H:%M:%S").to_string(),
+                    );
+                    metadata.insert(
+                        "Capture Time Zone".into(),
+                        format_fixed_offset(local.offset().fix()),
                     );
                 }
             }
@@ -1180,7 +1192,7 @@ fn nctg_type_size(dtype: u16) -> Option<usize> {
     match dtype {
         1 | 2 | 6 | 7 => Some(1),
         3 | 8 => Some(2),
-        4 | 9 | 11 => Some(4),
+        4 | 9 | 11 | 13 => Some(4),
         5 | 10 | 12 => Some(8),
         _ => None,
     }
@@ -1188,7 +1200,10 @@ fn nctg_type_size(dtype: u16) -> Option<usize> {
 
 fn plausible_nctg_tag(tag: u32) -> bool {
     let hi = tag >> 16;
-    matches!(hi, 0x0000 | 0x0001 | 0x0100 | 0x0110 | 0x0200) && tag != 0
+    matches!(
+        hi,
+        0x0000 | 0x0001 | 0x0100 | 0x0110 | 0x0120 | 0x0200 | 0x2000
+    ) && tag != 0
 }
 
 fn find_nctg_records_offset(data: &[u8]) -> Option<usize> {
@@ -1285,6 +1300,9 @@ fn parse_nikon_nctg(data: &[u8], info: &mut BmffVideoInfo) {
                 if let Some(dt) = read_ascii(val) {
                     info.camera_captured_exif = Some(dt);
                 }
+            }
+            0x0000_0013 | 0x0110_9011 | 0x0100_9011 if info.camera_captured_tz.is_none() => {
+                info.camera_captured_tz = read_ascii(val);
             }
             0x0000_0011 | 0x0110_9004 | 0x0100_9004 => {
                 if fallback_create_date.is_none() {
@@ -1504,7 +1522,12 @@ fn apply_parsed_exif(exif: &exif::Exif, info: &mut BmffVideoInfo) {
         info.focal_length_35mm = field_str(Tag::FocalLengthIn35mmFilm);
     }
     if info.camera_captured_exif.is_none() {
-        info.camera_captured_exif = field_str(Tag::DateTimeOriginal);
+        info.camera_captured_exif =
+            field_str(Tag::DateTimeOriginal).or_else(|| field_str(Tag::DateTimeDigitized));
+    }
+    if info.camera_captured_tz.is_none() {
+        info.camera_captured_tz =
+            field_str(Tag::OffsetTimeOriginal).or_else(|| field_str(Tag::OffsetTimeDigitized));
     }
 }
 
@@ -1688,7 +1711,31 @@ fn read_ilst_utf8_value<R: Read + Seek>(
     Ok(None)
 }
 
-fn apply_exif_creation_date(raw: &str, metadata: &mut BTreeMap<String, String>) {
+fn format_fixed_offset(offset: FixedOffset) -> String {
+    let secs = offset.local_minus_utc();
+    let sign = if secs < 0 { '-' } else { '+' };
+    let abs = secs.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    format!("{sign}{hours:02}:{mins:02}")
+}
+
+fn normalize_tz_offset(raw: &str) -> Option<String> {
+    let tz = raw.trim();
+    if tz.len() == 6 && matches!(tz.as_bytes()[0], b'+' | b'-') && tz.as_bytes()[3] == b':' {
+        Some(tz.to_owned())
+    } else if tz.len() == 5 && matches!(tz.as_bytes()[0], b'+' | b'-') {
+        Some(format!("{}:{}", &tz[0..3], &tz[3..5]))
+    } else {
+        None
+    }
+}
+
+fn apply_exif_creation_date(
+    raw: &str,
+    tz_offset: Option<&str>,
+    metadata: &mut BTreeMap<String, String>,
+) {
     let s = raw.trim();
     if s.len() < 19 {
         return;
@@ -1707,6 +1754,9 @@ fn apply_exif_creation_date(raw: &str, metadata: &mut BTreeMap<String, String>) 
             .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
         {
             metadata.insert("Captured".into(), normalized);
+            if let Some(tz) = tz_offset.and_then(normalize_tz_offset) {
+                metadata.insert("Capture Time Zone".into(), tz);
+            }
         }
     }
 }
@@ -1715,6 +1765,10 @@ fn apply_exif_creation_date(raw: &str, metadata: &mut BTreeMap<String, String>) 
 /// `"2026-08-12T18:45:09.250+08:00"`, or `"2026-08-12T10:45:09Z"` into Nebulume's
 /// canonical EXIF-compatible wall-clock `Captured`, `Capture Subsecond`, and
 /// `Capture Time Zone` metadata keys.
+///
+/// Explicit UTC (`Z`) timestamps are converted into the system's local wall-clock time so
+/// videos recorded by Android/DJI/export tools match camera-local EXIF photo timelines
+/// instead of being shifted by the UTC offset.
 fn apply_iso_creation_date(raw: &str, metadata: &mut BTreeMap<String, String>) {
     let s = raw.trim();
     if s.len() < 19 {
@@ -1727,6 +1781,40 @@ fn apply_iso_creation_date(raw: &str, metadata: &mut BTreeMap<String, String>) {
     if bytes[13] != b':' || bytes[16] != b':' {
         return;
     }
+    let mut rest = &s[19..];
+    let mut subsecond: Option<String> = None;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            subsecond = Some(digits.clone());
+        }
+        rest = &after_dot[digits.len()..];
+    }
+
+    let tz = rest.trim();
+    if tz.eq_ignore_ascii_case("Z") {
+        let rfc3339 = if bytes[10] == b' ' {
+            format!("{}T{}", &s[..10], &s[11..])
+        } else {
+            s.to_owned()
+        };
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(&rfc3339) {
+            let local = parsed.with_timezone(&Local);
+            metadata.insert(
+                "Captured".into(),
+                local.format("%Y:%m:%d %H:%M:%S").to_string(),
+            );
+            if let Some(digits) = subsecond {
+                metadata.insert("Capture Subsecond".into(), digits);
+            }
+            metadata.insert(
+                "Capture Time Zone".into(),
+                format_fixed_offset(local.offset().fix()),
+            );
+            return;
+        }
+    }
+
     let date_part = format!("{}:{}:{}", &s[0..4], &s[5..7], &s[8..10]);
     let time_part = &s[11..19];
     if !date_part
@@ -1741,26 +1829,11 @@ fn apply_iso_creation_date(raw: &str, metadata: &mut BTreeMap<String, String>) {
         return;
     }
     metadata.insert("Captured".into(), format!("{date_part} {time_part}"));
-
-    let mut rest = &s[19..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits: String = after_dot.chars().take_while(char::is_ascii_digit).collect();
-        if !digits.is_empty() {
-            metadata.insert("Capture Subsecond".into(), digits.clone());
-        }
-        rest = &after_dot[digits.len()..];
+    if let Some(digits) = subsecond {
+        metadata.insert("Capture Subsecond".into(), digits);
     }
-
-    let tz = rest.trim();
-    if tz.eq_ignore_ascii_case("Z") {
-        metadata.insert("Capture Time Zone".into(), "+00:00".into());
-    } else if tz.len() == 6 && matches!(tz.as_bytes()[0], b'+' | b'-') && tz.as_bytes()[3] == b':' {
-        metadata.insert("Capture Time Zone".into(), tz.to_owned());
-    } else if tz.len() == 5 && matches!(tz.as_bytes()[0], b'+' | b'-') {
-        metadata.insert(
-            "Capture Time Zone".into(),
-            format!("{}:{}", &tz[0..3], &tz[3..5]),
-        );
+    if let Some(normalized_tz) = normalize_tz_offset(tz) {
+        metadata.insert("Capture Time Zone".into(), normalized_tz);
     }
 }
 
@@ -1818,6 +1891,28 @@ fn inspect_ebml<R: Read + Seek>(input: &mut R, length: u64, ext: &str) -> Result
     if let Some(c) = codec {
         metadata.insert("Video Codec".into(), c.into());
     }
+    // Matroska SegmentInfo DateUTC (element ID 0x44 0x61, VINT size 0x88 = 8-byte signed nanos since 2001-01-01T00:00:00Z).
+    const MATROSKA_EPOCH_UNIX_SECS: i64 = 978_307_200;
+    if let Some(pos) = buf.windows(3).position(|w| w == [0x44, 0x61, 0x88]) {
+        if pos + 11 <= buf.len() {
+            let nanos = i64::from_be_bytes(buf[pos + 3..pos + 11].try_into().unwrap());
+            let unix_secs =
+                MATROSKA_EPOCH_UNIX_SECS.saturating_add(nanos.div_euclid(1_000_000_000));
+            if (315_532_800..=4_102_444_800).contains(&unix_secs) {
+                if let Some(dt_utc) = DateTime::from_timestamp(unix_secs, 0) {
+                    let local = dt_utc.with_timezone(&Local);
+                    metadata.insert(
+                        "Captured".into(),
+                        local.format("%Y:%m:%d %H:%M:%S").to_string(),
+                    );
+                    metadata.insert(
+                        "Capture Time Zone".into(),
+                        format_fixed_offset(local.offset().fix()),
+                    );
+                }
+            }
+        }
+    }
     Ok(Inspection {
         width: if width > 0 { width } else { 1920 },
         height: if height > 0 { height } else { 1080 },
@@ -1826,7 +1921,7 @@ fn inspect_ebml<R: Read + Seek>(input: &mut R, length: u64, ext: &str) -> Result
 }
 
 fn inspect_avi<R: Read + Seek>(input: &mut R, length: u64, ext: &str) -> Result<Inspection> {
-    let scan_len = length.min(4096) as usize;
+    let scan_len = length.min(16 * 1024) as usize;
     let mut buf = vec![0_u8; scan_len];
     input.seek(SeekFrom::Start(0))?;
     input.read_exact(&mut buf)?;
@@ -1859,6 +1954,21 @@ fn inspect_avi<R: Read + Seek>(input: &mut R, length: u64, ext: &str) -> Result<
     if let Some(secs) = duration_secs.filter(|s| *s > 0.0) {
         metadata.insert("Duration".into(), format_duration(secs));
         metadata.insert("Duration Seconds".into(), format!("{secs:.2}"));
+    }
+    for tag in [b"ICRD", b"IDIT"] {
+        if metadata.contains_key("Captured") {
+            break;
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == tag) {
+            if pos + 8 <= buf.len() {
+                let len = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                if (10..=64).contains(&len) && pos + 8 + len <= buf.len() {
+                    let raw = String::from_utf8_lossy(&buf[pos + 8..pos + 8 + len]);
+                    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+                    apply_exif_creation_date(trimmed, None, &mut metadata);
+                }
+            }
+        }
     }
     Ok(Inspection {
         width,
@@ -2174,6 +2284,52 @@ mod tests {
         assert!(
             px[0] > 180 && px[1] > 90 && px[2] < 70,
             "expected warm orange NCVW preview instead of small green NCTH: {px:?}"
+        );
+    }
+
+    #[test]
+    fn converts_explicit_utc_z_and_mvhd_timestamps_into_local_wall_clock() {
+        let iso_utc = "2026-11-21T08:27:00Z";
+        let bytes = build_synthetic_mov(false, Some(iso_utc));
+        let info = inspect_reader(&mut Cursor::new(&bytes), bytes.len() as u64, "mp4").unwrap();
+        let expected_local = DateTime::parse_from_rfc3339(iso_utc)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(
+            info.metadata["Captured"],
+            expected_local.format("%Y:%m:%d %H:%M:%S").to_string()
+        );
+        assert_eq!(
+            info.metadata["Capture Time Zone"],
+            format_fixed_offset(expected_local.offset().fix())
+        );
+
+        let mvhd_only = build_synthetic_mov(false, None);
+        let mvhd_info =
+            inspect_reader(&mut Cursor::new(&mvhd_only), mvhd_only.len() as u64, "mp4").unwrap();
+        let expected_mvhd =
+            DateTime::from_timestamp((3_800_000_000_u64 - QUICKTIME_EPOCH_OFFSET) as i64, 0)
+                .unwrap()
+                .with_timezone(&Local);
+        assert_eq!(
+            mvhd_info.metadata["Captured"],
+            expected_mvhd.format("%Y:%m:%d %H:%M:%S").to_string()
+        );
+    }
+
+    #[test]
+    fn matroska_date_utc_extracts_local_capture_time() {
+        let mut ebml = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F];
+        // DateUTC: 2026-08-12T10:00:00Z -> offset from 2001-01-01T00:00:00Z
+        let target_utc = DateTime::parse_from_rfc3339("2026-08-12T10:00:00Z").unwrap();
+        let nanos_since_2001 = (target_utc.timestamp() - 978_307_200) * 1_000_000_000;
+        ebml.extend_from_slice(&[0x44, 0x61, 0x88]);
+        ebml.extend_from_slice(&nanos_since_2001.to_be_bytes());
+        let info = inspect_reader(&mut Cursor::new(&ebml), ebml.len() as u64, "mkv").unwrap();
+        let expected_local = target_utc.with_timezone(&Local);
+        assert_eq!(
+            info.metadata["Captured"],
+            expected_local.format("%Y:%m:%d %H:%M:%S").to_string()
         );
     }
 }

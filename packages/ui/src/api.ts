@@ -17,9 +17,14 @@ export function execute<T>(
     desktop ? invoke<T>('execute', { command, params }) : demoCommand<T>(command, params);
   return command === 'asset.preview' ? schedulePreview(run, options) : run();
 }
-export async function chooseDirectory(title: string): Promise<string | null> {
+export async function chooseDirectory(title: string, defaultPath?: string): Promise<string | null> {
   if (!desktop) return null;
-  const selected = await open({ directory: true, multiple: false, title });
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title,
+    ...(defaultPath ? { defaultPath } : {}),
+  });
   return typeof selected === 'string' ? selected : null;
 }
 export async function chooseSave(defaultPath: string): Promise<string | null> {

@@ -323,7 +323,24 @@ export interface ScanResult {
   skipped: number;
   /** Missing photos matched to a moved or renamed file; their marks were kept. Local scans only. */
   moved?: number;
+  cancelled?: boolean;
   errors: { path: string; message: string }[];
+}
+export interface ScanProgress {
+  library_id: string;
+  phase: 'discovering' | 'indexing' | 'finalizing' | string;
+  discovered: number;
+  processed: number;
+  indexed: number;
+  skipped: number;
+  total: number;
+  current_folder: string;
+}
+export interface ScanStatus {
+  library_id: string;
+  active: boolean;
+  cancelling: boolean;
+  progress?: ScanProgress | null;
 }
 export interface TlsCertificate {
   endpoint: string;

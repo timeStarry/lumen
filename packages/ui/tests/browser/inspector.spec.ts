@@ -122,9 +122,16 @@ async function openInspector(
       case 'plugin:window|theme':
         result = 'dark';
         break;
+      case 'plugin:window|is_fullscreen':
+        result = false;
+        break;
+      case 'plugin:window|set_fullscreen':
       case 'plugin:window|set_theme':
       case 'plugin:window|set_title':
         result = null;
+        break;
+      case 'library.scan_quick':
+        result = { indexed: 0, skipped: 0, errors: [] };
         break;
       case 'watch_libraries':
         result = [];

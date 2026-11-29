@@ -8,6 +8,13 @@ import {
   type StorageConfig,
 } from './model';
 import { checkedConnection } from './workspace';
+import {
+  readLastPairRawJpeg,
+  readLibrarySyncPolicy,
+  writeLastPairRawJpeg,
+  writeLibrarySyncPolicy,
+  type LibrarySyncPolicy,
+} from './preferences';
 import Icon from './Icon';
 import TlsCertificatePanel from './TlsCertificatePanel';
 import StorageError from './StorageError';
@@ -142,7 +149,12 @@ export function LibraryDialog(props: {
   const [prefix, setPrefix] = createSignal(
     initialIsRemote ? props.existing?.source_prefix || props.initialPrefix || '' : '',
   );
-  const [pair, setPair] = createSignal(props.existing?.pair_raw_jpeg || false);
+  const [pair, setPair] = createSignal(
+    props.existing ? !!props.existing.pair_raw_jpeg : readLastPairRawJpeg(),
+  );
+  const [syncPolicy, setSyncPolicy] = createSignal<LibrarySyncPolicy>(
+    props.existing ? readLibrarySyncPolicy(props.existing.id) : 'auto',
+  );
   const [confirmBinding, setConfirmBinding] = createSignal(false);
   const bindingChanged = () =>
     !!props.existing &&
@@ -183,25 +195,25 @@ export function LibraryDialog(props: {
     setBusy(true);
     setError('');
     try {
-      props.onAdded(
-        await execute<Library>(props.existing ? 'library.update' : 'library.add', {
-          ...(props.existing ? { id: props.existing.id } : {}),
-          name: name().trim(),
-          pair_raw_jpeg: pair(),
-          ...(desktop
-            ? props.existing
-              ? bindingChanged()
-                ? sourceType() === 'local'
-                  ? { root: localRoot().trim() }
-                  : { storage_id: sourceId(), source_prefix: prefix().trim() }
-                : {}
-              : sourceType() === 'local'
+      const saved = await execute<Library>(props.existing ? 'library.update' : 'library.add', {
+        ...(props.existing ? { id: props.existing.id } : {}),
+        name: name().trim(),
+        pair_raw_jpeg: pair(),
+        ...(desktop
+          ? props.existing
+            ? bindingChanged()
+              ? sourceType() === 'local'
                 ? { root: localRoot().trim() }
-                : { storage_id: sourceId(), prefix: prefix().trim() }
-            : {}),
-        }),
-        changed,
-      );
+                : { storage_id: sourceId(), source_prefix: prefix().trim() }
+              : {}
+            : sourceType() === 'local'
+              ? { root: localRoot().trim() }
+              : { storage_id: sourceId(), prefix: prefix().trim() }
+          : {}),
+      });
+      if (!props.existing) writeLastPairRawJpeg(pair());
+      writeLibrarySyncPolicy(saved.id, syncPolicy());
+      props.onAdded(saved, changed);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -334,6 +346,25 @@ export function LibraryDialog(props: {
         <p class="field-help">
           同目录内各有一份的同名 RAW 与 JPEG 合并为一项，评级与裁剪分别保存。
         </p>
+        <Show when={desktop}>
+          <label>
+            自动检测新文件
+            <Select
+              aria-label="自动检测新文件"
+              value={syncPolicy()}
+              disabled={busy()}
+              options={[
+                { value: 'auto', label: '自动检测新文件（默认）' },
+                { value: 'on_open', label: '仅在打开或切换图库时检查' },
+                { value: 'manual', label: '仅手动点击扫描更新' },
+              ]}
+              onChange={(value) => setSyncPolicy(value as LibrarySyncPolicy)}
+            />
+          </label>
+          <p class="field-help">
+            基于目录修改时间戳快速识别新增或外部改动的照片，无改动时几乎不产生额外磁盘或网络开销。
+          </p>
+        </Show>
         <Show when={desktop && props.existing && !bindingChanged()}>
           <FingerprintControl
             libraryId={props.existing!.id}

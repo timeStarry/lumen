@@ -35,7 +35,7 @@ pub use imaging::{
     ExportColorSpace, ExportOptions,
 };
 pub use ingest_records::{Card, CardIdentity, ImportBatch, ImportPreset};
-pub use model::{Asset, Collection, Crop, Library, Location};
+pub use model::{Asset, Collection, Crop, Library, Location, ScanProgress, ScanReport};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
 
 pub fn image_kind(extension: &str) -> Option<&'static str> {

@@ -2,7 +2,7 @@ import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import Icon from './Icon';
 import { Button, IconButton, Progress, Spinner } from './ui';
-import type { TaskCenter } from './tasks';
+import { estimateTaskEta, type BackgroundTask, type TaskCenter } from './tasks';
 import './TaskPill.css';
 
 const VIEWPORT_GAP = 8;
@@ -18,9 +18,25 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
   let popoverEl: HTMLDivElement | undefined;
   const [open, setOpen] = createSignal(false);
   const [coords, setCoords] = createSignal({ left: VIEWPORT_GAP, top: VIEWPORT_GAP });
+  const [now, setNow] = createSignal(Date.now());
   const all = () => props.tasks.tasks();
   const active = () => props.tasks.running();
   const failed = () => props.tasks.failedCount();
+
+  createEffect(() => {
+    if (!open() || active().length === 0) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+
+  function taskDetailLine(task: BackgroundTask): string {
+    if (task.error) return task.error;
+    const eta = task.status === 'running' ? estimateTaskEta(task, now()) : undefined;
+    if (task.detail && eta) return `${task.detail} · 剩余${eta}`;
+    if (eta) return `剩余${eta}`;
+    return task.detail || '';
+  }
 
   function updateCoords() {
     if (!trigger) return;
@@ -208,8 +224,8 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
                           label={task.progressLabel || task.title}
                         />
                       </Show>
-                      <Show when={task.error || task.detail}>
-                        <p class="task-pill-row-detail">{task.error || task.detail}</p>
+                      <Show when={taskDetailLine(task)}>
+                        <p class="task-pill-row-detail">{taskDetailLine(task)}</p>
                       </Show>
                     </li>
                   )}

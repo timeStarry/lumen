@@ -42,6 +42,13 @@ import {
   writeOverlayFades,
   writeToolbarAutoHide,
 } from './overlay-layout';
+import {
+  VIEWER_PREFETCH_CHANGED_EVENT,
+  VIEWER_PREFETCH_OPTIONS,
+  readViewerPrefetchMode,
+  writeViewerPrefetchMode,
+  type ViewerPrefetchMode,
+} from './prefetch-preferences';
 import { setThemePreference, themeNotice, themePreference, type ThemePreference } from './theme';
 import { motionPreference, setMotionPreference, type MotionPreference } from './motion';
 import CacheSettings from './CacheSettings';
@@ -54,6 +61,9 @@ function CullingSettings() {
     readDefaultLibrarySort(),
   );
   const [autoMode, setAutoMode] = createSignal<AutoAdvanceMode>(readAutoAdvanceMode());
+  const [prefetchMode, setPrefetchMode] = createSignal<ViewerPrefetchMode>(
+    readViewerPrefetchMode(),
+  );
   const [pregenerate, setPregenerate] = createSignal(readPregenerate());
   const [watching, setWatching] = createSignal(readWatchLibraries());
   const [toolbarAutoHide, setToolbarAutoHide] = createSignal(readToolbarAutoHide(localStorage));
@@ -66,12 +76,15 @@ function CullingSettings() {
     const syncPrefs = () => {
       setAutoMode(readAutoAdvanceMode());
       setDefaultSort(readDefaultLibrarySort());
+      setPrefetchMode(readViewerPrefetchMode());
     };
     window.addEventListener('storage', syncPrefs);
     window.addEventListener(DEFAULT_SORT_CHANGED_EVENT, syncPrefs);
+    window.addEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncPrefs);
     onCleanup(() => {
       window.removeEventListener('storage', syncPrefs);
       window.removeEventListener(DEFAULT_SORT_CHANGED_EVENT, syncPrefs);
+      window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncPrefs);
     });
   });
   return (
@@ -103,6 +116,22 @@ function CullingSettings() {
               options={SORT_DIRECTION_OPTIONS}
             />
           </>
+        }
+      />
+      <ListRow
+        title="查看器预加载"
+        labelFor="viewer-prefetch-mode"
+        description="看图与选片时沿翻页方向提前解码后续照片（远端库仅预取轻量预览帧），切换几乎零等待。"
+        control={
+          <Select
+            id="viewer-prefetch-mode"
+            size="sm"
+            value={prefetchMode()}
+            onChange={(value) => {
+              setPrefetchMode(writeViewerPrefetchMode(value as ViewerPrefetchMode));
+            }}
+            options={VIEWER_PREFETCH_OPTIONS}
+          />
         }
       />
       <ListRow
