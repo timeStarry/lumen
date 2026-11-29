@@ -1,6 +1,7 @@
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createMemo, createSignal } from 'solid-js';
 import { execute } from '../api';
 import { errorMessage, type Collection } from '../model';
+import { readLastCollectionId, writeLastCollectionId } from '../preferences';
 import { Button, Dialog, TextInput } from '../ui';
 import './CollectionDialogs.css';
 
@@ -14,7 +15,15 @@ export function CollectionPickerDialog(props: {
   const [newName, setNewName] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
-  const manualCollections = () => props.collections.filter((item) => item.kind === 'manual');
+  const lastUsedId = createMemo(() => readLastCollectionId(props.libraryId));
+  const manualCollections = createMemo(() => {
+    const manual = props.collections.filter((item) => item.kind === 'manual');
+    const recent = lastUsedId();
+    if (!recent) return manual;
+    const hit = manual.find((item) => item.id === recent);
+    if (!hit) return manual;
+    return [hit, ...manual.filter((item) => item.id !== recent)];
+  });
 
   async function pickExisting(target: Collection) {
     setBusy(true);
@@ -24,6 +33,7 @@ export function CollectionPickerDialog(props: {
         id: target.id,
         asset_ids: props.assetIds,
       });
+      writeLastCollectionId(props.libraryId, res.collection.id);
       props.onPicked(res.collection, res.added);
     } catch (cause) {
       setError(errorMessage(cause));
@@ -45,6 +55,7 @@ export function CollectionPickerDialog(props: {
         kind: 'manual',
         asset_ids: props.assetIds,
       });
+      writeLastCollectionId(props.libraryId, created.id);
       props.onPicked(created, props.assetIds.length);
     } catch (cause) {
       setError(errorMessage(cause));
@@ -77,7 +88,10 @@ export function CollectionPickerDialog(props: {
                     onClick={() => void pickExisting(item)}
                   >
                     <span>{item.name}</span>
-                    <small>{item.item_count} 张</small>
+                    <small>
+                      {item.id === lastUsedId() ? '上次使用 · ' : ''}
+                      {item.item_count} 张
+                    </small>
                   </button>
                 </li>
               )}

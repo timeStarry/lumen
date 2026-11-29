@@ -48,6 +48,8 @@ export default function ViewerOverlay(props: {
   context: Omit<WidgetContext, 'histogram'>;
   visible: boolean;
   editing: boolean;
+  suppressHistogram?: boolean;
+  deferHistogram?: boolean;
   onEditing: (value: boolean) => void;
 }) {
   const [layout, setLayout] = createSignal<OverlayLayout>(readOverlay(localStorage, WIDGET_IDS));
@@ -57,13 +59,16 @@ export default function ViewerOverlay(props: {
     setLayout(next);
     writeOverlay(localStorage, next);
   };
-  const usesHistogram = createMemo(() =>
-    CORNERS.some((corner) => layout()[corner].some((id) => widgetById(id)?.needsHistogram)),
+  const usesHistogram = createMemo(
+    () =>
+      !props.suppressHistogram &&
+      CORNERS.some((corner) => layout()[corner].some((id) => widgetById(id)?.needsHistogram)),
   );
-  // Only fetched while a histogram widget is shown on a still photo; videos have no static pixel histogram.
+  // Only fetched while a histogram widget is shown on a still photo and after the main
+  // viewer frame finishes loading so histogram work never contends for the per-asset lock.
   const [histogram] = createResource(
     () =>
-      props.visible && usesHistogram() && props.asset.kind !== 'video'
+      props.visible && usesHistogram() && !props.deferHistogram && props.asset.kind !== 'video'
         ? imageRequestKey(props.asset)
         : undefined,
     (key) =>
@@ -75,7 +80,9 @@ export default function ViewerOverlay(props: {
   });
   const content = (id: string): JSX.Element | null => {
     const widget = widgetById(id);
-    return widget ? widget.render(props.asset, context()) : null;
+    if (!widget) return null;
+    if (props.suppressHistogram && !props.editing && widget.needsHistogram) return null;
+    return widget.render(props.asset, context());
   };
   const available = () =>
     widgetsNotIn(

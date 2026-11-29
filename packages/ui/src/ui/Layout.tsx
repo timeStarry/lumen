@@ -89,18 +89,128 @@ export function SinglePage(props: {
   );
 }
 
-/** Main column plus a 300px aside whose footer stays at the bottom. */
+/** Main column plus an aside (default 300px, optionally wider & resizable) whose footer stays at the bottom. */
 export function SplitPage(props: {
   main: JSX.Element;
   aside: JSX.Element;
   asideFooter?: JSX.Element;
   asideLabel?: string;
+  asideWidth?: number;
+  asideMinWidth?: number;
+  asideMaxWidth?: number;
+  asideStorageKey?: string;
   class?: string;
 }) {
+  let rootEl: HTMLDivElement | undefined;
+  let handleEl: HTMLDivElement | undefined;
+  const resizable = () =>
+    props.asideMinWidth !== undefined &&
+    props.asideMaxWidth !== undefined &&
+    props.asideMaxWidth > props.asideMinWidth;
+  const defaultWidth = () => props.asideWidth ?? 300;
+  const clampWidth = (value: number) => {
+    const min = props.asideMinWidth ?? 240;
+    const rawMax = props.asideMaxWidth ?? 560;
+    const containerW = rootEl?.getBoundingClientRect().width || 0;
+    const dynamicMax =
+      containerW > 0 ? Math.max(min, Math.min(rawMax, Math.floor(containerW * 0.48))) : rawMax;
+    return Math.round(Math.min(dynamicMax, Math.max(min, value)));
+  };
+  const readSavedWidth = (): number | undefined => {
+    if (!props.asideStorageKey) return undefined;
+    try {
+      const saved = Number(localStorage.getItem(props.asideStorageKey));
+      return Number.isFinite(saved) && saved > 0 ? clampWidth(saved) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const [liveWidth, setLiveWidth] = createSignal<number | undefined>(
+    readSavedWidth() ?? props.asideWidth,
+  );
+  const persistWidth = (value: number) => {
+    const next = clampWidth(value);
+    setLiveWidth(next);
+    if (props.asideStorageKey) {
+      try {
+        localStorage.setItem(props.asideStorageKey, String(next));
+      } catch {
+        /* Applies to this session only. */
+      }
+    }
+  };
+  const resetWidth = () => {
+    setLiveWidth(props.asideWidth);
+    if (props.asideStorageKey) {
+      try {
+        localStorage.removeItem(props.asideStorageKey);
+      } catch {
+        /* Ignore storage errors. */
+      }
+    }
+  };
+  function onResizerPointerDown(event: PointerEvent) {
+    if (event.button !== 0 || !handleEl) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const asideEl = handleEl.parentElement as HTMLElement | null;
+    const startWidth = asideEl?.getBoundingClientRect().width || liveWidth() || defaultWidth();
+    handleEl.setPointerCapture(event.pointerId);
+    document.documentElement.classList.add('nl-resizing');
+    const move = (next: PointerEvent) => persistWidth(startWidth + (startX - next.clientX));
+    const up = () => {
+      handleEl?.removeEventListener('pointermove', move);
+      handleEl?.removeEventListener('pointerup', up);
+      handleEl?.removeEventListener('pointercancel', up);
+      document.documentElement.classList.remove('nl-resizing');
+    };
+    handleEl.addEventListener('pointermove', move);
+    handleEl.addEventListener('pointerup', up);
+    handleEl.addEventListener('pointercancel', up);
+  }
+  function onResizerKeyDown(event: KeyboardEvent) {
+    const step = event.shiftKey ? 40 : 16;
+    const current = liveWidth() ?? defaultWidth();
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      persistWidth(current + step);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      persistWidth(current - step);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      resetWidth();
+    }
+  }
   return (
-    <div class={`nl-split${props.class ? ` ${props.class}` : ''}`}>
+    <div
+      ref={rootEl}
+      class={`nl-split${props.class ? ` ${props.class}` : ''}`}
+      style={
+        liveWidth() !== undefined
+          ? ({ '--nl-aside-width': `${liveWidth()}px` } as JSX.CSSProperties)
+          : undefined
+      }
+    >
       <div class="nl-split-main">{props.main}</div>
       <aside class="nl-split-aside" aria-label={props.asideLabel}>
+        <Show when={resizable()}>
+          <div
+            ref={handleEl}
+            class="nl-split-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖动调整右侧栏宽度"
+            aria-valuemin={props.asideMinWidth}
+            aria-valuemax={props.asideMaxWidth}
+            aria-valuenow={liveWidth() ?? defaultWidth()}
+            tabIndex={0}
+            title="拖动调整宽度，双击还原默认"
+            onPointerDown={onResizerPointerDown}
+            onDblClick={resetWidth}
+            onKeyDown={onResizerKeyDown}
+          />
+        </Show>
         <div class="nl-split-aside-body">{props.aside}</div>
         <Show when={props.asideFooter}>
           <div class="nl-split-aside-foot">{props.asideFooter}</div>

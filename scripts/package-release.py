@@ -231,7 +231,7 @@ def check_macos_updater_archive(path: Path) -> dict[str, int | str]:
         raise ReleaseError(f"Invalid macOS updater tar.gz archive {path}: {error}") from error
     required_members = {
         "Lumen.app/Contents/Info.plist",
-        "Lumen.app/Contents/MacOS/nebulume",
+        "Lumen.app/Contents/MacOS/lumen",
         "Lumen.app/Contents/_CodeSignature/CodeResources",
     }
     missing = sorted(required_members - members)
@@ -325,7 +325,7 @@ def package(args: argparse.Namespace) -> dict:
         "".join(f"{name}\0{record['sha256']}\n" for name, record in inputs.items()).encode("utf-8")
     ).hexdigest()
     target = resolve_path(args.target_dir) / "release"
-    exe_source = target / "nebulume.exe"
+    exe_source = target / "lumen.exe"
     installer_name = f"Lumen_{args.version}_x64-setup.exe"
     installer_source = target / "bundle/nsis" / installer_name
     exe_record = check_executable(exe_source, newest_input)

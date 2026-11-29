@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn install_kind_uses_uninstaller_beside_executable_on_windows() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("nebulume.exe");
+        let exe = dir.path().join("lumen.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         assert_eq!(
             install_kind(&exe, false, Platform::Windows),
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn macos_app_bundle_supports_updates_except_volumes_and_translocation() {
-        let installed = Path::new("/Applications/Lumen.app/Contents/MacOS/nebulume");
+        let installed = Path::new("/Applications/Lumen.app/Contents/MacOS/lumen");
         assert_eq!(
             install_kind(installed, false, Platform::MacOs),
             InstallKind::Installer
@@ -177,24 +177,24 @@ mod tests {
             install_kind(installed, true, Platform::MacOs),
             InstallKind::Development
         );
-        let user_apps = Path::new("/Users/demo/Applications/Lumen.app/Contents/MacOS/nebulume");
+        let user_apps = Path::new("/Users/demo/Applications/Lumen.app/Contents/MacOS/lumen");
         assert_eq!(
             install_kind(user_apps, false, Platform::MacOs),
             InstallKind::Installer
         );
-        let dmg_mount = Path::new("/Volumes/Lumen 0.2.2/Lumen.app/Contents/MacOS/nebulume");
+        let dmg_mount = Path::new("/Volumes/Lumen 0.2.2/Lumen.app/Contents/MacOS/lumen");
         assert_eq!(
             install_kind(dmg_mount, false, Platform::MacOs),
             InstallKind::Portable
         );
         let translocated = Path::new(
-            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/Lumen.app/Contents/MacOS/nebulume",
+            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/Lumen.app/Contents/MacOS/lumen",
         );
         assert_eq!(
             install_kind(translocated, false, Platform::MacOs),
             InstallKind::Portable
         );
-        let bare_binary = Path::new("/usr/local/bin/nebulume");
+        let bare_binary = Path::new("/usr/local/bin/lumen");
         assert_eq!(
             install_kind(bare_binary, false, Platform::MacOs),
             InstallKind::Portable
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn uninstaller_directory_is_not_an_installer() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("nebulume.exe");
+        let exe = dir.path().join("lumen.exe");
         std::fs::create_dir(dir.path().join("uninstall.exe")).unwrap();
         assert_eq!(
             install_kind(&exe, false, Platform::Windows),

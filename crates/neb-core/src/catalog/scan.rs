@@ -2,7 +2,8 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::SystemTime,
 };
 
@@ -17,12 +18,13 @@ use walkdir::WalkDir;
 use crate::{
     capture_time::{self, CaptureStatus},
     imaging,
-    model::{ScanError, ScanReport},
+    model::{ScanError, ScanProgress, ScanReport},
     Asset, Library,
 };
 
 use super::{
     collections, file_created_at, location_key, path_is_within, path_key, Core, INSPECTION_VERSION,
+    VIDEO_INSPECTION_VERSION,
 };
 
 const SCAN_BATCH_SIZE: usize = 250;
@@ -126,8 +128,154 @@ created_at=CASE WHEN assets.source_key IS NULL THEN excluded.created_at ELSE ass
 created_at_checked=CASE WHEN assets.source_key IS NULL THEN 1 ELSE assets.created_at_checked END,
 trashed_at=NULL,trash_path=NULL";
 
+struct DiscoveredLocalFile {
+    path: PathBuf,
+    path_string: String,
+    path_key: String,
+    kind: &'static str,
+    extension: String,
+    size: u64,
+    modified: SystemTime,
+    created_at: String,
+    stamp: String,
+    folder_label: String,
+}
+
+fn dir_mtime_nanos(info: &fs::Metadata) -> i64 {
+    info.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn relative_folder_label(canonical_root: &Path, path: &Path) -> String {
+    let parent = path.parent().unwrap_or(canonical_root);
+    parent
+        .strip_prefix(canonical_root)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+fn has_xmp_sidecar(xmp_keys: &HashSet<String>, image_path: &Path) -> bool {
+    if xmp_keys.is_empty() {
+        return false;
+    }
+    let stem_xmp = image_path.with_extension("xmp");
+    if let Some(s) = stem_xmp.to_str() {
+        if xmp_keys.contains(&path_key(s)) {
+            return true;
+        }
+    }
+    let mut full = image_path.as_os_str().to_os_string();
+    full.push(".xmp");
+    Path::new(&full)
+        .to_str()
+        .is_some_and(|s| xmp_keys.contains(&path_key(s)))
+}
+
 impl Core {
     pub fn scan(&self, library_id: &str) -> Result<ScanReport> {
+        self.scan_with_progress(library_id, None, |_| {})
+    }
+
+    /// Fast directory-mtime watermark check for automatic background sync.
+    /// Skips unchanged directories in milliseconds; falls back to full incremental
+    /// scan whenever any directory was added, removed, or modified.
+    pub fn scan_changed_dirs<F>(
+        &self,
+        library_id: &str,
+        cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> Result<ScanReport>
+    where
+        F: FnMut(ScanProgress),
+    {
+        let library = self.library(library_id)?;
+        let root = Path::new(&library.root);
+        ensure!(
+            root.is_dir(),
+            "E_OFFLINE: Library root is disconnected or unavailable"
+        );
+        let canonical_root = dunce::canonicalize(root)?;
+        ensure!(
+            path_key(&canonical_root.to_string_lossy()) == path_key(&library.root),
+            "E_PATH: Library root now resolves to a different directory"
+        );
+        let stored: HashMap<String, i64> = {
+            let db = self.db()?;
+            let mut stmt = db.prepare(
+                "SELECT dir_key, mtime_nanos FROM library_dir_watermarks WHERE library_id=?1",
+            )?;
+            let rows = stmt.query_map([library_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
+        };
+        if !stored.is_empty() {
+            let mut dirty = false;
+            let mut dir_count = 0usize;
+            for entry in WalkDir::new(&canonical_root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|entry| {
+                    if entry.depth() == 0 {
+                        return true;
+                    }
+                    if entry.file_type().is_dir() {
+                        let name = entry.file_name().to_string_lossy();
+                        return !name.starts_with('.') && !is_package_bundle_name(&name);
+                    }
+                    false
+                })
+            {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(ScanReport {
+                        cancelled: true,
+                        ..ScanReport::default()
+                    });
+                }
+                let Ok(entry) = entry else {
+                    dirty = true;
+                    break;
+                };
+                if !entry.file_type().is_dir() {
+                    continue;
+                }
+                let Some(path_str) = entry.path().to_str() else {
+                    dirty = true;
+                    break;
+                };
+                let Ok(meta) = entry.metadata() else {
+                    dirty = true;
+                    break;
+                };
+                dir_count += 1;
+                let key = path_key(path_str);
+                let mtime = dir_mtime_nanos(&meta);
+                if stored.get(&key).copied() != Some(mtime) {
+                    dirty = true;
+                    break;
+                }
+            }
+            if !dirty && dir_count == stored.len() {
+                return Ok(ScanReport::default());
+            }
+        }
+        self.scan_with_progress(library_id, cancel, on_progress)
+    }
+
+    pub fn scan_with_progress<F>(
+        &self,
+        library_id: &str,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<ScanReport>
+    where
+        F: FnMut(ScanProgress),
+    {
+        let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
         let library = self.library(library_id)?;
         let root = Path::new(&library.root);
         // A disconnected volume is not an empty library. Preserve the catalog.
@@ -182,6 +330,21 @@ impl Core {
         let mut seen_keys: HashSet<String> = HashSet::with_capacity(known_local.len());
         let mut pending_upserts: Vec<PreparedLocalUpsert> = Vec::new();
         let mut pending_patches: Vec<PendingPatch> = Vec::new();
+        let mut xmp_keys: HashSet<String> = HashSet::new();
+        let mut dir_watermarks: HashMap<String, i64> = HashMap::new();
+        let mut to_inspect: Vec<DiscoveredLocalFile> = Vec::new();
+        let mut discovered = 0usize;
+
+        on_progress(ScanProgress {
+            library_id: library_id.to_owned(),
+            phase: "discovering".into(),
+            discovered: 0,
+            processed: 0,
+            indexed: 0,
+            skipped: 0,
+            total: 0,
+            current_folder: String::new(),
+        });
 
         for entry in WalkDir::new(&canonical_root)
             .follow_links(false)
@@ -199,6 +362,17 @@ impl Core {
                 true
             })
         {
+            if is_cancelled() {
+                if !pending_patches.is_empty() {
+                    let _ = self.flush_scan_batch(
+                        &mut pending_upserts,
+                        &mut pending_patches,
+                        &mut report,
+                    );
+                }
+                report.cancelled = true;
+                return Ok(report);
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -209,6 +383,12 @@ impl Core {
                     continue;
                 }
             };
+            if entry.file_type().is_dir() {
+                if let (Some(path_str), Ok(meta)) = (entry.path().to_str(), entry.metadata()) {
+                    dir_watermarks.insert(path_key(path_str), dir_mtime_nanos(&meta));
+                }
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -219,90 +399,251 @@ impl Core {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if extension == "xmp" {
+                if let Some(path_str) = path.to_str() {
+                    xmp_keys.insert(path_key(path_str));
+                }
                 continue;
             }
             let Some(kind) = imaging::kind(&extension) else {
                 report.skipped += 1;
                 continue;
             };
+            discovered += 1;
+
+            let info = match entry.metadata() {
+                Ok(info) => info,
+                Err(error) => {
+                    report.errors.push(ScanError {
+                        path: path.to_string_lossy().into(),
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let Some(path_str) = path.to_str() else {
+                report.errors.push(ScanError {
+                    path: path.to_string_lossy().into(),
+                    message: "E_INVALID: Image path is not valid Unicode".into(),
+                });
+                continue;
+            };
+            let key = path_key(path_str);
+            let stamp = file_stamp(kind, &info);
+            let folder_label = relative_folder_label(&canonical_root, path);
 
             // Fast in-memory check for unchanged files under canonical_root.
-            if let (Some(path_str), Ok(info)) = (path.to_str(), entry.metadata()) {
-                let key = path_key(path_str);
-                let stamp = file_stamp(&info);
-                if let Some(known) = known_local.get(&key) {
-                    if !known.trashed
-                        && known.size == info.len()
-                        && known.modified_stamp == stamp
-                        && matches!(known.availability.as_str(), "available" | "unsupported")
-                    {
-                        seen_keys.insert(key);
-                        let created_at = file_created_at(&info);
-                        if !known.created_at_checked || known.created_at != created_at {
-                            pending_patches.push(PendingPatch::CreatedAt {
+            if let Some(known) = known_local.get(&key) {
+                if !known.trashed
+                    && known.size == info.len()
+                    && known.modified_stamp == stamp
+                    && matches!(known.availability.as_str(), "available" | "unsupported")
+                {
+                    seen_keys.insert(key);
+                    let created_at = file_created_at(&info);
+                    if !known.created_at_checked || known.created_at != created_at {
+                        pending_patches.push(PendingPatch::CreatedAt {
+                            id: known.id.clone(),
+                            created_at,
+                        });
+                    }
+                    if known.quick_hash.is_none() {
+                        if let Some(hash) = quick_hash(path, info.len()) {
+                            pending_patches.push(PendingPatch::QuickHash {
                                 id: known.id.clone(),
-                                created_at,
+                                hash,
                             });
                         }
-                        if known.quick_hash.is_none() {
-                            if let Some(hash) = quick_hash(path, info.len()) {
-                                pending_patches.push(PendingPatch::QuickHash {
-                                    id: known.id.clone(),
-                                    hash,
-                                });
-                            }
-                        }
-                        if !known.captured_at_checked {
-                            if let Ok(capture) = capture_time::read_path(path) {
-                                self.record_capture_time(
-                                    &known.id,
-                                    &known.modified_stamp,
-                                    &capture,
-                                )?;
-                            }
-                        }
-                        report.skipped += 1;
-                        if pending_upserts.len() + pending_patches.len() >= SCAN_BATCH_SIZE {
-                            self.flush_scan_batch(
-                                &mut pending_upserts,
-                                &mut pending_patches,
-                                &mut report,
-                            )?;
-                        }
-                        continue;
                     }
-                }
-            }
-
-            match prepare_local_upsert(
-                &library,
-                &canonical_root,
-                path,
-                kind,
-                &extension,
-                &known_local,
-            ) {
-                Ok(upsert) => {
-                    seen_keys.insert(upsert.path_key.clone());
-                    pending_upserts.push(upsert);
-                    if pending_upserts.len() + pending_patches.len() >= SCAN_BATCH_SIZE {
+                    if !known.captured_at_checked {
+                        if let Ok(capture) = capture_time::read_path(path) {
+                            self.record_capture_time(&known.id, &known.modified_stamp, &capture)?;
+                        }
+                    }
+                    report.skipped += 1;
+                    if pending_patches.len() >= SCAN_BATCH_SIZE {
                         self.flush_scan_batch(
                             &mut pending_upserts,
                             &mut pending_patches,
                             &mut report,
                         )?;
                     }
+                    if discovered.is_multiple_of(200) {
+                        on_progress(ScanProgress {
+                            library_id: library_id.to_owned(),
+                            phase: "discovering".into(),
+                            discovered,
+                            processed: report.skipped,
+                            indexed: report.indexed,
+                            skipped: report.skipped,
+                            total: 0,
+                            current_folder: folder_label,
+                        });
+                    }
+                    continue;
                 }
-                Err(error) => report.errors.push(ScanError {
-                    path: path.to_string_lossy().into(),
-                    message: format!("{error:#}"),
-                }),
+            }
+
+            to_inspect.push(DiscoveredLocalFile {
+                path: path.to_path_buf(),
+                path_string: path_str.to_owned(),
+                path_key: key,
+                kind,
+                extension,
+                size: info.len(),
+                modified: info.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                created_at: file_created_at(&info),
+                stamp,
+                folder_label,
+            });
+            if discovered.is_multiple_of(150) {
+                on_progress(ScanProgress {
+                    library_id: library_id.to_owned(),
+                    phase: "discovering".into(),
+                    discovered,
+                    processed: 0,
+                    indexed: 0,
+                    skipped: report.skipped,
+                    total: 0,
+                    current_folder: to_inspect
+                        .last()
+                        .map(|f| f.folder_label.clone())
+                        .unwrap_or_default(),
+                });
             }
         }
 
-        if !pending_upserts.is_empty() || !pending_patches.is_empty() {
+        if !pending_patches.is_empty() {
             self.flush_scan_batch(&mut pending_upserts, &mut pending_patches, &mut report)?;
         }
+
+        // Phase 2: Bounded parallel inspection of new/modified files in progressive 64-file
+        // batches so SMB / NAS latency is hidden and newly indexed photos appear live in UI.
+        let total_to_inspect = to_inspect.len();
+        let mut processed_new = 0usize;
+        if total_to_inspect > 0 {
+            on_progress(ScanProgress {
+                library_id: library_id.to_owned(),
+                phase: "indexing".into(),
+                discovered,
+                processed: 0,
+                indexed: report.indexed,
+                skipped: report.skipped,
+                total: total_to_inspect,
+                current_folder: to_inspect[0].folder_label.clone(),
+            });
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6);
+            const CHUNK_SIZE: usize = 64;
+            for chunk in to_inspect.chunks(CHUNK_SIZE) {
+                if is_cancelled() {
+                    report.cancelled = true;
+                    return Ok(report);
+                }
+                let outcomes: Vec<Result<PreparedLocalUpsert, ScanError>> =
+                    if chunk.len() >= 4 && worker_count > 1 {
+                        let threads = worker_count.min(chunk.len());
+                        let per_worker = chunk.len().div_ceil(threads);
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(threads);
+                            for slice in chunk.chunks(per_worker) {
+                                let library_ref = &library;
+                                let root_ref = &canonical_root;
+                                let known_ref = &known_local;
+                                let xmp_ref = &xmp_keys;
+                                handles.push(scope.spawn(move || {
+                                    slice
+                                        .iter()
+                                        .map(|item| {
+                                            prepare_discovered_upsert(
+                                                library_ref,
+                                                root_ref,
+                                                item,
+                                                known_ref,
+                                                xmp_ref,
+                                            )
+                                            .map_err(
+                                                |error| ScanError {
+                                                    path: item.path_string.clone(),
+                                                    message: format!("{error:#}"),
+                                                },
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                }));
+                            }
+                            let mut merged = Vec::with_capacity(chunk.len());
+                            for handle in handles {
+                                if let Ok(part) = handle.join() {
+                                    merged.extend(part);
+                                }
+                            }
+                            merged
+                        })
+                    } else {
+                        chunk
+                            .iter()
+                            .map(|item| {
+                                prepare_discovered_upsert(
+                                    &library,
+                                    &canonical_root,
+                                    item,
+                                    &known_local,
+                                    &xmp_keys,
+                                )
+                                .map_err(|error| ScanError {
+                                    path: item.path_string.clone(),
+                                    message: format!("{error:#}"),
+                                })
+                            })
+                            .collect()
+                    };
+
+                for outcome in outcomes {
+                    match outcome {
+                        Ok(upsert) => {
+                            seen_keys.insert(upsert.path_key.clone());
+                            pending_upserts.push(upsert);
+                        }
+                        Err(err) => report.errors.push(err),
+                    }
+                }
+                processed_new += chunk.len();
+                if !pending_upserts.is_empty() {
+                    self.flush_scan_batch(&mut pending_upserts, &mut pending_patches, &mut report)?;
+                }
+                on_progress(ScanProgress {
+                    library_id: library_id.to_owned(),
+                    phase: "indexing".into(),
+                    discovered,
+                    processed: processed_new,
+                    indexed: report.indexed,
+                    skipped: report.skipped,
+                    total: total_to_inspect,
+                    current_folder: chunk
+                        .last()
+                        .map(|f| f.folder_label.clone())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        if is_cancelled() {
+            report.cancelled = true;
+            return Ok(report);
+        }
+
+        on_progress(ScanProgress {
+            library_id: library_id.to_owned(),
+            phase: "finalizing".into(),
+            discovered,
+            processed: total_to_inspect,
+            indexed: report.indexed,
+            skipped: report.skipped,
+            total: total_to_inspect,
+            current_folder: String::new(),
+        });
 
         // Keep missing assets (including their edits) so reconnecting is lossless.
         // Rows previously indexed inside child macOS package bundles (.photoslibrary, .lrdata, etc.)
@@ -399,6 +740,26 @@ impl Core {
                 report.moved += 1;
             }
             transaction.commit()?;
+        }
+
+        // Persist directory mtime watermarks after a complete scan so subsequent automatic
+        // checks can skip unchanged directories in milliseconds.
+        if !dir_watermarks.is_empty() {
+            let mut db = self.db()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM library_dir_watermarks WHERE library_id=?1",
+                [library_id],
+            )?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO library_dir_watermarks(library_id,dir_key,mtime_nanos) VALUES(?1,?2,?3)",
+                )?;
+                for (dir_key, mtime_nanos) in dir_watermarks {
+                    ins.execute(params![library_id, dir_key, mtime_nanos])?;
+                }
+            }
+            tx.commit()?;
         }
         Ok(report)
     }
@@ -524,7 +885,7 @@ impl Core {
         );
         let info = fs::metadata(&path)?;
         let modified = info.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let stamp = file_stamp(&info);
+        let stamp = file_stamp(kind, &info);
         // A remote placeholder was registered before its file existed. On Windows
         // canonicalization may add a verbatim prefix only after that long cache
         // file exists. Keep the registered identity (including a refreshed cache
@@ -687,45 +1048,43 @@ impl Core {
     }
 }
 
-fn file_stamp(info: &fs::Metadata) -> String {
+fn file_stamp(kind: &str, info: &fs::Metadata) -> String {
     let modified = info.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let modified_nanos = modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{INSPECTION_VERSION}:{modified_nanos}")
+    let version = if kind == "video" {
+        VIDEO_INSPECTION_VERSION
+    } else {
+        INSPECTION_VERSION
+    };
+    format!("{version}:{modified_nanos}")
 }
 
-fn prepare_local_upsert(
+fn prepare_discovered_upsert(
     library: &Library,
     canonical_root: &Path,
-    path: &Path,
-    kind: &str,
-    extension: &str,
+    item: &DiscoveredLocalFile,
     known_local: &HashMap<String, KnownLocalAsset>,
+    xmp_keys: &HashSet<String>,
 ) -> Result<PreparedLocalUpsert> {
-    let path = dunce::canonicalize(path)?;
     ensure!(
-        path_is_within(&path, canonical_root),
+        path_is_within(&item.path, canonical_root),
         "E_PATH: File resolves outside the library root"
     );
-    let info = fs::metadata(&path)?;
-    let modified = info.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let stamp = file_stamp(&info);
-    let path_string = path
-        .to_str()
-        .context("E_INVALID: Image path is not valid Unicode")?
-        .to_owned();
-    let key = path_key(&path_string);
-    let is_new = !known_local.contains_key(&key);
+    let is_new = !known_local.contains_key(&item.path_key);
     let id = known_local
-        .get(&key)
+        .get(&item.path_key)
         .map(|known| known.id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let inspected = inspect_file_metadata(&path, info.len())?;
+    let inspected = inspect_file_metadata(&item.path, item.size)?;
     let (initial_rating, initial_flag, initial_color_label, initial_crop_json, initial_keywords) =
-        if is_new {
-            match crate::xmp::read_sidecar_for_image(&path).ok().flatten() {
+        if is_new && has_xmp_sidecar(xmp_keys, &item.path) {
+            match crate::xmp::read_sidecar_for_image(&item.path)
+                .ok()
+                .flatten()
+            {
                 Some(sidecar) => (
                     sidecar.rating,
                     sidecar.flag,
@@ -741,28 +1100,29 @@ fn prepare_local_upsert(
         } else {
             (None, None, None, None, Vec::new())
         };
-    let filename = path
+    let filename = item
+        .path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_owned();
-    let modified_at: DateTime<Utc> = modified.into();
+    let modified_at: DateTime<Utc> = item.modified.into();
     Ok(PreparedLocalUpsert {
         id,
         is_new,
         library_id: library.id.clone(),
-        path_string,
-        path_key: key,
+        path_string: item.path_string.clone(),
+        path_key: item.path_key.clone(),
         filename,
-        extension: extension.to_owned(),
-        kind: kind.to_owned(),
-        size: info.len(),
+        extension: item.extension.clone(),
+        kind: item.kind.to_owned(),
+        size: item.size,
         modified_at: modified_at.to_rfc3339(),
-        stamp,
+        stamp: item.stamp.clone(),
         inspected,
-        created_at: file_created_at(&info),
-        location_key: location_key(&library.source_prefix, canonical_root, &path),
-        quick_hash: quick_hash(&path, info.len()),
+        created_at: item.created_at.clone(),
+        location_key: location_key(&library.source_prefix, canonical_root, &item.path),
+        quick_hash: quick_hash(&item.path, item.size),
         initial_rating,
         initial_flag,
         initial_color_label,

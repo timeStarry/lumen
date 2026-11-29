@@ -2,7 +2,7 @@ import { For, Show, createMemo } from 'solid-js';
 import { chooseDirectory, desktop } from '../api';
 import { bytes, type ImportItem, type OrganizeRules, type RenameMode } from '../model';
 import { companionGroupKey, renamePrefixError } from '../workspace';
-import { Button, ListRow, Select, Switch, TextInput, Toggle } from '../ui';
+import { Button, Field, ListRow, Select, Switch, TextInput, Toggle } from '../ui';
 
 export { companionGroupKey };
 export { ImportLiveProgress, ImportPostActions } from './ImportExecution';
@@ -15,11 +15,12 @@ export function DualBackupSection(props: {
   enabled: boolean;
   path: string;
   disabled?: boolean;
+  stacked?: boolean;
   onToggle: (enabled: boolean) => void;
   onPathChange: (path: string) => void;
 }) {
   async function pickFolder() {
-    const chosen = await chooseDirectory('选择副盘备份目录');
+    const chosen = await chooseDirectory('选择副盘备份目录', props.path.trim() || undefined);
     if (chosen) props.onPathChange(chosen);
   }
   return (
@@ -37,35 +38,74 @@ export function DualBackupSection(props: {
         }
       />
       <Show when={props.enabled}>
-        <ListRow
-          title="副盘备份目录"
-          labelFor="import-backup-path"
-          description={props.path.trim() ? undefined : '请选择外置 SSD 或第二块硬盘上的备份目录'}
-          control={
-            <div class="import-inline-controls">
-              <TextInput
-                id="import-backup-path"
-                size="sm"
-                wrapClass="import-path-input"
-                value={props.path}
-                onInput={(e) => props.onPathChange(e.currentTarget.value)}
-                placeholder="/Volumes/BackupSSD/Ingest"
-                disabled={props.disabled}
-                invalid={!props.path.trim()}
-              />
-              <Show when={desktop}>
-                <Button
-                  size="sm"
-                  icon="folder-open"
-                  disabled={props.disabled}
-                  onClick={() => void pickFolder()}
-                >
-                  选择目录…
-                </Button>
-              </Show>
-            </div>
+        <Show
+          when={props.stacked}
+          fallback={
+            <ListRow
+              title="副盘备份目录"
+              labelFor="import-backup-path"
+              description={
+                props.path.trim() ? undefined : '请选择外置 SSD 或第二块硬盘上的备份目录'
+              }
+              control={
+                <div class="import-inline-controls">
+                  <TextInput
+                    id="import-backup-path"
+                    size="sm"
+                    wrapClass="import-path-input"
+                    value={props.path}
+                    onInput={(e) => props.onPathChange(e.currentTarget.value)}
+                    placeholder="/Volumes/BackupSSD/Ingest"
+                    disabled={props.disabled}
+                    invalid={!props.path.trim()}
+                  />
+                  <Show when={desktop}>
+                    <Button
+                      size="sm"
+                      icon="folder-open"
+                      disabled={props.disabled}
+                      onClick={() => void pickFolder()}
+                    >
+                      选择目录…
+                    </Button>
+                  </Show>
+                </div>
+              }
+            />
           }
-        />
+        >
+          <div class="import-stacked-row">
+            <Field
+              label="副盘备份目录"
+              help={props.path.trim() ? undefined : '请选择外置 SSD 或第二块硬盘上的备份目录'}
+            >
+              {(id, describedBy) => (
+                <div class="import-stacked-path">
+                  <TextInput
+                    id={id}
+                    aria-describedby={describedBy}
+                    size="sm"
+                    value={props.path}
+                    onInput={(e) => props.onPathChange(e.currentTarget.value)}
+                    placeholder="/Volumes/BackupSSD/Ingest"
+                    disabled={props.disabled}
+                    invalid={!props.path.trim()}
+                  />
+                  <Show when={desktop}>
+                    <Button
+                      size="sm"
+                      icon="folder-open"
+                      disabled={props.disabled}
+                      onClick={() => void pickFolder()}
+                    >
+                      选择…
+                    </Button>
+                  </Show>
+                </div>
+              )}
+            </Field>
+          </div>
+        </Show>
       </Show>
     </>
   );
@@ -80,45 +120,90 @@ const RENAME_OPTIONS: { value: RenameMode; label: string }[] = [
 export function RenameRuleSection(props: {
   rules: OrganizeRules;
   disabled?: boolean;
+  stacked?: boolean;
   onChange: (patch: Partial<OrganizeRules>) => void;
 }) {
   const mode = () => props.rules.rename_mode ?? 'keep';
   const prefixErr = () => renamePrefixError(props.rules.rename_prefix);
   return (
-    <>
-      <ListRow
-        title="导入重命名"
-        control={
-          <Select
-            size="sm"
-            aria-label="导入重命名"
-            value={mode()}
-            disabled={props.disabled}
-            onChange={(value) => props.onChange({ rename_mode: value as RenameMode })}
-            options={RENAME_OPTIONS}
+    <Show
+      when={props.stacked}
+      fallback={
+        <>
+          <ListRow
+            title="导入重命名"
+            control={
+              <Select
+                size="sm"
+                aria-label="导入重命名"
+                value={mode()}
+                disabled={props.disabled}
+                onChange={(value) => props.onChange({ rename_mode: value as RenameMode })}
+                options={RENAME_OPTIONS}
+              />
+            }
           />
-        }
-      />
-      <Show when={mode() !== 'keep'}>
-        <ListRow
-          title="命名前缀"
-          labelFor="import-rename-prefix"
-          description={prefixErr() || '同组 RAW + JPEG + XMP 自动保持同号主文件名'}
-          control={
-            <TextInput
-              id="import-rename-prefix"
-              size="sm"
-              aria-label="命名前缀"
-              value={props.rules.rename_prefix ?? ''}
-              disabled={props.disabled}
-              invalid={!!prefixErr()}
-              placeholder="例如 Wedding 或 Editorial"
-              onInput={(e) => props.onChange({ rename_prefix: e.currentTarget.value.trim() })}
+          <Show when={mode() !== 'keep'}>
+            <ListRow
+              title="命名前缀"
+              labelFor="import-rename-prefix"
+              description={prefixErr() || '同组 RAW + JPEG + XMP 自动保持同号主文件名'}
+              control={
+                <TextInput
+                  id="import-rename-prefix"
+                  size="sm"
+                  aria-label="命名前缀"
+                  value={props.rules.rename_prefix ?? ''}
+                  disabled={props.disabled}
+                  invalid={!!prefixErr()}
+                  placeholder="例如 Wedding 或 Editorial"
+                  onInput={(e) => props.onChange({ rename_prefix: e.currentTarget.value.trim() })}
+                />
+              }
             />
-          }
-        />
+          </Show>
+        </>
+      }
+    >
+      <div class="import-stacked-row">
+        <Field label="导入重命名">
+          {(id) => (
+            <Select
+              id={id}
+              size="sm"
+              aria-label="导入重命名"
+              value={mode()}
+              disabled={props.disabled}
+              onChange={(value) => props.onChange({ rename_mode: value as RenameMode })}
+              options={RENAME_OPTIONS}
+            />
+          )}
+        </Field>
+      </div>
+      <Show when={mode() !== 'keep'}>
+        <div class="import-stacked-row">
+          <Field
+            label="命名前缀"
+            error={prefixErr() || undefined}
+            help={prefixErr() ? undefined : '同组 RAW + JPEG + XMP 自动保持同号主文件名'}
+          >
+            {(id, describedBy) => (
+              <TextInput
+                id={id}
+                size="sm"
+                aria-label="命名前缀"
+                aria-describedby={describedBy}
+                value={props.rules.rename_prefix ?? ''}
+                disabled={props.disabled}
+                invalid={!!prefixErr()}
+                placeholder="例如 Wedding 或 Editorial"
+                onInput={(e) => props.onChange({ rename_prefix: e.currentTarget.value.trim() })}
+              />
+            )}
+          </Field>
+        </div>
       </Show>
-    </>
+    </Show>
   );
 }
 

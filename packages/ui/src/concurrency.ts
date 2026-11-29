@@ -101,17 +101,121 @@ export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Prom
     promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
 }
+function createChannelScheduler(thumbnailLimit: number, viewerLimit: number) {
+  if (!Number.isInteger(thumbnailLimit) || thumbnailLimit < 1)
+    throw new Error('Concurrency limit must be positive');
+  if (!Number.isInteger(viewerLimit) || viewerLimit < 1)
+    throw new Error('Concurrency limit must be positive');
+
+  let viewerActive = 0;
+  let thumbActive = 0;
+  const viewerWaiting: Array<{ start: () => void }> = [];
+  const thumbWaiting: Array<{ start: () => void }> = [];
+
+  function removeWaiting(list: Array<{ start: () => void }>, entry: { start: () => void }) {
+    const idx = list.indexOf(entry);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+
+  function drain() {
+    while (viewerActive < viewerLimit && viewerWaiting.length) {
+      viewerWaiting.shift()!.start();
+    }
+    // Pause new thumbnail dispatches while any viewer operation is active or waiting
+    // on the same channel so filmstrip/grid thumbnails do not starve SMB/network
+    // bandwidth needed by the interactive photo viewer.
+    while (
+      viewerActive === 0 &&
+      viewerWaiting.length === 0 &&
+      thumbActive < thumbnailLimit &&
+      thumbWaiting.length
+    ) {
+      thumbWaiting.pop()!.start();
+    }
+  }
+
+  function enqueue<T>(
+    lane: 'viewer' | 'thumbnail',
+    operation: () => Promise<T>,
+    options: QueueOptions = {},
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const { signal } = options;
+      const list = lane === 'viewer' ? viewerWaiting : thumbWaiting;
+      let pending = true;
+      const entry = { start };
+
+      function cancel() {
+        if (!pending) return;
+        pending = false;
+        removeWaiting(list, entry);
+        signal?.removeEventListener('abort', cancel);
+        reject(abortError());
+        drain();
+      }
+
+      function start() {
+        if (!pending) return;
+        if (signal?.aborted) {
+          cancel();
+          return;
+        }
+        pending = false;
+        signal?.removeEventListener('abort', cancel);
+        if (lane === 'viewer') viewerActive++;
+        else thumbActive++;
+        const detach = () => reject(abortError('Preview request cancelled in flight'));
+        if (options.rejectInFlightOnAbort)
+          signal?.addEventListener('abort', detach, { once: true });
+        const settle = () => {
+          signal?.removeEventListener('abort', detach);
+          if (lane === 'viewer') viewerActive--;
+          else thumbActive--;
+          drain();
+        };
+        try {
+          Promise.resolve(operation()).then(
+            (value) => {
+              settle();
+              resolve(value);
+            },
+            (error) => {
+              settle();
+              reject(error);
+            },
+          );
+        } catch (error) {
+          settle();
+          reject(error);
+        }
+      }
+
+      if (signal?.aborted) {
+        cancel();
+        return;
+      }
+      const canStartNow =
+        lane === 'viewer'
+          ? viewerActive < viewerLimit
+          : viewerActive === 0 && viewerWaiting.length === 0 && thumbActive < thumbnailLimit;
+      if (canStartNow) start();
+      else {
+        list.push(entry);
+        signal?.addEventListener('abort', cancel, { once: true });
+      }
+    });
+  }
+
+  return enqueue;
+}
+
 export function createPreviewScheduler(limits: { thumbnail?: number; viewer?: number } = {}) {
+  const thumbLimit = limits.thumbnail ?? 4;
+  const viewerLimit = limits.viewer ?? 2;
   const channels = {
-    local: {
-      thumbnail: createConcurrencyLimit(limits.thumbnail ?? 4, 'lifo'),
-      viewer: createConcurrencyLimit(limits.viewer ?? 2, 'fifo'),
-    },
-    remote: {
-      thumbnail: createConcurrencyLimit(limits.thumbnail ?? 4, 'lifo'),
-      viewer: createConcurrencyLimit(limits.viewer ?? 2, 'fifo'),
-    },
+    local: createChannelScheduler(thumbLimit, viewerLimit),
+    remote: createChannelScheduler(thumbLimit, viewerLimit),
   };
   return <T>(operation: () => Promise<T>, options: PreviewRequestOptions = {}): Promise<T> =>
-    channels[options.source ?? 'local'][options.priority ?? 'thumbnail'](operation, options);
+    channels[options.source ?? 'local'](options.priority ?? 'thumbnail', operation, options);
 }

@@ -37,7 +37,10 @@ fn relevant(kind: &EventKind, path: &Path, root: &Path) -> bool {
         return false;
     }
     match path.extension() {
-        Some(extension) => neb_core::is_image_extension(&extension.to_string_lossy()),
+        Some(extension) => {
+            let ext = extension.to_string_lossy();
+            neb_core::is_image_extension(&ext) || ext.eq_ignore_ascii_case("xmp")
+        }
         // No extension: a folder, whose move or removal changes what is inside.
         None => matches!(
             kind,
@@ -156,6 +159,7 @@ mod tests {
         let create = EventKind::Create(CreateKind::File);
         assert!(relevant(&create, Path::new("/photos/trip/a.JPG"), root));
         assert!(relevant(&create, Path::new("/photos/a.nef"), root));
+        assert!(relevant(&create, Path::new("/photos/a.xmp"), root));
         assert!(!relevant(&create, Path::new("/photos/notes.txt"), root));
         assert!(!relevant(&create, Path::new("/photos/.cache/a.jpg"), root));
         assert!(!relevant(&create, Path::new("/elsewhere/a.jpg"), root));

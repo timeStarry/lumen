@@ -116,11 +116,112 @@ impl Drop for ActiveImportGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct SingleScanTracker {
+    active: AtomicBool,
+    cancel: AtomicBool,
+    state: Mutex<Option<neb_core::ScanProgress>>,
+}
+
+#[derive(Default)]
+struct ScanProgressTracker {
+    by_library: Mutex<HashMap<String, Arc<SingleScanTracker>>>,
+}
+
+impl ScanProgressTracker {
+    fn entry(&self, library_id: &str) -> Arc<SingleScanTracker> {
+        let mut map = self.by_library.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(library_id.to_owned())
+                .or_insert_with(|| Arc::new(SingleScanTracker::default())),
+        )
+    }
+
+    fn status(&self, library_id: &str) -> Value {
+        let tracker = {
+            let map = self.by_library.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(library_id).cloned()
+        };
+        match tracker {
+            Some(entry) => {
+                let active = entry.active.load(Ordering::Acquire);
+                let cancelling = entry.cancel.load(Ordering::Acquire);
+                let progress = entry.state.lock().ok().and_then(|g| g.clone());
+                json!({
+                    "library_id": library_id,
+                    "active": active,
+                    "cancelling": cancelling,
+                    "progress": progress,
+                })
+            }
+            None => json!({
+                "library_id": library_id,
+                "active": false,
+                "cancelling": false,
+                "progress": Value::Null,
+            }),
+        }
+    }
+
+    fn cancel(&self, library_id: &str) -> Value {
+        let tracker = {
+            let map = self.by_library.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(library_id).cloned()
+        };
+        let active = tracker
+            .as_ref()
+            .is_some_and(|entry| entry.active.load(Ordering::Acquire));
+        if let Some(entry) = tracker {
+            if active {
+                entry.cancel.store(true, Ordering::Release);
+            }
+        }
+        json!({
+            "library_id": library_id,
+            "active": active,
+            "cancelling": active,
+        })
+    }
+}
+
+struct ActiveScanGuard {
+    tracker: Arc<SingleScanTracker>,
+}
+
+impl ActiveScanGuard {
+    fn begin(tracker: Arc<SingleScanTracker>) -> Self {
+        tracker.cancel.store(false, Ordering::Release);
+        if let Ok(mut state) = tracker.state.lock() {
+            *state = None;
+        }
+        tracker.active.store(true, Ordering::Release);
+        Self { tracker }
+    }
+
+    fn update(&self, progress: neb_core::ScanProgress) {
+        if let Ok(mut state) = self.tracker.state.lock() {
+            *state = Some(progress);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.tracker.cancel.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ActiveScanGuard {
+    fn drop(&mut self) {
+        self.tracker.cancel.store(false, Ordering::Release);
+        self.tracker.active.store(false, Ordering::Release);
+    }
+}
+
 pub struct Service {
     core: Arc<Core>,
     storage: Arc<Mutex<StorageRegistry>>,
     ingest: Mutex<IngestService>,
     import_progress: ImportProgressTracker,
+    scan_progress: ScanProgressTracker,
     cache_root: PathBuf,
     cache: Arc<CacheManager>,
     asset_operations: AssetOperations,
@@ -201,6 +302,25 @@ pub struct QuiesceReport {
     pub timed_out: bool,
 }
 
+pub enum PreviewProtocolResponse {
+    NotModified {
+        etag: String,
+    },
+    Image {
+        etag: String,
+        image: Arc<PreviewImage>,
+    },
+}
+
+fn etag_header_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    if_none_match.is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|candidate| candidate == etag || candidate == "*")
+    })
+}
+
 impl Service {
     /// Cancels running capture-index jobs, then waits (polling every 50 ms)
     /// until they have stopped and no preview write is pending, or `timeout`.
@@ -252,6 +372,7 @@ impl Service {
             storage: Arc::new(Mutex::new(StorageRegistry::open(data_dir.join("storage"))?)),
             ingest: Mutex::new(IngestService::open(data_dir.join("ingest"))?),
             import_progress: ImportProgressTracker::default(),
+            scan_progress: ScanProgressTracker::default(),
             cache_root: data_dir.join("remote-cache"),
             cache: Arc::new(CacheManager::open(
                 data_dir.join("catalog/catalog.sqlite3"),
@@ -501,6 +622,37 @@ impl Service {
         .map_err(Into::into)
     }
 
+    /// Single-pass preview protocol helper: computes the live cache key / ETag once,
+    /// honors `If-None-Match` (304), serves an already-warm memory hit directly
+    /// without re-acquiring file locks or repeating SMB stat/canonicalize calls,
+    /// and falls back to full locked rendering only on cache miss.
+    pub fn preview_response_with_mode(
+        &self,
+        id: &str,
+        tier: PreviewTier,
+        uncropped: bool,
+        prefer_raw: bool,
+        if_none_match: Option<&str>,
+    ) -> Result<PreviewProtocolResponse, CommandError> {
+        let (key, etag) = (|| -> Result<(String, String)> {
+            let asset = self.core.asset(id)?;
+            let key = self.preview_key_with_mode(&asset, tier, uncropped, prefer_raw)?;
+            let etag = Self::etag_for_key(&key);
+            Ok((key, etag))
+        })()
+        .map_err(CommandError::from)?;
+        if etag_header_matches(if_none_match, &etag) {
+            return Ok(PreviewProtocolResponse::NotModified { etag });
+        }
+        // `key` already encodes the live file mtime + size + crop (for local) or
+        // catalog/snapshot fingerprint (for remote), so an in-memory hit is guaranteed fresh.
+        if let Some(image) = self.previews.get(&key) {
+            return Ok(PreviewProtocolResponse::Image { etag, image });
+        }
+        let image = self.preview_image_with_mode(id, tier, uncropped, prefer_raw)?;
+        Ok(PreviewProtocolResponse::Image { etag, image })
+    }
+
     pub fn flush_xmp_for_external(&self, id: &str) -> Result<(), CommandError> {
         self.preview_entry(id, || {
             let _ = self.core.flush_asset_xmp_for_handoff(id)?;
@@ -594,19 +746,37 @@ impl Service {
         params: &Value,
     ) -> Result<Value> {
         let _active_guard = ActiveImportGuard::acquire(&self.import_progress)?;
-        let writer = {
+        let (writer, capability) = {
             let storage = self
                 .storage
                 .lock()
                 .map_err(|_| anyhow!("Storage state unavailable"))?;
-            // Only a location that passed the explicit write test accepts imports.
-            ensure!(
-                storage.write_capability(&source.id) == neb_storage::WriteCapability::Verified,
-                "E_WRITE_UNVERIFIED: Test writing to {} in Locations before importing to it",
-                source.name
-            );
-            storage.open_writer(&source.id)?
+            let capability = storage.write_capability_at(&source.id, &library.source_prefix);
+            (storage.open_writer(&source.id)?, capability)
         };
+        match capability {
+            neb_storage::WriteCapability::Verified => {}
+            neb_storage::WriteCapability::Unsupported => {
+                anyhow::bail!(
+                    "E_UNSUPPORTED: {} does not support safe non-overwriting writes",
+                    source.name
+                );
+            }
+            neb_storage::WriteCapability::Unverified => {
+                // Verify safe non-overwriting write support automatically in-place
+                // inside the target library prefix before uploading any asset.
+                let check = writer.probe_at(&library.source_prefix);
+                if check.write_capability != "verified" {
+                    anyhow::bail!(
+                        "{}",
+                        check.error.unwrap_or_else(|| format!(
+                            "E_WRITE_UNVERIFIED: Cannot safely write to {}",
+                            source.name
+                        ))
+                    );
+                }
+            }
+        }
         let include_likely = params
             .get("include_likely_duplicates")
             .and_then(Value::as_bool)
@@ -825,6 +995,13 @@ impl Service {
         };
         value["connected"] = json!(availability == "online");
         value["availability"] = json!(availability);
+        if let Some(s) = source.as_ref().filter(|s| s.kind != "local") {
+            if let Ok(storage) = self.storage.lock() {
+                value["write_capability"] = json!(storage
+                    .write_capability_at(&s.id, &library.source_prefix)
+                    .as_str());
+            }
+        }
         if source.as_ref().is_none_or(|s| s.kind == "local") {
             let (removable, volume_label, relocatable_path) =
                 detect_removable_library_mount(&library.root, availability == "online");
@@ -998,7 +1175,7 @@ impl Service {
         Ok(())
     }
 
-    fn scan_library(&self, id: &str) -> Result<Value> {
+    fn scan_library(&self, id: &str, quick: bool) -> Result<Value> {
         // Two paginated scans must not mark each other missing. This lease is
         // separate from asset/rebind leases, which are free during network I/O.
         let _scan = process_scoped_lock(&self.data_dir, "scan-locks", id, true)?;
@@ -1008,10 +1185,35 @@ impl Service {
             .as_deref()
             .map(|id| self.source(id))
             .transpose()?;
+        let tracker = self.scan_progress.entry(id);
+        let guard = ActiveScanGuard::begin(Arc::clone(&tracker));
+        guard.update(neb_core::ScanProgress {
+            library_id: id.to_owned(),
+            phase: "discovering".to_owned(),
+            discovered: 0,
+            processed: 0,
+            indexed: 0,
+            skipped: 0,
+            total: 0,
+            current_folder: String::new(),
+        });
         if source.as_ref().is_none_or(|source| source.kind == "local") {
-            let _library = process_library_lock(&self.data_dir, id, true)?;
+            // Shared library lock blocks structural rebind/remove while letting
+            // asset previews and browsing continue live during large scans.
+            let _library = process_library_lock(&self.data_dir, id, false)?;
             self.check_scan_binding(&library)?;
-            return self.core.dispatch("library.scan", json!({"library_id":id}));
+            let report = if quick {
+                self.core
+                    .scan_changed_dirs(id, Some(&tracker.cancel), |progress| {
+                        guard.update(progress);
+                    })?
+            } else {
+                self.core
+                    .scan_with_progress(id, Some(&tracker.cancel), |progress| {
+                        guard.update(progress);
+                    })?
+            };
+            return Ok(serde_json::to_value(report)?);
         }
         let source = source.expect("remote source checked above");
         let browser = self
@@ -1028,6 +1230,18 @@ impl Service {
             (0usize, 0usize, 0usize, 0usize);
         let mut errors = Vec::new();
         while let Some(prefix) = pending.pop_front() {
+            if guard.is_cancelled() {
+                let _ = self.flush_remote_scan_sidecars(
+                    &library,
+                    id,
+                    &browser,
+                    &xmp_keys,
+                    &mut new_remote_assets,
+                );
+                return Ok(
+                    json!({"indexed":indexed,"skipped":skipped,"errors":errors,"partial":true,"cancelled":true,"source_kind":source.kind,"cached_on_demand":true}),
+                );
+            }
             if !seen.insert(prefix.clone()) {
                 continue;
             }
@@ -1035,9 +1249,36 @@ impl Service {
                 seen.len() <= 2048,
                 "E_LIMIT: Remote scan exceeds 2048 directories; choose a smaller library folder"
             );
+            let folder_label = prefix
+                .strip_prefix(&library.source_prefix)
+                .unwrap_or(&prefix)
+                .trim_start_matches('/')
+                .to_owned();
+            guard.update(neb_core::ScanProgress {
+                library_id: id.to_owned(),
+                phase: "indexing".to_owned(),
+                discovered: entries_seen,
+                processed: indexed + skipped,
+                indexed,
+                skipped,
+                total: 0,
+                current_folder: folder_label.clone(),
+            });
             let mut cursor = None;
             let mut cursors = HashSet::new();
             loop {
+                if guard.is_cancelled() {
+                    let _ = self.flush_remote_scan_sidecars(
+                        &library,
+                        id,
+                        &browser,
+                        &xmp_keys,
+                        &mut new_remote_assets,
+                    );
+                    return Ok(
+                        json!({"indexed":indexed,"skipped":skipped,"errors":errors,"partial":true,"cancelled":true,"source_kind":source.kind,"cached_on_demand":true}),
+                    );
+                }
                 pages_seen += 1;
                 ensure!(pages_seen<=4096,"E_LIMIT: Remote scan exceeds 4096 pages; partial index retained, missing state unchanged");
                 // Network enumeration owns a snapshot, never the storage registry
@@ -1120,6 +1361,16 @@ impl Service {
                         }
                     }
                 }
+                guard.update(neb_core::ScanProgress {
+                    library_id: id.to_owned(),
+                    phase: "indexing".to_owned(),
+                    discovered: entries_seen,
+                    processed: indexed + skipped,
+                    indexed,
+                    skipped,
+                    total: 0,
+                    current_folder: folder_label.clone(),
+                });
                 let Some(next) = page.next_cursor else {
                     break;
                 };
@@ -1138,6 +1389,16 @@ impl Service {
             )?;
             xmp_keys.clear();
         }
+        guard.update(neb_core::ScanProgress {
+            library_id: id.to_owned(),
+            phase: "finalizing".to_owned(),
+            discovered: entries_seen,
+            processed: indexed + skipped,
+            indexed,
+            skipped,
+            total: indexed + skipped,
+            current_folder: String::new(),
+        });
         if errors.is_empty() {
             let _library = process_library_lock(&self.data_dir, id, true)?;
             self.check_scan_binding(&library)?;
@@ -1270,7 +1531,10 @@ impl Service {
                 let id = string(&params, "id")?;
                 Ok(json!({"id":id,"removed_assets":self.core.remove_library(id)?}))
             }
-            "library.scan" => self.scan_library(string(&params, "library_id")?),
+            "library.scan" => self.scan_library(string(&params, "library_id")?, false),
+            "library.scan_quick" => self.scan_library(string(&params, "library_id")?, true),
+            "library.scan.status" => Ok(self.scan_progress.status(string(&params, "library_id")?)),
+            "library.scan.cancel" => Ok(self.scan_progress.cancel(string(&params, "library_id")?)),
             "library.folders" => self.core.dispatch(command, params),
             "library.capture_index.status" => {
                 self.capture_index_status(string(&params, "library_id")?)
@@ -1341,14 +1605,60 @@ impl Service {
             )?),
             "storage.remove" => self.remove_storage(string(&params, "id")?),
             "storage.write_check" => {
-                // Explicit: writes and removes one small test object on the server.
+                // Writes and removes one small test object on the server, scoped to the
+                // target library prefix when provided (or falling back to a library prefix
+                // when the storage endpoint sits at a virtual NAS root).
                 let id = string(&params, "id")?;
-                let writer = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?
-                    .open_writer(id)?;
-                Ok(serde_json::to_value(writer.probe())?)
+                let explicit_prefix = if let Some(library_id) = params
+                    .get("library_id")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                {
+                    let library = self.core.library(library_id)?;
+                    ensure!(
+                        library.storage_id.as_deref() == Some(id),
+                        "E_INVALID: Library does not belong to storage {id}"
+                    );
+                    Some(library.source_prefix)
+                } else {
+                    params
+                        .get("prefix")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                let (writer, root_empty) = {
+                    let storage = self
+                        .storage
+                        .lock()
+                        .map_err(|_| anyhow!("Storage state unavailable"))?;
+                    let root_empty = storage
+                        .list()
+                        .into_iter()
+                        .find(|c| c.id == id)
+                        .is_some_and(|c| c.root.trim_matches('/').is_empty());
+                    (storage.open_writer(id)?, root_empty)
+                };
+                let check = if let Some(prefix) = explicit_prefix {
+                    writer.probe_at(&prefix)
+                } else {
+                    let root_check = writer.probe();
+                    if root_check.write_capability == "unverified" && root_empty {
+                        let fallback_prefix = self.core.libraries().ok().and_then(|libs| {
+                            libs.into_iter().find_map(|lib| {
+                                (lib.storage_id.as_deref() == Some(id)
+                                    && !lib.source_prefix.trim_matches('/').is_empty())
+                                .then_some(lib.source_prefix)
+                            })
+                        });
+                        match fallback_prefix {
+                            Some(prefix) => writer.probe_at(&prefix),
+                            None => root_check,
+                        }
+                    } else {
+                        root_check
+                    }
+                };
+                Ok(serde_json::to_value(check)?)
             }
             "storage.probe" => {
                 let request: AddStorageRequest =
@@ -1470,7 +1780,7 @@ impl Service {
                         .storage
                         .lock()
                         .map_err(|_| anyhow!("Storage state unavailable"))?
-                        .write_capability(&source.id)
+                        .write_capability_at(&source.id, &library.source_prefix)
                         .as_str());
                     return Ok(plan);
                 }
@@ -1534,7 +1844,7 @@ impl Service {
                         .max_by_key(|library| library.root.len());
                     if let Some(library) = target {
                         result["library_id"] = json!(library.id);
-                        match self.scan_library(&library.id) {
+                        match self.scan_library(&library.id, false) {
                             Ok(report) => result["indexing"] = report,
                             Err(error) => result["indexing_error"] = json!(format!("{error:#}")),
                         }
@@ -1876,5 +2186,48 @@ mod tests {
         let svc = Service::open(dir.path()).unwrap();
         let libraries = svc.execute("library.list", json!({})).unwrap();
         assert_eq!(libraries[0]["id"], id);
+    }
+
+    #[test]
+    fn quick_scan_skips_unchanged_dirs_and_detects_new_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let sub = source.path().join("day1");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.ppm"), b"P6\n1 1\n255\n\xff\x00\x00").unwrap();
+
+        let svc = Service::open(dir.path()).unwrap();
+        let lib = svc
+            .execute(
+                "library.add",
+                json!({"name":"快扫库", "root":source.path()}),
+            )
+            .unwrap();
+        let lib_id = lib["id"].as_str().unwrap();
+
+        let initial = svc
+            .execute("library.scan", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(initial["indexed"], 1);
+
+        let idle_status = svc
+            .execute("library.scan.status", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(idle_status["active"], false);
+
+        // Unchanged directories are skipped via directory mtime watermarks.
+        let noop = svc
+            .execute("library.scan_quick", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(noop["indexed"], 0);
+
+        // Adding a new folder/photo changes directory mtime and is picked up by scan_quick.
+        let sub2 = source.path().join("day2");
+        fs::create_dir(&sub2).unwrap();
+        fs::write(sub2.join("b.ppm"), b"P6\n1 1\n255\n\x00\xff\x00").unwrap();
+        let added = svc
+            .execute("library.scan_quick", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(added["indexed"], 1);
     }
 }

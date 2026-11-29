@@ -227,3 +227,39 @@ it('dispatches queued thumbnail previews in LIFO order while viewer lane stays F
   expect(thumbOrder).toEqual(['T3', 'T2', 'T1']);
   expect(viewerOrder).toEqual(['V1', 'V2']);
 });
+
+it('pauses queued thumbnails on the same channel while a viewer load is active', async () => {
+  const schedule = createPreviewScheduler({ thumbnail: 4, viewer: 2 });
+  const viewerGate = gate();
+  const events: string[] = [];
+
+  const viewer = schedule(
+    async () => {
+      events.push('viewer:start');
+      await viewerGate.promise;
+      events.push('viewer:end');
+    },
+    { source: 'local', priority: 'viewer' },
+  );
+
+  // Local thumbnails wait while local viewer is active, protecting SMB/disk bandwidth.
+  const localThumb = schedule(
+    async () => {
+      events.push('local-thumb');
+    },
+    { source: 'local', priority: 'thumbnail' },
+  );
+
+  // Other source channel (`remote`) remains completely isolated and runs immediately.
+  await schedule(
+    async () => {
+      events.push('remote-thumb');
+    },
+    { source: 'remote', priority: 'thumbnail' },
+  );
+
+  expect(events).toEqual(['viewer:start', 'remote-thumb']);
+  viewerGate.resolve();
+  await Promise.all([viewer, localThumb]);
+  expect(events).toEqual(['viewer:start', 'remote-thumb', 'viewer:end', 'local-thumb']);
+});

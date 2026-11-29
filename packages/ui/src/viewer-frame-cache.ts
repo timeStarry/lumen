@@ -3,8 +3,24 @@ import { untilAborted } from './concurrency';
 import type { Asset, Preview } from './model';
 import { loadImage } from './preview-url';
 
-const MAX_FRAMES = 12;
-const MAX_IMAGES = 14;
+let maxFrames = 16;
+let maxImages = 18;
+
+export function setViewerFramePoolLimit(limit: number): void {
+  const clamped = Math.max(8, Math.min(32, Math.round(limit)));
+  maxFrames = clamped;
+  maxImages = clamped + 2;
+  while (frameCache.size > maxFrames) {
+    const oldest = frameCache.keys().next().value;
+    if (oldest === undefined) break;
+    frameCache.delete(oldest);
+  }
+  while (imagePool.size > maxImages) {
+    const oldest = imagePool.keys().next().value;
+    if (oldest === undefined) break;
+    imagePool.delete(oldest);
+  }
+}
 
 export interface CachedViewerFrame {
   data: Preview;
@@ -48,7 +64,7 @@ export function getViewerFrame(key: string, alt: string): CachedViewerFrame | un
 export function rememberViewerFrame(key: string, data: Preview, image: HTMLImageElement): void {
   frameCache.delete(key);
   frameCache.set(key, { data, image });
-  while (frameCache.size > MAX_FRAMES) {
+  while (frameCache.size > maxFrames) {
     const oldest = frameCache.keys().next().value;
     if (oldest === undefined) break;
     frameCache.delete(oldest);
@@ -58,7 +74,7 @@ export function rememberViewerFrame(key: string, data: Preview, image: HTMLImage
 function rememberPoolEntry(url: string, entry: PoolEntry): void {
   imagePool.delete(url);
   imagePool.set(url, entry);
-  while (imagePool.size > MAX_IMAGES) {
+  while (imagePool.size > maxImages) {
     const oldest = imagePool.keys().next().value;
     if (oldest === undefined) break;
     imagePool.delete(oldest);
@@ -66,10 +82,14 @@ function rememberPoolEntry(url: string, entry: PoolEntry): void {
 }
 
 /**
- * Prefetches and decodes a local viewer-tier image in the background so forward/backward
+ * Prefetches and decodes a viewer-tier image in the background so forward/backward
  * navigation can adopt either the finished bitmap or the in-flight decode without re-requesting.
  */
-export function prefetchViewerImage(url: string, signal: AbortSignal): Promise<HTMLImageElement> {
+export function prefetchViewerImage(
+  url: string,
+  signal: AbortSignal,
+  source: 'local' | 'remote' = 'local',
+): Promise<HTMLImageElement> {
   const existing = imagePool.get(url);
   if (existing) {
     rememberPoolEntry(url, existing);
@@ -79,8 +99,8 @@ export function prefetchViewerImage(url: string, signal: AbortSignal): Promise<H
   image.className = 'main-photo';
   image.draggable = false;
   const request = schedulePreview(() => loadImage(url, image), {
-    source: 'local',
-    priority: 'viewer',
+    source,
+    priority: source === 'remote' ? 'thumbnail' : 'viewer',
     signal,
   });
   const entry: PoolEntry = { request };

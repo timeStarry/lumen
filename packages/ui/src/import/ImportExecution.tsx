@@ -7,22 +7,44 @@ import {
   type ImportResult,
   type ImportStatus,
 } from '../model';
+import { formatEtaSeconds } from '../tasks';
 import { Banner, Button, Progress } from '../ui';
 
 export function ImportLiveProgress(props: { running: boolean; label: string }) {
   const [progress, setProgress] = createSignal<ImportProgress>();
   const [cancelling, setCancelling] = createSignal(false);
+  const [speedBps, setSpeedBps] = createSignal<number>(0);
   createEffect(() => {
     if (!props.running) {
       setProgress(undefined);
       setCancelling(false);
+      setSpeedBps(0);
       return;
     }
     let stopped = false;
+    const startedAt = Date.now();
+    let prevBytes = 0;
+    let prevAt = startedAt;
+    let emaBps = 0;
     const poll = async () => {
       try {
         const status = await execute<ImportStatus>('import.status');
-        if (!stopped && status.active && status.progress) setProgress(status.progress);
+        if (!stopped && status.active && status.progress) {
+          const now = Date.now();
+          const copied = status.progress.copied_bytes;
+          const dt = (now - prevAt) / 1000;
+          if (dt >= 0.35 && copied > prevBytes) {
+            const inst = (copied - prevBytes) / dt;
+            emaBps = emaBps > 0 ? emaBps * 0.65 + inst * 0.35 : inst;
+            prevBytes = copied;
+            prevAt = now;
+            setSpeedBps(emaBps);
+          } else if (emaBps === 0 && copied > 0 && (now - startedAt) / 1000 >= 1) {
+            emaBps = copied / ((now - startedAt) / 1000);
+            setSpeedBps(emaBps);
+          }
+          setProgress(status.progress);
+        }
       } catch {
         /* Fallback to indeterminate busy indicator when status is unavailable. */
       }
@@ -41,6 +63,12 @@ export function ImportLiveProgress(props: { running: boolean; label: string }) {
     if (p.total_items > 0) return Math.min(1, p.done_items / p.total_items);
     return undefined;
   };
+  const etaText = () => {
+    const p = progress();
+    const bps = speedBps();
+    if (!p || bps <= 0 || p.total_bytes <= p.copied_bytes) return '';
+    return formatEtaSeconds((p.total_bytes - p.copied_bytes) / bps);
+  };
   return (
     <Show when={props.running}>
       <div class="import-live-progress" role="status">
@@ -51,6 +79,8 @@ export function ImportLiveProgress(props: { running: boolean; label: string }) {
               <span>
                 {p().done_items} / {p().total_items} 项 · {bytes(p().copied_bytes)} /{' '}
                 {bytes(p().total_bytes)}
+                <Show when={speedBps() > 0}> · {bytes(Math.round(speedBps()))}/s</Show>
+                <Show when={etaText()}> · 剩余{etaText()}</Show>
                 <Show when={(p().backup_copied ?? 0) > 0}> · 副盘 {p().backup_copied} 项</Show>
               </span>
               <Show when={p().current_file}>

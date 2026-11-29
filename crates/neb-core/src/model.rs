@@ -149,5 +149,20 @@ pub struct ScanReport {
     pub indexed: usize,
     pub skipped: usize,
     pub moved: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     pub errors: Vec<ScanError>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScanProgress {
+    pub library_id: String,
+    /// `discovering`, `indexing`, or `finalizing`.
+    pub phase: String,
+    pub discovered: usize,
+    pub processed: usize,
+    pub indexed: usize,
+    pub skipped: usize,
+    pub total: usize,
+    pub current_folder: String,
 }

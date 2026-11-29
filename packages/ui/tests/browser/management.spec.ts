@@ -85,6 +85,13 @@ async function fixture(page: Page, handler?: (call: Call) => unknown | Promise<u
               error: null,
             };
             break;
+          case 'storage.write_check':
+            result = {
+              id: String(call.params.id),
+              write_capability: 'verified',
+              checked_at: '2026-11-13T00:00:00Z',
+            };
+            break;
           case 'system.info':
             result = { originals_read_only: true };
             break;
@@ -807,7 +814,6 @@ test('local libraries are created directly from a directory and become import ta
   ).toHaveCount(1);
   await targetPopover.locator('[role="option"][data-value="direct-local"]').click();
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
-  await page.getByRole('button', { name: '生成导入计划', exact: true }).click();
   await expect
     .poll(() => calls.find((call) => call.command === 'import.plan')?.params.destination)
     .toBe(root);
@@ -924,15 +930,13 @@ test('card imports target local libraries, retain review across navigation and c
   await expect(importTargets.locator('[role="option"]')).toHaveCount(3);
   await importTargets.locator(`[role="option"][data-value=${JSON.stringify(local.id)}]`).click();
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
-  await page.getByRole('button', { name: '生成导入计划' }).click();
   await expect(page.getByText('待复制', { exact: true })).toBeVisible();
   await expect(page.getByText('没有拍摄日期，归入 unknown-date')).toBeVisible();
-  await expect(page.getByRole('button', { name: '开始导入' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /开始导入/ })).toBeEnabled();
   await nav(page, '设置').click();
   await nav(page, '导入').click();
   await expect(page.getByText('待复制', { exact: true })).toBeVisible();
-  await page.getByRole('checkbox', { name: '我已核对来源、目标和导入计划' }).check();
-  await page.getByRole('button', { name: '开始导入' }).click();
+  await page.getByRole('button', { name: /开始导入/ }).click();
   await expect(page.getByText('图片库已更新。', { exact: true })).toBeVisible();
   await expect(
     page.getByText('Destination does not support hard links', { exact: true }),
@@ -946,7 +950,7 @@ test('card imports target local libraries, retain review across navigation and c
   await expect(page.locator('.import-history-item')).toHaveCount(0);
   await page.keyboard.press('Escape');
   await page.screenshot({ path: 'test-results/management-import.png' });
-  await page.getByRole('button', { name: '继续导入', exact: true }).click();
+  await page.getByRole('button', { name: '导入其他来源', exact: true }).click();
   await page.getByRole('button', { name: '历史', exact: true }).click();
   await expect(page.locator('.import-history-item')).toHaveCount(1);
   await expect(page.locator('.import-history-item')).toContainText('部分完成');
@@ -1051,8 +1055,16 @@ test('an offline NAS library is greyed, explains why, keeps marks usable and blo
   // Browsing the existing index still works while the location is offline.
   await expect(page.getByRole('button', { name: /Mountain\.png/ })).toBeVisible();
   expect(calls.some((call) => call.command === 'library.scan')).toBe(false);
+  const checkCountBefore = calls.filter((call) => call.command === 'storage.check').length;
   await banner.getByRole('button', { name: '检查连接' }).click();
-  await expect(page.getByRole('heading', { name: '位置' })).toBeVisible();
+  await expect
+    .poll(() => calls.filter((call) => call.command === 'storage.check').length)
+    .toBeGreaterThan(checkCountBefore);
+  await expect(
+    page.locator('.nl-page-header:visible').getByRole('heading', { name: 'NAS 旅行' }),
+  ).toBeVisible();
+  await banner.getByRole('button', { name: '连接设置' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
 });
 
 test('a registered card applies its default preset, and import leads straight into culling the batch', async ({
@@ -1168,12 +1180,10 @@ test('a registered card applies its default preset, and import leads straight in
   await expect
     .poll(() => calls.find((call) => call.command === 'card.update')?.params)
     .toEqual({ id: card.id, default_preset_id: preset.id });
-  await page.getByRole('button', { name: '生成导入计划' }).click();
-  expect(calls.find((call) => call.command === 'import.plan')?.params.rules).toMatchObject(
-    preset.rules,
-  );
-  await page.getByRole('checkbox', { name: '我已核对来源、目标和导入计划' }).check();
-  await page.getByRole('button', { name: '开始导入' }).click();
+  await expect
+    .poll(() => calls.filter((call) => call.command === 'import.plan').at(-1)?.params.rules)
+    .toMatchObject(preset.rules);
+  await page.getByRole('button', { name: /开始导入/ }).click();
   expect(calls.find((call) => call.command === 'import.execute')?.params).toMatchObject({
     card_id: card.id,
   });
@@ -1187,7 +1197,7 @@ test('a registered card applies its default preset, and import leads straight in
   await expect(page.getByLabel('导入批次')).toHaveAttribute('data-value', 'batch-1');
 });
 
-test('a NAS import is planned by library id and blocked until the location passes a write test', async ({
+test('a NAS import automatically verifies write capability in place without jumping to Locations', async ({
   page,
 }) => {
   let capability = 'unverified';
@@ -1195,7 +1205,7 @@ test('a NAS import is planned by library id and blocked until the location passe
     if (call.command === 'storage.list') return [{ ...nas, write_capability: capability }];
     if (call.command === 'storage.write_check') {
       capability = 'verified';
-      return { id: nas.id, write_capability: 'verified', checked_at: '2026-10-23' };
+      return { id: nas.id, prefix: 'trips', write_capability: 'verified', checked_at: '2026-10-23' };
     }
     if (call.command === 'import.plan')
       return {
@@ -1240,29 +1250,24 @@ test('a NAS import is planned by library id and blocked until the location passe
   });
   await nav(page, '导入').click();
   await selectChoice(page.getByLabel('目标图片库'), remote.id);
+  await expect
+    .poll(() => calls.find((call) => call.command === 'storage.write_check')?.params)
+    .toMatchObject({ id: nas.id, library_id: remote.id });
+  await expect(
+    page.getByRole('complementary', { name: '导入设置与操作' }).getByText('可写入', { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: '去测试写入' })).toHaveCount(0);
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
-  await page.getByRole('button', { name: '生成导入计划' }).click();
   await expect
     .poll(() => calls.find((call) => call.command === 'import.plan')?.params)
     .toMatchObject({ library_id: remote.id });
   expect(calls.find((call) => call.command === 'import.plan')?.params.destination).toBeUndefined();
   await expect(
-    page.getByRole('table', { name: '导入文件' }).getByText('疑似重复', { exact: true }),
+    page.getByRole('list', { name: '导入文件列表' }).getByText('疑似重复', { exact: true }),
   ).toBeVisible();
-  await expect(page.getByText(/需要先在“位置”中对这个网络位置“测试写入”/)).toBeVisible();
-  await page.getByRole('checkbox', { name: '我已核对来源、目标和导入计划' }).check();
-  await expect(page.getByRole('button', { name: '开始导入' })).toBeDisabled();
-  await page.getByRole('button', { name: '前往位置' }).click();
-  await page.getByRole('button', { name: '测试写入' }).click();
-  await expect(page.getByRole('button', { name: '可导入' })).toBeVisible();
-  expect(calls.some((call) => call.command === 'storage.write_check')).toBe(true);
-  await nav(page, '导入').click();
-  await page.getByRole('button', { name: '返回修改' }).click();
-  await selectChoice(page.getByLabel('目标图片库'), remote.id);
-  await page.getByRole('button', { name: '生成导入计划' }).click();
+  await expect(page.getByRole('button', { name: '前往位置' })).toHaveCount(0);
   await page.getByRole('checkbox', { name: /仍然导入疑似重复项/ }).check();
-  await page.getByRole('checkbox', { name: '我已核对来源、目标和导入计划' }).check();
-  await page.getByRole('button', { name: '开始导入' }).click();
+  await page.getByRole('button', { name: /开始导入/ }).click();
   await expect
     .poll(() => calls.find((call) => call.command === 'import.execute')?.params)
     .toMatchObject({ plan_id: 'nas-plan', library_id: remote.id, include_likely_duplicates: true });
@@ -1374,17 +1379,20 @@ test('at 1024×700 the header view switch goes icon-only and nothing overlaps', 
     expect(boxes[i][0]).toBeGreaterThanOrEqual(boxes[i - 1][1] - 0.5);
 });
 
-test('import shows one progress indicator and one primary action per step', async ({ page }) => {
+test('import uses a single-screen workbench with one primary action and history drawer', async ({
+  page,
+}) => {
   await fixture(page);
   await nav(page, '导入').click();
   const header = page.locator('.nl-page-header:visible');
   await expect(header.getByRole('heading', { name: '导入' })).toBeVisible();
-  await expect(header.getByRole('list', { name: '导入步骤' })).toBeVisible();
   await expect(
     page.locator('.import-stepper, .import-card-index, .import-route-arrow'),
   ).toHaveCount(0);
   await expect(page.locator('.nl-btn--primary:visible')).toHaveCount(1);
-  await expect(page.getByRole('button', { name: '生成导入计划' })).toHaveClass(/nl-btn--primary/);
+  await expect(
+    page.getByRole('complementary', { name: '导入设置与操作' }).getByRole('button', { name: '扫描来源' }),
+  ).toHaveClass(/nl-btn--primary/);
   // History moved into a drawer.
   await expect(page.getByRole('complementary', { name: '导入历史' })).toHaveCount(0);
   await header.getByRole('button', { name: '历史' }).click();
@@ -1397,25 +1405,36 @@ test('the setup aside summarises the route and shows where files will land', asy
   await fixture(page);
   await nav(page, '导入').click();
   await selectChoice(page.getByLabel('目标图片库'), local.id);
-  const aside = page.getByRole('complementary', { name: '将会导入' });
+  const aside = page.getByRole('complementary', { name: '导入设置与操作' });
   await expect(aside).toContainText('本地摄影');
   await expect(aside).toContainText('按拍摄日期');
   await expect(aside.locator('.organize-example')).toContainText('DSC_0001.NEF');
 });
 
-test('an unverified network target keeps 开始导入 disabled and says why in the aside', async ({
+test('a read-only or failing network target keeps 开始导入 disabled and refreshes in place', async ({
   page,
 }) => {
+  let writable = false;
   await fixture(page, (call) => {
+    if (call.command === 'storage.write_check')
+      return writable
+        ? { id: nas.id, write_capability: 'verified', checked_at: '2026-10-23' }
+        : {
+            id: nas.id,
+            write_capability: 'unverified',
+            error: 'Storage request failed with HTTP 403',
+            checked_at: '2026-10-23',
+          };
     if (call.command === 'import.plan')
       return {
         id: 'nas-plan',
         source: call.params.source,
         destination: '',
+        library_id: remote.id,
         duplicate_count: 0,
         total_bytes: 10,
         warnings: [],
-        write_capability: 'unverified',
+        write_capability: writable ? 'verified' : 'unverified',
         items: [{ source: 'E:\\a.png', relative_path: 'a.png', size: 10, status: 'pending' }],
       };
     return undefined;
@@ -1423,11 +1442,58 @@ test('an unverified network target keeps 开始导入 disabled and says why in t
   await nav(page, '导入').click();
   await selectChoice(page.getByLabel('目标图片库'), remote.id);
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
-  await page.getByRole('button', { name: '生成导入计划' }).click();
-  const aside = page.getByRole('complementary', { name: '导入计划摘要' });
-  await expect(aside).toContainText('需要先');
-  await page.getByRole('checkbox', { name: '我已核对来源、目标和导入计划' }).check();
-  await expect(aside.getByRole('button', { name: '开始导入' })).toBeDisabled();
+  const aside = page.getByRole('complementary', { name: '导入设置与操作' });
+  await expect(aside).toContainText('HTTP 403');
+  await expect(aside.getByRole('button', { name: /开始导入/ })).toBeDisabled();
+  writable = true;
+  await aside.getByRole('button', { name: '重新检测' }).click();
+  await expect(aside.getByRole('button', { name: /开始导入/ })).toBeEnabled();
+});
+
+test('batch dock renders numberless star icons and never clips trash or clear buttons across viewports', async ({
+  page,
+}) => {
+  await fixture(page, (call) => {
+    if (call.command === 'asset.list')
+      return {
+        items: [
+          { ...photo, id: 'p-1', filename: 'A.png', library_id: local.id },
+          { ...photo, id: 'p-2', filename: 'B.png', library_id: local.id },
+        ],
+        total: 2,
+      };
+    if (call.command === 'asset.ids') return { ids: ['p-1', 'p-2'], total: 2 };
+    return undefined;
+  });
+  await page.getByRole('button', { name: '打开图片库 本地摄影' }).click();
+  const cells = page.locator('.thumbnail');
+  await expect(cells).toHaveCount(2);
+  await cells.first().click();
+  await page.keyboard.press('ControlOrMeta+a');
+  const dock = page.getByRole('toolbar', { name: '批量操作' });
+  await expect(dock).toBeVisible();
+  const ratingGroup = dock.getByRole('group', { name: '批量评级' });
+  for (const value of [1, 2, 3, 4, 5]) {
+    const starBtn = ratingGroup.getByRole('button', { name: `将所选照片评为 ${value} 星` });
+    await expect(starBtn).toBeVisible();
+    expect((await starBtn.textContent())?.trim()).toBe('');
+  }
+  for (const width of [1440, 1280, 1024, 720]) {
+    await page.setViewportSize({ width, height: 760 });
+    const bounds = await dock.evaluate((el) => {
+      const bar = el.getBoundingClientRect();
+      const trash = [...el.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('移到废纸篓'),
+      )!.getBoundingClientRect();
+      const clear = el
+        .querySelector('button[aria-label="取消选择"]')!
+        .getBoundingClientRect();
+      return { bar, trash, clear };
+    });
+    expect(bounds.trash.left).toBeGreaterThanOrEqual(bounds.bar.left - 0.5);
+    expect(bounds.trash.right).toBeLessThanOrEqual(bounds.bar.right + 0.5);
+    expect(bounds.clear.right).toBeLessThanOrEqual(bounds.bar.right + 0.5);
+  }
 });
 
 test('settings sections switch with a segmented control and keep their content', async ({
@@ -1930,4 +1996,125 @@ test('hovering the sidebar overflow button renders a top-layer portal tooltip wi
   await moreBtn.click();
   await expect(page.getByRole('menu', { name: '本地摄影 更多操作' })).toBeVisible();
   await expect(floatingTip).toHaveCount(0);
+});
+
+test('completed import auto-resets on navigation away and viewer exposes top-bar fullscreen button', async ({
+  page,
+}) => {
+  await fixture(page, (call) => {
+    if (call.command === 'import.plan')
+      return {
+        id: 'plan-auto-reset',
+        source: call.params.source,
+        destination: local.root,
+        duplicate_count: 0,
+        total_bytes: 2048,
+        warnings: [],
+        items: [
+          {
+            source: 'E:\\DSC_0001.NEF',
+            relative_path: '2026-10-22/DSC_0001.NEF',
+            size: 2048,
+            status: 'pending',
+          },
+        ],
+      };
+    if (call.command === 'import.execute')
+      return {
+        id: 'job-auto-reset',
+        plan_id: 'plan-auto-reset',
+        source: 'E:\\',
+        destination: local.root,
+        status: 'completed',
+        copied: 1,
+        duplicates: 0,
+        failed: 0,
+        total: 1,
+        originals_retained: true,
+        started_at: '2026-10-22',
+        library_id: local.id,
+        indexing: { indexed: 1, skipped: 0, errors: [] },
+        items: [],
+      };
+    if (call.command === 'import.history') return [];
+    return undefined;
+  });
+
+  await nav(page, '导入').click();
+  await selectChoice(page.getByLabel('目标图片库'), local.id);
+  // Expanding advanced organize rules inside the resizable right rail never overflows horizontally.
+  const importAside = page.getByRole('complementary', { name: '导入设置与操作' });
+  await importAside.getByRole('button', { name: '高级整理规则' }).click();
+  const asideBody = importAside.locator('.nl-split-aside-body');
+  const overflow = await asideBody.evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1);
+  const resizer = importAside.getByRole('separator', { name: '拖动调整右侧栏宽度' });
+  await expect(resizer).toBeVisible();
+  const initialBox = await importAside.boundingBox();
+  await resizer.focus();
+  await page.keyboard.press('ArrowLeft');
+  const widenedBox = await importAside.boundingBox();
+  expect(widenedBox!.width).toBeGreaterThan(initialBox!.width);
+
+  await page.getByRole('button', { name: /CAMERA CARD/ }).click();
+  await expect(page.getByLabel('导入统计概览')).toContainText('RAW 1');
+  await page.getByRole('button', { name: /开始导入/ }).click();
+  await expect(page.getByRole('button', { name: '导入其他来源', exact: true })).toBeVisible();
+
+  // Leaving Import and returning resets the completed settlement screen cleanly.
+  await nav(page, '图片库').click();
+  await nav(page, '导入').click();
+  await expect(page.getByRole('button', { name: '导入其他来源', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('complementary', { name: '导入设置与操作' })).toBeVisible();
+
+  // Opening a photo exposes the top-bar fullscreen button and immersive culling bar.
+  await nav(page, '图片库').click();
+  await page.locator('.thumbnail').first().dblclick();
+  await expect(page.getByRole('button', { name: '全屏（F）' })).toBeVisible();
+  await page
+    .getByRole('tablist', { name: '查看模式' })
+    .getByRole('tab', { name: '选片', exact: true })
+    .click();
+  await expect(page.getByRole('complementary', { name: '选片面板' })).toHaveClass(/cull-bar/);
+});
+
+test('opening a photo from a 350-item library exposes the full queue past the 200-item grid page', async ({
+  page,
+}) => {
+  const allPhotos: Asset[] = Array.from({ length: 350 }, (_, index) => ({
+    ...photo,
+    id: `p-${index + 1}`,
+    filename: `DSC_${String(index + 1).padStart(4, '0')}.JPG`,
+    library_id: local.id,
+  }));
+  const byId = new Map(allPhotos.map((item) => [item.id, item]));
+  await fixture(page, (call) => {
+    if (call.command === 'asset.list') {
+      const offset = Number(call.params.offset || 0);
+      const limit = Number(call.params.limit || 200);
+      return { items: allPhotos.slice(offset, offset + limit), total: allPhotos.length };
+    }
+    if (call.command === 'asset.ids') {
+      return { ids: allPhotos.map((item) => item.id), total: allPhotos.length };
+    }
+    if (call.command === 'asset.get') {
+      return byId.get(String(call.params.id)) ?? allPhotos[0];
+    }
+    return undefined;
+  });
+
+  await page.getByRole('button', { name: '打开图片库 本地摄影' }).click();
+  await expect(page.locator('.thumbnail').first()).toBeVisible();
+  await page.locator('.thumbnail').first().dblclick();
+
+  // Even though the grid only paged 200 items, the viewer immediately adopts all 350 IDs.
+  await expect(page.locator('.viewer-overlay header')).toContainText('1 / 350');
+  await page
+    .getByRole('tablist', { name: '查看模式' })
+    .getByRole('tab', { name: '选片', exact: true })
+    .click();
+  await expect(page.getByRole('complementary', { name: '选片面板' })).toContainText('1 / 350');
 });

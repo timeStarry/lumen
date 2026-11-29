@@ -209,7 +209,73 @@ pub fn publish_reader(
 /// until execution; each missing component is then created/opened without links.
 pub struct PreparedDestination {
     ancestor: Dir,
+    ancestor_path: PathBuf,
+    is_unc: bool,
     missing: Vec<String>,
+}
+
+fn is_windows_unc(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn ensure_dir_not_reparse(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .context("Target directory is unavailable or was replaced by a link")?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse(&meta) {
+        bail!("Target directory was replaced by a link");
+    }
+    Ok(())
+}
+
+/// On Windows, `cap-primitives`'s `get_path` strips `\\?\` from handle paths,
+/// turning `\\?\UNC\host\share\...` into invalid relative `UNC\host\share\...`
+/// (`ERROR_PATH_NOT_FOUND` / os error 3) in `create_dir`, `hard_link`, `rename`,
+/// and `remove_file`. For UNC / mapped-SMB paths we still pin and traverse via
+/// `open_dir_nofollow` (which uses `NtCreateFile` relative to the handle) and
+/// guard every step against reparse points, while executing those four metadata
+/// ops against the verified canonical `\\?\UNC\...` path.
+fn create_child_dir(dir: &Dir, dir_path: &Path, is_unc: bool, name: &str) -> Result<()> {
+    #[cfg(windows)]
+    if is_unc {
+        ensure_dir_not_reparse(dir_path)?;
+        match fs::create_dir(dir_path.join(name)) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let _ = (dir_path, is_unc);
+    match dir.create_dir(name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_child_file(dir: &Dir, dir_path: &Path, is_unc: bool, name: &str) {
+    #[cfg(windows)]
+    if is_unc {
+        if ensure_dir_not_reparse(dir_path).is_ok() {
+            let _ = fs::remove_file(dir_path.join(name));
+        }
+        return;
+    }
+    let _ = (dir_path, is_unc);
+    let _ = dir.remove_file(name);
 }
 
 impl PreparedDestination {
@@ -233,73 +299,97 @@ impl PreparedDestination {
                 _ => bail!("Destination must not contain traversal components"),
             }
         }
-        let mut ancestor = Dir::open_ambient_dir(anchor, cap_std::ambient_authority())?;
+        let mut ancestor = Dir::open_ambient_dir(&anchor, cap_std::ambient_authority())?;
+        let mut ancestor_path = anchor;
         for (index, name) in names.iter().enumerate() {
             match ancestor.open_dir_nofollow(name) {
-                Ok(directory) => ancestor = directory,
+                Ok(directory) => {
+                    ancestor = directory;
+                    ancestor_path.push(name);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let canonical_ancestor =
+                        fs::canonicalize(&ancestor_path).unwrap_or_else(|_| ancestor_path.clone());
+                    let is_unc = is_windows_unc(&absolute) || is_windows_unc(&canonical_ancestor);
                     return Ok(Self {
                         ancestor,
+                        ancestor_path: if is_unc {
+                            canonical_ancestor
+                        } else {
+                            ancestor_path
+                        },
+                        is_unc,
                         missing: names[index..].to_vec(),
-                    })
+                    });
                 }
                 Err(error) => {
                     return Err(error).context("Destination ancestor is inaccessible or is a link")
                 }
             }
         }
+        let canonical_ancestor =
+            fs::canonicalize(&ancestor_path).unwrap_or_else(|_| ancestor_path.clone());
+        let is_unc = is_windows_unc(&absolute) || is_windows_unc(&canonical_ancestor);
         Ok(Self {
             ancestor,
+            ancestor_path: if is_unc {
+                canonical_ancestor
+            } else {
+                ancestor_path
+            },
+            is_unc,
             missing: Vec::new(),
         })
     }
 
     pub fn materialize(&self) -> Result<ScopedDestination> {
         let mut directory = self.ancestor.try_clone()?;
+        let mut root_path = self.ancestor_path.clone();
         for name in &self.missing {
-            match directory.create_dir(name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
+            create_child_dir(&directory, &root_path, self.is_unc, name)?;
             directory = directory
                 .open_dir_nofollow(name)
                 .context("Destination directory was replaced by a link")?;
+            root_path.push(name);
         }
-        Ok(ScopedDestination { directory })
+        Ok(ScopedDestination {
+            directory,
+            root_path,
+            is_unc: self.is_unc,
+        })
     }
 }
 
 /// All target filesystem operations are relative to pinned directory handles.
 pub struct ScopedDestination {
     directory: Dir,
+    root_path: PathBuf,
+    is_unc: bool,
 }
 
 impl ScopedDestination {
-    fn parent(&self, key: &str, create: bool) -> Result<(Dir, String)> {
+    fn parent(&self, key: &str, create: bool) -> Result<(Dir, PathBuf, String)> {
         validate_key(key, false)?;
         let mut parts: Vec<_> = key.split('/').collect();
         let filename = parts.pop().context("Missing target filename")?.to_string();
         let mut directory = self.directory.try_clone()?;
+        let mut current_path = self.root_path.clone();
         for part in parts {
             if create {
-                match directory.create_dir(part) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.into()),
-                }
+                create_child_dir(&directory, &current_path, self.is_unc, part)?;
             }
             directory = directory
                 .open_dir_nofollow(part)
                 .context("Target directory is unavailable or was replaced by a link")?;
+            current_path.push(part);
         }
-        Ok((directory, filename))
+        Ok((directory, current_path, filename))
     }
 
     pub fn exists(&self, key: &str) -> Result<bool> {
         match self
             .parent(key, false)
-            .and_then(|(directory, name)| Ok(directory.symlink_metadata(name)?))
+            .and_then(|(directory, _, name)| Ok(directory.symlink_metadata(name)?))
         {
             Ok(_) => Ok(true),
             Err(error)
@@ -314,7 +404,7 @@ impl ScopedDestination {
     }
 
     pub fn reader(&self, key: &str) -> Result<File> {
-        let (directory, name) = self.parent(key, false)?;
+        let (directory, _, name) = self.parent(key, false)?;
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         Ok(directory.open_with(name, &options)?.into_std())
@@ -339,7 +429,7 @@ impl ScopedDestination {
     where
         F: FnOnce(u64, &str) -> Result<()>,
     {
-        let (parent, name) = self.parent(key, true)?;
+        let (parent, parent_path, name) = self.parent(key, true)?;
         if parent.symlink_metadata(&name).is_ok() {
             bail!("Destination already exists; replacement is forbidden");
         }
@@ -374,13 +464,13 @@ impl ScopedDestination {
                 bail!("Source content changed after planning");
             }
             verify_source(size, &hash)?;
-            publish_temp_no_overwrite(&parent, &temporary_name, &name)?;
+            publish_temp_no_overwrite(&parent, &parent_path, self.is_unc, &temporary_name, &name)?;
             Ok((size, hash))
         })();
         drop(temporary);
         // Only this operation's randomized temporary name is removed, through
         // the same pinned parent capability; no ambient or discovered paths.
-        let _ = parent.remove_file(&temporary_name);
+        remove_child_file(&parent, &parent_path, self.is_unc, &temporary_name);
         outcome
     }
 }
@@ -401,10 +491,49 @@ fn hard_link_unsupported(error: &std::io::Error) -> bool {
             return true;
         }
     }
+    #[cfg(windows)]
+    if let Some(raw) = error.raw_os_error() {
+        // ERROR_INVALID_FUNCTION (1), ERROR_ACCESS_DENIED (5), ERROR_NOT_SAME_DEVICE (17),
+        // ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87), ERROR_CALL_NOT_IMPLEMENTED (120),
+        // ERROR_EAS_NOT_SUPPORTED (282), ERROR_FILE_INVALID (1006)
+        if matches!(raw, 1 | 5 | 17 | 50 | 87 | 120 | 282 | 1006) {
+            return true;
+        }
+    }
     false
 }
 
-fn publish_temp_no_overwrite(parent: &Dir, temporary_name: &str, name: &str) -> Result<()> {
+fn publish_temp_no_overwrite(
+    parent: &Dir,
+    parent_path: &Path,
+    is_unc: bool,
+    temporary_name: &str,
+    name: &str,
+) -> Result<()> {
+    #[cfg(windows)]
+    if is_unc {
+        ensure_dir_not_reparse(parent_path)?;
+        let temp_path = parent_path.join(temporary_name);
+        let final_path = parent_path.join(name);
+        return match fs::hard_link(&temp_path, &final_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("Destination already exists; replacement is forbidden")
+            }
+            // Fallback for SMB / NAS shares that reject NTFS hard links.
+            Err(error) if hard_link_unsupported(&error) => {
+                if parent.symlink_metadata(name).is_ok() {
+                    bail!("Destination already exists; replacement is forbidden");
+                }
+                fs::rename(&temp_path, &final_path)
+                    .context("Safe publication failed while committing temporary file")
+            }
+            Err(error) => {
+                Err(error).context("Safe publication failed while linking temporary file")
+            }
+        };
+    }
+    let _ = (parent_path, is_unc);
     match parent.hard_link(temporary_name, parent, name) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -432,4 +561,31 @@ pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod unc_and_publish_tests {
+    use super::*;
+
+    #[test]
+    fn windows_unc_detection_and_hard_link_fallback_codes() {
+        #[cfg(windows)]
+        {
+            assert!(is_windows_unc(Path::new(r"\\192.168.177.149\Photos\Z30")));
+            assert!(is_windows_unc(Path::new(
+                r"\\?\UNC\192.168.177.149\Photos\Z30"
+            )));
+            assert!(!is_windows_unc(Path::new(r"C:\Photos\Z30")));
+            assert!(!is_windows_unc(Path::new(r"\\?\C:\Photos\Z30")));
+            for code in [1, 5, 17, 50, 87, 120, 282, 1006] {
+                assert!(
+                    hard_link_unsupported(&std::io::Error::from_raw_os_error(code)),
+                    "Windows error code {code} should trigger safe rename fallback"
+                );
+            }
+        }
+        assert!(hard_link_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+    }
 }

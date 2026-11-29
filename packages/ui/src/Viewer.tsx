@@ -30,7 +30,14 @@ import CompareStage from './CompareStage';
 import { fitCropToAspect, resolveAspectRatio, type AspectPreset } from './crop-aspect';
 import PhotoView, { decodedThumbnail, rememberDecodedPreview } from './PhotoView';
 import VideoStage from './VideoStage';
-import { prefetchViewerImage } from './viewer-frame-cache';
+import { prefetchViewerImage, setViewerFramePoolLimit } from './viewer-frame-cache';
+import {
+  VIEWER_PREFETCH_CHANGED_EVENT,
+  buildPrefetchOrder,
+  prefetchPlanFor,
+  readViewerPrefetchMode,
+  type ViewerPrefetchMode,
+} from './prefetch-preferences';
 import Icon from './Icon';
 import {
   errorMessage,
@@ -39,6 +46,7 @@ import {
   isTextEntry,
   validCrop,
   type Asset,
+  type AssetIdsResult,
   type AssetListOptions,
   type AssetListResult,
   type ColorLabel,
@@ -67,7 +75,7 @@ import {
   type AutoAdvanceSpeed,
   type Mark,
 } from './culling';
-import CullPanel, { CullStatus } from './CullPanel';
+import { CullBar } from './CullPanel';
 import { IconButton, Segmented, Toggle, createHud } from './ui';
 import { createUndoHistory, keyToColorLabel, markHudText, type UndoEntry } from './undo';
 import ViewerOverlay from './ViewerOverlay';
@@ -106,6 +114,7 @@ export default function Viewer(props: {
   initialAssets?: Asset[];
   initialMode?: ViewerMode;
   initialQueue?: CullQueue;
+  initialReplaceRepresentativeId?: string;
   onClose?: () => void;
   onAssetChanged?: (asset: Asset) => void;
   /** The photo on screen, so the library can return to it when the viewer closes. */
@@ -136,6 +145,8 @@ export default function Viewer(props: {
   const [controlFocus, setControlFocus] = createSignal(false);
   const [toolbarAutoHide, setToolbarAutoHide] = createSignal(readToolbarAutoHide(localStorage));
   const [toolbarAwake, setToolbarAwake] = createSignal(true);
+  const [isFullscreen, setIsFullscreen] = createSignal(false);
+  let viewerEnteredFullscreen = false;
   const [navDir, setNavDir] = createSignal<1 | -1>(1);
   const [previewPending, setPreviewPending] = createSignal(true);
   const [previewFailed, setPreviewFailed] = createSignal(false);
@@ -155,7 +166,46 @@ export default function Viewer(props: {
   const [preferRaw, setPreferRaw] = createSignal(false);
   const [cropPreset, setCropPreset] = createSignal<AspectPreset>('free');
   const [cropSwapped, setCropSwapped] = createSignal(false);
-  const [overlayVisible, setOverlayVisible] = createSignal(true);
+  const OVERLAY_VISIBLE_KEY = 'nebulume.viewer.overlay-visible';
+  const STRIP_VISIBLE_KEY = 'nebulume.cull.strip-visible';
+  const readBoolPref = (key: string, fallback: boolean) => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === 'true') return true;
+      if (raw === 'false') return false;
+    } catch {
+      /* Session fallback. */
+    }
+    return fallback;
+  };
+  const writeBoolPref = (key: string, value: boolean) => {
+    try {
+      localStorage.setItem(key, String(value));
+    } catch {
+      /* Session fallback. */
+    }
+  };
+  const [overlayVisible, setOverlayVisibleRaw] = createSignal(
+    readBoolPref(OVERLAY_VISIBLE_KEY, true),
+  );
+  const setOverlayVisible = (next: boolean | ((prev: boolean) => boolean)) => {
+    setOverlayVisibleRaw((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      writeBoolPref(OVERLAY_VISIBLE_KEY, resolved);
+      return resolved;
+    });
+  };
+  const [stripVisible, setStripVisibleRaw] = createSignal(readBoolPref(STRIP_VISIBLE_KEY, true));
+  const toggleStripVisible = () => {
+    setStripVisibleRaw((prev) => {
+      const next = !prev;
+      writeBoolPref(STRIP_VISIBLE_KEY, next);
+      return next;
+    });
+  };
+  const [prefetchMode, setPrefetchMode] = createSignal<ViewerPrefetchMode>(
+    readViewerPrefetchMode(),
+  );
   const [editingOverlay, setEditingOverlay] = createSignal(false);
   const [autoAdvanceMode, setAutoAdvanceMode] = createSignal<AutoAdvanceMode>(
     readAutoAdvanceMode(),
@@ -225,11 +275,15 @@ export default function Viewer(props: {
     const next = id();
     return next ? decodedThumbnail({ id: next, preview_revision: revisions.get(next) }) : undefined;
   };
-  // Once a local photo is on screen, pre-decode adjacent viewer-tier frames in both travel
-  // directions (`+dir`, `-dir`, `+2*dir`) into the shared viewer pool so `PhotoView` swaps in 0ms.
+  // Once the current photo settles on screen, sequentially prefetch adjacent viewer-tier frames
+  // in travel direction (`+1, +2, ..., +ahead`, then `-1, ..., -behind`) so forward/back swaps
+  // land instantaneously without competing with the active image or with `+1`.
   createEffect(
-    on([asset, navDir], ([current, dir]) => {
-      if (!current || current.source_key || compareIds().length) return;
+    on([asset, navDir, prefetchMode, previewPending], ([current, dir, modePref, pending]) => {
+      const plan = prefetchPlanFor(modePref);
+      setViewerFramePoolLimit(plan.poolLimit);
+      if (!current || compareIds().length || plan.ahead + plan.behind === 0) return;
+      if (pending && current.kind !== 'video') return;
       const position = ids().indexOf(current.id);
       if (position < 0) return;
       const browser = folder();
@@ -244,42 +298,37 @@ export default function Viewer(props: {
           .catch(() => undefined);
         return;
       }
-      const candidates = [
-        ids()[position + dir],
-        ids()[position - dir],
-        ids()[position + dir * 2],
-      ];
-      const seenNeighbours = new Set<string>();
-      const neighbours = candidates.filter((each): each is string => {
-        if (
-          !each ||
-          each === current.id ||
-          FolderBrowser.isPlaceholder(each) ||
-          seenNeighbours.has(each) ||
-          items()[each]?.kind === 'video'
-        )
-          return false;
-        seenNeighbours.add(each);
-        return true;
-      });
+      const neighbours = buildPrefetchOrder(ids(), position, dir, plan.ahead, plan.behind).filter(
+        (each) => !FolderBrowser.isPlaceholder(each) && items()[each]?.kind !== 'video',
+      );
       if (!neighbours.length) return;
+      const isRemote = !!current.source_key;
+      const tier = isRemote ? plan.remoteTier : plan.localTier;
+      const sourceKind: 'local' | 'remote' = isRemote ? 'remote' : 'local';
       const controller = new AbortController();
       const delay = setTimeout(() => {
-        for (const neighbour of neighbours) {
-          const rev = revisions.get(neighbour) ?? items()[neighbour]?.preview_revision;
-          void Promise.resolve(previewUrl({ id: neighbour, preview_revision: rev }, 'p2560'))
-            .then((url) => prefetchViewerImage(url, controller.signal))
-            .then((image) =>
+        void (async () => {
+          for (const neighbour of neighbours) {
+            if (controller.signal.aborted) break;
+            const rev = revisions.get(neighbour) ?? items()[neighbour]?.preview_revision;
+            try {
+              const url = await Promise.resolve(
+                previewUrl({ id: neighbour, preview_revision: rev }, tier),
+              );
+              if (controller.signal.aborted) break;
+              const image = await prefetchViewerImage(url, controller.signal, sourceKind);
               rememberDecodedPreview(
                 { id: neighbour, preview_revision: rev },
                 image.src,
                 image.naturalWidth,
                 image.naturalHeight,
-              ),
-            )
-            .catch(() => undefined);
-        }
-      }, 24);
+              );
+            } catch {
+              if (controller.signal.aborted) break;
+            }
+          }
+        })();
+      }, isRemote ? 120 : 28);
       onCleanup(() => {
         clearTimeout(delay);
         controller.abort();
@@ -646,21 +695,137 @@ export default function Viewer(props: {
       ],
     });
   }
-  async function adoptQueue(startId: string, ids: string[], queue?: CullQueue | null) {
-    setIds(viewerIds(startId, ids));
+  let activeQueue: CullQueue | null | undefined;
+  const hydratedPages = new Set<number>();
+  let queueDisposed = false;
+  const HYDRATE_PAGE_SIZE = 200;
+
+  async function hydrateQueuePage(pageIndex: number) {
+    const queue = activeQueue;
+    if (!queue || queueDisposed || pageIndex < 0 || hydratedPages.has(pageIndex)) return;
+    hydratedPages.add(pageIndex);
+    try {
+      const page = await execute<AssetListResult>('asset.list', {
+        ...queue.options,
+        library_id: queue.library_id,
+        limit: HYDRATE_PAGE_SIZE,
+        offset: pageIndex * HYDRATE_PAGE_SIZE,
+      });
+      if (!queueDisposed && page?.items?.length) remember(page.items);
+    } catch {
+      hydratedPages.delete(pageIndex);
+    }
+  }
+
+  function hydrateAround(position: number) {
+    if (!activeQueue || queueDisposed) return;
+    const list = ids();
+    if (!list.length || position < 0) return;
+    const start = Math.max(0, position - 45);
+    const end = Math.min(list.length - 1, position + 45);
+    const map = items();
+    const pagesToFetch = new Set<number>();
+    for (let i = start; i <= end; i++) {
+      if (!map[list[i]]) {
+        pagesToFetch.add(Math.floor(i / HYDRATE_PAGE_SIZE));
+      }
+    }
+    for (const pageIdx of pagesToFetch) {
+      void hydrateQueuePage(pageIdx);
+    }
+  }
+
+  let cullMetadataHydrated = false;
+  createEffect(
+    on([id, ids, mode], ([_currentId, list, currentMode]) => {
+      const pos = index();
+      if (pos >= 0 && activeQueue) hydrateAround(pos);
+      if (currentMode === 'cull' && activeQueue && !cullMetadataHydrated && list.length > 0) {
+        cullMetadataHydrated = true;
+        void hydrateCullMetadata(activeQueue, list.length);
+      }
+    }),
+  );
+
+  async function hydrateCullMetadata(queue: CullQueue, totalIds: number) {
+    // Hydrate full metadata in the background for moderate culling queues so pick/reject
+    // counters and CullReview include pre-existing marks across the entire queue.
+    const cap = Math.min(totalIds, 5000);
+    for (let offset = 0; offset < cap; offset += 1000) {
+      if (queueDisposed || activeQueue !== queue) return;
+      try {
+        const page = await execute<AssetListResult>('asset.list', {
+          ...queue.options,
+          library_id: queue.library_id,
+          limit: 1000,
+          offset,
+        });
+        if (queueDisposed || activeQueue !== queue) return;
+        if (page?.items?.length) remember(page.items);
+        if (!page?.items?.length || offset + page.items.length >= page.total) break;
+      } catch {
+        break;
+      }
+    }
+  }
+
+  async function adoptQueue(
+    startId: string,
+    seedIds: string[],
+    queue?: CullQueue | null,
+    replaceRepresentativeId?: string,
+  ) {
+    setIds(viewerIds(startId, seedIds));
     if (!queue) return;
+    activeQueue = queue;
+    hydratedPages.clear();
+    cullMetadataHydrated = false;
     // Freeze membership once: marks made in this session never remove images.
     setQueueLoading(true);
     try {
-      setIds(
-        await snapshotQueue(
-          (command, params) => execute<AssetListResult>(command, params),
-          queue.library_id,
-          queue.options,
-          startId,
-          remember,
-        ),
-      );
+      // Fast path: fetch every ordered, pair-collapsed ID in a single lightweight SQLite query
+      // so viewing or culling never hits a 200-item grid page wall or a 10k hydration stall.
+      let fastIds: string[] | undefined;
+      try {
+        const res = await execute<AssetIdsResult>('asset.ids', {
+          ...queue.options,
+          library_id: queue.library_id,
+        });
+        if (Array.isArray(res?.ids) && res.ids.length > 0) {
+          fastIds = replaceRepresentativeId
+            ? res.ids.map((each) => (each === replaceRepresentativeId ? startId : each))
+            : res.ids;
+        }
+      } catch {
+        fastIds = undefined;
+      }
+
+      if (fastIds) {
+        const resolved = viewerIds(startId, fastIds);
+        setIds(resolved);
+        const startPos = resolved.indexOf(startId);
+        hydrateAround(startPos >= 0 ? startPos : 0);
+        if (mode() === 'cull' && !cullMetadataHydrated) {
+          cullMetadataHydrated = true;
+          void hydrateCullMetadata(queue, resolved.length);
+        }
+      } else {
+        setIds(
+          await snapshotQueue(
+            (command, params) => execute<AssetListResult>(command, params),
+            queue.library_id,
+            queue.options,
+            startId,
+            remember,
+            (partial) => {
+              const mapped = replaceRepresentativeId
+                ? partial.map((each) => (each === replaceRepresentativeId ? startId : each))
+                : partial;
+              setIds(viewerIds(startId, mapped));
+            },
+          ),
+        );
+      }
     } catch (e) {
       setError(`无法载入选图队列，仅显示已打开的照片：${errorMessage(e)}`);
     } finally {
@@ -673,7 +838,12 @@ export default function Viewer(props: {
     // Single-letter shortcuts are active only while focus belongs to this viewer.
     container.focus({ preventScroll: true });
     if (props.initialAssetId) {
-      void adoptQueue(props.initialAssetId, props.initialAssetIds || [], props.initialQueue);
+      void adoptQueue(
+        props.initialAssetId,
+        props.initialAssetIds || [],
+        props.initialQueue,
+        props.initialReplaceRepresentativeId,
+      );
     } else if (desktop)
       void viewerContext()
         .then((context) => {
@@ -701,15 +871,39 @@ export default function Viewer(props: {
       const nextAutoAdvance = readAutoAdvanceMode();
       setAutoAdvanceMode(nextAutoAdvance);
       if (nextAutoAdvance === 'off') cancelPulse();
+      setPrefetchMode(readViewerPrefetchMode());
     };
+    const syncFullscreen = () => {
+      if (desktop) {
+        void getCurrentWindow()
+          .isFullscreen()
+          .then((fs) => {
+            setIsFullscreen(fs);
+            if (!fs) viewerEnteredFullscreen = false;
+          })
+          .catch(() => undefined);
+      } else {
+        const fs = !!document.fullscreenElement;
+        setIsFullscreen(fs);
+        if (!fs) viewerEnteredFullscreen = false;
+      }
+    };
+    syncFullscreen();
     window.addEventListener('storage', syncStorage);
+    window.addEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
     window.addEventListener('keydown', keyboard);
+    window.addEventListener('resize', syncFullscreen);
+    document.addEventListener('fullscreenchange', syncFullscreen);
     onCleanup(() => {
+      queueDisposed = true;
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);
       window.removeEventListener('storage', syncStorage);
+      window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
       window.removeEventListener('keydown', keyboard);
+      window.removeEventListener('resize', syncFullscreen);
+      document.removeEventListener('fullscreenchange', syncFullscreen);
       request++;
       focusRequest++;
       if (props.onClose) previousFocus?.focus();
@@ -1033,14 +1227,20 @@ export default function Viewer(props: {
   }
   async function close() {
     try {
-      if (props.onClose) props.onClose();
-      else if (desktop) await getCurrentWindow().close();
+      if (props.onClose) {
+        if (desktop && viewerEnteredFullscreen) {
+          viewerEnteredFullscreen = false;
+          setIsFullscreen(false);
+          await getCurrentWindow().setFullscreen(false).catch(() => undefined);
+        }
+        props.onClose();
+      } else if (desktop) await getCurrentWindow().close();
     } catch (e) {
       setError(errorMessage(e));
     }
   }
   async function manager() {
-    if (props.onClose) props.onClose();
+    if (props.onClose) await close();
     else
       try {
         await invoke('show_manager');
@@ -1052,9 +1252,19 @@ export default function Viewer(props: {
     try {
       if (desktop) {
         const win = getCurrentWindow();
-        await win.setFullscreen(!(await win.isFullscreen()));
-      } else if (document.fullscreenElement) await document.exitFullscreen();
-      else await container.requestFullscreen();
+        const next = !(await win.isFullscreen());
+        await win.setFullscreen(next);
+        setIsFullscreen(next);
+        viewerEnteredFullscreen = next;
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+        viewerEnteredFullscreen = false;
+      } else {
+        await container.requestFullscreen();
+        setIsFullscreen(true);
+        viewerEnteredFullscreen = true;
+      }
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -1066,13 +1276,17 @@ export default function Viewer(props: {
       return;
     }
     try {
-      // Inside the library window, Escape leaves the viewer; the window keeps its own fullscreen.
-      if (desktop && !props.onClose && (await getCurrentWindow().isFullscreen())) {
+      // Exit fullscreen first when the viewer itself entered fullscreen (or is a standalone window).
+      if (desktop && (!props.onClose || viewerEnteredFullscreen) && (await getCurrentWindow().isFullscreen())) {
         await getCurrentWindow().setFullscreen(false);
+        setIsFullscreen(false);
+        viewerEnteredFullscreen = false;
         return;
       }
       if (!desktop && document.fullscreenElement) {
         await document.exitFullscreen();
+        setIsFullscreen(false);
+        viewerEnteredFullscreen = false;
         return;
       }
       await close();
@@ -1809,6 +2023,14 @@ export default function Viewer(props: {
             />
             <IconButton
               size="sm"
+              icon={isFullscreen() ? 'arrows-minimize' : 'arrows-maximize'}
+              label={isFullscreen() ? '退出全屏（F）' : '全屏（F）'}
+              shortcut="F"
+              pressed={isFullscreen()}
+              onClick={() => void fullscreen()}
+            />
+            <IconButton
+              size="sm"
               icon="more"
               label="更多"
               aria-haspopup="menu"
@@ -1882,6 +2104,8 @@ export default function Viewer(props: {
               }}
               visible={overlayVisible()}
               editing={editingOverlay()}
+              suppressHistogram={info() && !editingOverlay()}
+              deferHistogram={previewPending()}
               onEditing={(value) => {
                 setEditingOverlay(value);
                 if (!value) container.focus({ preventScroll: true });
@@ -2082,18 +2306,28 @@ export default function Viewer(props: {
             )}
           </Show>
         </Show>
-        <Show when={mode() === 'cull' && info() && asset()}>
+        <Show when={mode() === 'cull' && !compareIds().length && !cropMode() && asset()}>
           {(current) => (
-            <div class="cull-status cull-status--floating" role="status" aria-live="polite">
-              <CullStatus
-                asset={current()}
-                position={queueLoading() ? undefined : Math.max(0, index() + 1)}
-                total={ids().length}
-              />
-            </div>
+            <CullBar
+              asset={current()}
+              total={ids().length}
+              seen={ids().filter((each) => seen().has(each)).length}
+              picks={picks().length}
+              rejects={rejects().length}
+              busy={!!busy()}
+              hasStrip={!compareIds().length && ids().length > 1}
+              stripVisible={stripVisible()}
+              onToggleStrip={toggleStripVisible}
+              onFlag={(flag) => void mark('flag', flag)}
+              onRate={(rating) => void mark('rate', rating)}
+              onColorLabel={(color) => void colorLabelPhoto(color, false)}
+              onFinish={() => setReview(true)}
+              pulse={pulse()?.kind}
+              position={queueLoading() ? undefined : Math.max(0, index() + 1)}
+            />
           )}
         </Show>
-        <Show when={mode() === 'cull' && !compareIds().length && ids().length > 1}>
+        <Show when={mode() === 'cull' && stripVisible() && !compareIds().length && ids().length > 1}>
           <CullStrip
             ids={ids()}
             items={items()}
@@ -2113,23 +2347,6 @@ export default function Viewer(props: {
           </div>
         </Show>
       </div>
-      <Show when={mode() === 'cull' && !info() && asset()}>
-        {(current) => (
-          <CullPanel
-            asset={current()}
-            total={ids().length}
-            seen={ids().filter((each) => seen().has(each)).length}
-            picks={picks().length}
-            rejects={rejects().length}
-            busy={!!busy()}
-            onFlag={(flag) => void mark('flag', flag)}
-            onRate={(rating) => void mark('rate', rating)}
-            onFinish={() => setReview(true)}
-            pulse={pulse()?.kind}
-            position={queueLoading() ? undefined : Math.max(0, index() + 1)}
-          />
-        )}
-      </Show>
       <Show when={menu()}>
         {(state) => <ContextMenu menu={state()} onClose={() => setMenu(undefined)} />}
       </Show>
@@ -2156,6 +2373,7 @@ export default function Viewer(props: {
         <AssetInspector
           asset={asset()!}
           busy={!!busy()}
+          deferHistogram={previewPending()}
           cropMode={cropMode()}
           crop={crop()}
           setCrop={setCrop}

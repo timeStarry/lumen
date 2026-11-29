@@ -1,14 +1,171 @@
-/* Culling: side panel, status line, queue strip, compare grid and the review sheet. */
+/* Culling: immersive bottom bar, optional side panel, queue strip, compare grid and review sheet. */
 .immersive-viewer.culling {
   --cull-strip-height: 92px;
+  --cull-bar-height: 46px;
 }
-.immersive-viewer.culling:has(.cull-strip) .viewer,
-.immersive-viewer.culling:has(.cull-strip) .viewer-loading {
+.immersive-viewer.culling:has(.cull-strip):not(:has(.cull-bar)) .viewer,
+.immersive-viewer.culling:has(.cull-strip):not(:has(.cull-bar)) .viewer-loading {
   bottom: var(--cull-strip-height);
+}
+.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) .viewer,
+.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) .viewer-loading {
+  bottom: var(--cull-bar-height);
+}
+.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) .viewer,
+.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) .viewer-loading {
+  bottom: calc(var(--cull-strip-height) + var(--cull-bar-height));
+}
+.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) .nl-overlay--bottom {
+  bottom: calc(var(--cull-bar-height) + var(--nl-s-3));
+}
+.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) .nl-overlay--bottom {
+  bottom: calc(var(--cull-strip-height) + var(--cull-bar-height) + var(--nl-s-3));
 }
 .immersive-viewer.culling.rejected .main-photo {
   opacity: 0.55;
   transition: opacity var(--nl-d-base) var(--nl-ease);
+}
+
+.cull-panel.cull-bar {
+  position: absolute;
+  z-index: 6;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-3);
+  width: auto;
+  height: var(--cull-bar-height);
+  min-height: var(--cull-bar-height);
+  padding: 0 var(--nl-s-4);
+  border-left: 0;
+  border-top: 1px solid var(--nl-v-line);
+  background: var(--nl-v-panel);
+  color: var(--nl-v-text);
+  font-size: var(--nl-t-12);
+}
+.immersive-viewer.culling:has(.cull-strip) .cull-panel.cull-bar {
+  bottom: var(--cull-strip-height);
+}
+.cull-bar-section {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+  min-width: 0;
+}
+.cull-bar-meta {
+  color: var(--nl-v-text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cull-bar-meta .cull-status {
+  padding-bottom: 0;
+  gap: var(--nl-s-2);
+  font-size: var(--nl-t-12);
+}
+.cull-bar-seen {
+  color: var(--nl-v-text-2);
+}
+.cull-bar-sep {
+  flex: none;
+  width: 1px;
+  height: var(--nl-s-4);
+  background: var(--nl-v-line);
+}
+.cull-bar-flags {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+}
+.cull-bar-flags .cull-key {
+  height: var(--nl-h-sm);
+  padding: 0 var(--nl-s-2);
+  font-size: var(--nl-t-12);
+}
+.cull-bar-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.cull-bar-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--nl-h-xs);
+  height: var(--nl-h-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--nl-r-xs);
+  background: transparent;
+  color: var(--nl-v-text-3);
+  cursor: pointer;
+  transition:
+    background var(--nl-d-fast) var(--nl-ease),
+    color var(--nl-d-fast) var(--nl-ease);
+}
+.cull-bar-star:hover,
+.cull-bar-star:focus-visible {
+  background: var(--nl-v-hover);
+  color: var(--nl-star);
+}
+.cull-bar-star.on {
+  color: var(--nl-star);
+}
+.cull-bar-star.on svg {
+  fill: currentColor;
+}
+.cull-bar-colors {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.cull-color-btn {
+  display: inline-grid;
+  place-items: center;
+  width: var(--nl-h-xs);
+  height: var(--nl-h-xs);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--nl-r-pill);
+  background: transparent;
+  cursor: pointer;
+  transition: background var(--nl-d-fast) var(--nl-ease);
+}
+.cull-color-btn:hover,
+.cull-color-btn:focus-visible {
+  background: var(--nl-v-hover);
+}
+.cull-color-btn.on {
+  border-color: var(--nl-v-text-2);
+  background: var(--nl-v-hover);
+}
+.cull-color-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--nl-r-pill);
+}
+.cull-color-dot[data-color='red'] {
+  background: var(--nl-label-red);
+}
+.cull-color-dot[data-color='yellow'] {
+  background: var(--nl-label-yellow);
+}
+.cull-color-dot[data-color='green'] {
+  background: var(--nl-label-green);
+}
+.cull-color-dot[data-color='blue'] {
+  background: var(--nl-label-blue);
+}
+.cull-bar-end {
+  flex: none;
+}
+@media (max-width: 980px) {
+  .cull-bar-seen,
+  .cull-bar-colors {
+    display: none;
+  }
 }
 
 .cull-status {

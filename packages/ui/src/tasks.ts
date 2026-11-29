@@ -1,8 +1,49 @@
 import { createSignal } from 'solid-js';
 import { errorMessage } from './model';
 
-export type TaskKind = 'scan' | 'pregenerate' | 'capture_index' | 'fingerprint' | 'export' | 'pin';
+export type TaskKind =
+  | 'scan'
+  | 'pregenerate'
+  | 'capture_index'
+  | 'fingerprint'
+  | 'export'
+  | 'pin'
+  | 'xmp';
 export type TaskStatus = 'running' | 'completed' | 'failed';
+
+/** Formats a positive duration in seconds into a concise Chinese ETA string. */
+export function formatEtaSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 60) return `约 ${s} 秒`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS >= 10 ? `约 ${m} 分 ${remS} 秒` : `约 ${m} 分钟`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `约 ${h} 小时 ${remM} 分` : `约 ${h} 小时`;
+}
+
+/**
+ * Estimates remaining time for a running background task once enough elapsed
+ * work exists (>= 2s and at least 1 unit completed).
+ */
+export function estimateTaskEta(
+  task: Pick<BackgroundTask, 'status' | 'startedAt' | 'processed' | 'total'>,
+  now = Date.now(),
+): string | undefined {
+  if (task.status !== 'running') return undefined;
+  const processed = task.processed ?? 0;
+  const total = task.total ?? 0;
+  if (processed <= 0 || total <= processed) return undefined;
+  const elapsedSec = (now - task.startedAt) / 1000;
+  if (elapsedSec < 2) return undefined;
+  const rate = processed / elapsedSec;
+  if (!Number.isFinite(rate) || rate <= 0) return undefined;
+  const remainingSec = (total - processed) / rate;
+  if (!Number.isFinite(remainingSec) || remainingSec > 24 * 3600) return undefined;
+  return formatEtaSeconds(remainingSec);
+}
 
 export interface BackgroundTask {
   id: string;

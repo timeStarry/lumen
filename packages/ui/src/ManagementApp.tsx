@@ -106,6 +106,16 @@ import {
   readDefaultLibrarySort,
   type LibrarySortPreference,
 } from './sort-preferences';
+import {
+  clearLibraryViewPref,
+  readGridInfoOpen,
+  readLastOriginalExportDir,
+  readLibrarySyncPolicy,
+  readLibraryViewPref,
+  writeGridInfoOpen,
+  writeLastOriginalExportDir,
+  writeLibraryViewPref,
+} from './preferences';
 import DateScrubber from './wall/DateScrubber';
 import { fitRect, fly } from './zoom-transition';
 import { createFeedback, FeedbackStack } from './feedback';
@@ -134,9 +144,11 @@ import {
   type Library,
   type LibraryFolders,
   type ScanResult,
+  type ScanStatus,
   type StorageCheck,
   type StorageConfig,
   type TrashResult,
+  type WriteCheck,
   type XmpSyncReport,
 } from './model';
 import {
@@ -188,11 +200,29 @@ export default function ManagementApp() {
     const enabled = next ?? !burstStacks();
     setBurstStacks(enabled);
     if (!enabled) setExpandedStacks(new Set<string>());
+    const activeLib = libraryId();
+    if (activeLib) writeLibraryViewPref(activeLib, { burstStacks: enabled });
     try {
       localStorage.setItem(BURST_STACKS_KEY, String(enabled));
     } catch {
       /* Preference applies to this session. */
     }
+  }
+  function chooseSortField(next: NonNullable<AssetListOptions['sort_by']>) {
+    setSort(next);
+    const activeLib = libraryId();
+    if (activeLib) writeLibraryViewPref(activeLib, { sortBy: next });
+  }
+  function toggleSortDirection() {
+    const next = direction() === 'desc' ? 'asc' : 'desc';
+    setDirection(next);
+    const activeLib = libraryId();
+    if (activeLib) writeLibraryViewPref(activeLib, { direction: next });
+  }
+  function toggleHideRejected(on: boolean) {
+    chooseFlag(on ? 'not_reject' : 'any');
+    const activeLib = libraryId();
+    if (activeLib) writeLibraryViewPref(activeLib, { hideRejected: on });
   }
   function toggleStackExpanded(stackId: string) {
     setExpandedStacks((prev) => {
@@ -282,7 +312,12 @@ export default function ManagementApp() {
   const [batches, setBatches] = createSignal<ImportBatch[]>([]);
   const [thumbSize, setThumbSize] = createSignal(readThumbSize());
   const [devicePixelRatio, setDevicePixelRatio] = createSignal(window.devicePixelRatio || 1);
-  const [info, setInfo] = createSignal(false);
+  const [info, setInfo] = createSignal(readGridInfoOpen());
+  function setGridInfo(next: boolean | ((previous: boolean) => boolean)) {
+    const resolved = typeof next === 'function' ? next(info()) : next;
+    setInfo(resolved);
+    writeGridInfoOpen(resolved);
+  }
   const [ready, setReady] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
   // Stops automatic paging after a failure so a scroll cannot retry in a loop.
@@ -327,6 +362,7 @@ export default function ManagementApp() {
     ids: string[];
     mode?: ViewerMode;
     queue?: CullQueue;
+    replaceRepresentativeId?: string;
   }>();
   // The photo the in-window viewer shows, so closing zooms back to its tile.
   let viewerCurrent: string | undefined;
@@ -663,16 +699,18 @@ export default function ManagementApp() {
     }
     request++;
     const preferredSort = readDefaultLibrarySort();
+    const libPref = readLibraryViewPref(library.id);
     setDefaultSort(preferredSort);
-    setSort(preferredSort.sortBy);
-    setDirection(preferredSort.direction);
+    setSort(libPref.sortBy ?? preferredSort.sortBy);
+    setDirection(libPref.direction ?? preferredSort.direction);
+    setBurstStacks(libPref.burstStacks ?? readBurstStacks());
     setAssets([]);
     setTotal(0);
     selection.reset(undefined);
     setQuery('');
     setRating(0);
     setFormat('all');
-    setFlag('any');
+    setFlag(libPref.hideRejected ? 'not_reject' : 'any');
     setColorLabel('any');
     setKeyword('');
     setLibraryKeywords([]);
@@ -689,10 +727,11 @@ export default function ManagementApp() {
     void loadFacets(library.id);
     void refreshCollections(library.id);
     void refreshLibraryKeywords(library.id);
-    setInfo(false);
+    setInfo(readGridInfoOpen());
     setLibraryId(library.id);
     if (desktop) {
       void probeCaptureIndexStatus(library);
+      scheduleQuickSync(library, 'open');
       void execute<ImportBatch[]>('import.batches', { library_id: library.id })
         .then((items) => libraryId() === library.id && setBatches(items))
         .catch(() => undefined);
@@ -920,8 +959,11 @@ export default function ManagementApp() {
   /** Copies original files untouched (direct when unambiguous RAW/JPEG; prompts when paired or mixed). */
   async function executeOriginalExport(targets: OriginalExportTarget[]) {
     if (!targets.length || tasks.isRunning('export')) return;
-    const directory = desktop ? await chooseDirectory('选择原片导出文件夹') : '';
+    const directory = desktop
+      ? await chooseDirectory('选择原片导出文件夹', readLastOriginalExportDir())
+      : '';
     if (desktop && !directory) return;
+    if (directory) writeLastOriginalExportDir(directory);
     setError('');
     setNotice('');
     try {
@@ -999,12 +1041,32 @@ export default function ManagementApp() {
     mode: 'write' | 'read',
     target: { ids?: string[]; libraryId?: string; label?: string },
   ) {
-    if (busy()) return;
+    if (tasks.isRunning('xmp', target.libraryId)) return;
     const payload = target.libraryId ? { library_id: target.libraryId } : { ids: target.ids ?? [] };
-    await action(mode === 'write' ? '正在写入 .xmp 伴随文件…' : '正在读取 .xmp 伴随文件…', async () => {
-      const report = await execute<XmpSyncReport>(
-        mode === 'write' ? 'asset.xmp.write' : 'asset.xmp.read',
-        payload,
+    const title =
+      mode === 'write'
+        ? `写入 .xmp 伴随文件${target.label ? `（${target.label}）` : ''}`
+        : `读取 .xmp 伴随文件${target.label ? `（${target.label}）` : ''}`;
+    setError('');
+    try {
+      const report = await tasks.run(
+        {
+          kind: 'xmp',
+          libraryId: target.libraryId,
+          title,
+          detail: mode === 'write' ? '正在同步标记到 .xmp…' : '正在检查 .xmp 伴随变更…',
+        },
+        () =>
+          execute<XmpSyncReport>(
+            mode === 'write' ? 'asset.xmp.write' : 'asset.xmp.read',
+            payload,
+          ),
+        (res) =>
+          mode === 'read'
+            ? res.updated
+              ? `已同步 ${res.updated} 张照片`
+              : '无新增变更'
+            : `已写入 ${res.written ?? 0} 个文件`,
       );
       if (mode === 'read') {
         const now = Date.now();
@@ -1038,7 +1100,9 @@ export default function ManagementApp() {
             .join('\n'),
         );
       }
-    });
+    } catch (e) {
+      setError(errorMessage(e));
+    }
   }
   /** Moves the selected photos to the system Trash; the toast offers to put them back. */
   async function trashSelection(ids = selectedIds()) {
@@ -1279,6 +1343,57 @@ export default function ManagementApp() {
     }
   }
 
+  function reconnectLibrarySource(library: Library) {
+    if (!library.storage_id || !library.source_kind || library.source_kind === 'local') return;
+    const target =
+      sources().find((item) => item.id === library.storage_id) ??
+      ({
+        id: library.storage_id,
+        name: library.source_name || library.name,
+        kind: library.source_kind,
+        endpoint: library.source_endpoint || '',
+      } as StorageConfig);
+    editSource(target);
+  }
+
+  function handleWriteChecked(library: Library, check: WriteCheck) {
+    setLibraries((previous) =>
+      previous.map((item) =>
+        item.id === library.id ? { ...item, write_capability: check.write_capability } : item,
+      ),
+    );
+    if (library.storage_id) {
+      setSources((previous) =>
+        previous.map((item) =>
+          item.id === library.storage_id
+            ? {
+                ...item,
+                ...(check.write_capability === 'unsupported' ||
+                (check.write_capability === 'verified' &&
+                  (!item.write_capability || item.write_capability === 'unverified'))
+                  ? { write_capability: check.write_capability }
+                  : {}),
+              }
+            : item,
+        ),
+      );
+    }
+  }
+
+  const sharedSelectionRating = createMemo(() => {
+    const ids = selectedIds();
+    if (ids.length < 2) return 0;
+    const byId = new Map(assets().map((item) => [item.id, item.rating]));
+    let common: number | undefined;
+    for (let i = 0; i < Math.min(ids.length, 200); i++) {
+      const r = byId.get(ids[i]);
+      if (r === undefined) continue;
+      if (common === undefined) common = r;
+      else if (common !== r) return 0;
+    }
+    return common || 0;
+  });
+
   async function retryLibraryConnection(library: Library) {
     if (library.storage_id && library.source_kind && library.source_kind !== 'local') {
       const target =
@@ -1379,6 +1494,46 @@ export default function ManagementApp() {
       }
     });
   }
+  const quickSyncTimestamps = new Map<string, number>();
+  const quickSyncInFlight = new Set<string>();
+  const LOCAL_QUICK_SYNC_COOLDOWN_MS = 60_000;
+  const REMOTE_QUICK_SYNC_COOLDOWN_MS = 10 * 60_000;
+  function scheduleQuickSync(target: Library | undefined, reason: 'open' | 'focus') {
+    if (!desktop || !target || disposed) return;
+    if (target.availability && target.availability !== 'online') return;
+    if (tasks.isRunning('scan', target.id) || quickSyncInFlight.has(target.id)) return;
+    const policy = readLibrarySyncPolicy(target.id);
+    if (policy === 'manual') return;
+    if (policy === 'on_open' && reason === 'focus') return;
+    const remote = !!target.source_kind && target.source_kind !== 'local';
+    if (remote && reason === 'focus') return;
+    const cooldown = remote ? REMOTE_QUICK_SYNC_COOLDOWN_MS : LOCAL_QUICK_SYNC_COOLDOWN_MS;
+    const now = Date.now();
+    const last = quickSyncTimestamps.get(target.id) ?? 0;
+    if (now - last < cooldown) return;
+    quickSyncTimestamps.set(target.id, now);
+    quickSyncInFlight.add(target.id);
+    void execute<ScanResult>('library.scan_quick', { library_id: target.id })
+      .then(async (res) => {
+        if (disposed) return;
+        const changes = (res?.indexed ?? 0) + (res?.moved ?? 0);
+        if (changes <= 0) return;
+        await refreshLibraries();
+        if (target.id === libraryId()) {
+          await loadAssets(false, true);
+        }
+        runPregenerate(target);
+        setNotice(
+          `自动同步：${target.name} 发现 ${res.indexed} 项更新${res.moved ? `、${res.moved} 项移动` : ''}。`,
+        );
+      })
+      .catch(() => {
+        /* Silent: manual scan remains available if quick sync is unsupported or offline. */
+      })
+      .finally(() => {
+        quickSyncInFlight.delete(target.id);
+      });
+  }
   async function scan(library: Library) {
     if (tasks.isRunning('scan', library.id)) return;
     setError('');
@@ -1388,19 +1543,84 @@ export default function ManagementApp() {
           kind: 'scan',
           libraryId: library.id,
           title: `扫描 ${library.name}`,
+          detail: '正在发现文件…',
+          cancelLabel: `停止扫描 ${library.name}`,
+          onCancel: () => {
+            void execute('library.scan.cancel', { library_id: library.id }).catch(() => {});
+          },
         },
-        () =>
-          execute<ScanResult>('library.scan', {
-            library_id: library.id,
-          }).finally(() => void refreshLibraries()),
-        (res) => `索引 ${res.indexed} 项，跳过 ${res.skipped} 项`,
+        async ({ progress }) => {
+          let stopped = false;
+          let lastIndexedSeen = 0;
+          let lastLiveRefreshAt = 0;
+          const poll = async () => {
+            if (stopped) return;
+            try {
+              const status = await execute<ScanStatus>('library.scan.status', {
+                library_id: library.id,
+              });
+              if (stopped || !status.active || !status.progress) return;
+              const p = status.progress;
+              const folderPart = p.current_folder ? ` · ${p.current_folder}` : '';
+              const detail = status.cancelling
+                ? '正在安全停止扫描…'
+                : p.phase === 'discovering'
+                  ? `发现 ${p.discovered} 个文件${folderPart}`
+                  : p.phase === 'finalizing'
+                    ? '正在整理移动与缺失文件…'
+                    : p.total > 0
+                      ? `已索引 ${p.indexed} 项${folderPart}`
+                      : `已扫描 ${p.processed} 项 · 索引 ${p.indexed} 项${folderPart}`;
+              progress({
+                processed: p.phase === 'discovering' ? undefined : p.processed,
+                total: p.total > 0 ? p.total : undefined,
+                detail,
+                cancelling: status.cancelling || undefined,
+              });
+              // Progressive grid refresh ("边扫边看图") while viewing this library grid.
+              const now = Date.now();
+              if (
+                p.indexed > lastIndexedSeen &&
+                now - lastLiveRefreshAt >= 2000 &&
+                library.id === libraryId() &&
+                section() === 'libraries' &&
+                !overlay()
+              ) {
+                lastIndexedSeen = p.indexed;
+                lastLiveRefreshAt = now;
+                void loadAssets(false, true);
+                void refreshLibraries();
+              }
+            } catch {
+              /* Ignore when running against simplified mocks without scan status. */
+            }
+          };
+          const timer = setInterval(() => void poll(), 400);
+          try {
+            return await execute<ScanResult>('library.scan', {
+              library_id: library.id,
+            });
+          } finally {
+            stopped = true;
+            clearInterval(timer);
+            void refreshLibraries();
+          }
+        },
+        (res) =>
+          res.cancelled
+            ? `已取消，保留已索引 ${res.indexed} 项`
+            : `索引 ${res.indexed} 项，跳过 ${res.skipped} 项`,
       );
       if (library.id === libraryId()) await loadAssets();
       await refreshLibraries();
-      // Render the grid's tier for new photos in the background; on-demand loading covers failures.
-      runPregenerate(library);
+      if (!result.cancelled) {
+        // Render the grid's tier for new photos in the background; on-demand loading covers failures.
+        runPregenerate(library);
+      }
       setNotice(
-        `扫描完成：索引 ${result.indexed} 项，跳过 ${result.skipped} 项${result.moved ? `，识别 ${result.moved} 张移动或改名的照片并保留标记` : ''}${result.errors.length ? `，${result.errors.length} 项异常` : ''}。`,
+        result.cancelled
+          ? `扫描已停止：已保留本次索引的 ${result.indexed} 项，可随时重新扫描继续。`
+          : `扫描完成：索引 ${result.indexed} 项，跳过 ${result.skipped} 项${result.moved ? `，识别 ${result.moved} 张移动或改名的照片并保留标记` : ''}${result.errors.length ? `，${result.errors.length} 项异常` : ''}。`,
       );
       if (result.errors.length)
         setError(
@@ -1813,11 +2033,37 @@ export default function ManagementApp() {
       `[data-asset-id="${CSS.escape(id)}"] img:not([style*="hidden"])`,
     );
   }
+  function currentLibraryQueue(): CullQueue | undefined {
+    const id = libraryId();
+    if (!id) return undefined;
+    return { library_id: id, options: { ...listOptions(), library_id: id } };
+  }
+  function seedIdsAround(targetId: string, loadedIds: string[], limit = 200): string[] {
+    if (loadedIds.length <= limit) return loadedIds;
+    const pos = loadedIds.indexOf(targetId);
+    if (pos < 0) return [targetId, ...loadedIds.slice(0, limit - 1)];
+    const half = Math.floor(limit / 2);
+    const start = Math.max(0, Math.min(pos - half, loadedIds.length - limit));
+    return loadedIds.slice(start, start + limit);
+  }
   /** Opens a photo inside this window, growing it out of its tile. */
-  function openAsset(asset: Pick<Asset, 'id'>, ids = assets().map((item) => item.id)) {
+  function openAsset(
+    asset: Pick<Asset, 'id'>,
+    explicitIds?: string[],
+    options?: { useLibraryQueue?: boolean; replaceRepresentativeId?: string },
+  ) {
+    const ids = explicitIds ?? assets().map((item) => item.id);
+    const shouldAttachQueue =
+      (explicitIds === undefined || options?.useLibraryQueue) && total() > assets().length;
+    const queue = shouldAttachQueue ? currentLibraryQueue() : undefined;
     const image = tileImage(asset.id);
     viewerCurrent = asset.id;
-    setOverlay({ id: asset.id, ids });
+    setOverlay({
+      id: asset.id,
+      ids,
+      queue,
+      replaceRepresentativeId: options?.replaceRepresentativeId,
+    });
     if (image)
       fly(image, image.getBoundingClientRect(), () => {
         const wrapRect = document
@@ -1831,10 +2077,13 @@ export default function ManagementApp() {
       });
   }
   /** A separate viewer window, for a second screen or side-by-side work. */
-  async function openAssetWindow(asset: Pick<Asset, 'id'>, ids = assets().map((item) => item.id)) {
-    if (!desktop) return openAsset(asset, ids);
+  async function openAssetWindow(asset: Pick<Asset, 'id'>, explicitIds?: string[]) {
+    if (!desktop) return openAsset(asset, explicitIds);
+    const loaded = explicitIds ?? assets().map((item) => item.id);
+    const queue = explicitIds === undefined && total() > assets().length ? currentLibraryQueue() : undefined;
+    const seed = queue ? seedIdsAround(asset.id, loaded, 200) : loaded;
     await action('正在打开查看窗口…', async () => {
-      await openViewerWindow(asset.id, ids);
+      await openViewerWindow(asset.id, seed, queue ? { queue } : {});
     });
   }
   function closeOverlay() {
@@ -1844,12 +2093,26 @@ export default function ManagementApp() {
     setOverlay(undefined);
     document.title = 'Lumen';
     if (!id) return;
-    // Come back to the photo the viewer ended on. The viewer hands focus back to
-    // the tile it opened from as it unmounts, so move selection and focus after it.
-    queueMicrotask(() => {
-      if (!assets().some((item) => item.id === id)) return;
+    // Come back to the photo the viewer ended on. If the user browsed past the grid's
+    // initially loaded 200-item page, load pages up to that photo so selection stays in sync.
+    const focusIfPresent = () => {
+      if (!assets().some((item) => item.id === id)) return false;
       setSelectedId(id);
       focusThumbnail(id);
+      return true;
+    };
+    queueMicrotask(() => {
+      if (focusIfPresent()) return;
+      if (assets().length >= total()) return;
+      void (async () => {
+        const targetLibrary = libraryId();
+        for (let step = 0; step < 10; step++) {
+          if (disposed || overlay() || libraryId() !== targetLibrary) return;
+          if (assets().length >= total()) break;
+          await loadAssets(true);
+          if (focusIfPresent()) return;
+        }
+      })();
     });
     if (photo && from) fly(photo, from, () => tileImage(id)?.getBoundingClientRect());
   }
@@ -2086,7 +2349,7 @@ export default function ManagementApp() {
       event.preventDefault();
       void openAsset(selected()!);
     }
-    else if (event.key.toLowerCase() === 'i') setInfo((value) => !value);
+    else if (event.key.toLowerCase() === 'i') setGridInfo((value) => !value);
     else if (/^[0-5]$/.test(event.key) && !event.repeat)
       void markSelection({ rating: Number(event.key) }, true);
     else if (ratingStepDelta(event) !== null && !event.repeat) {
@@ -2112,7 +2375,7 @@ export default function ManagementApp() {
     else if (event.key.toLowerCase() === 'u') void markSelection({ flag: 'none' }, true);
     else if (event.key === 'Escape') {
       if (picked().size) clearPicked();
-      else setInfo(false);
+      else setGridInfo(false);
     } else if (event.shiftKey && event.key.toLowerCase() === 'c' && assets().length) {
       event.preventDefault();
       void startCulling();
@@ -2136,19 +2399,14 @@ export default function ManagementApp() {
         {
           label: count > 1 ? '在查看器中打开（所选照片）' : '在查看器中打开',
           icon: 'expand',
-          onSelect: () =>
-            void openAsset(asset, count > 1 ? selectedIds() : assets().map((item) => item.id)),
+          onSelect: () => void openAsset(asset, count > 1 ? selectedIds() : undefined),
         },
         ...(desktop
           ? [
               {
                 label: '在新窗口中打开',
                 icon: 'app-window' as const,
-                onSelect: () =>
-                  void openAssetWindow(
-                    asset,
-                    count > 1 ? selectedIds() : assets().map((item) => item.id),
-                  ),
+                onSelect: () => void openAssetWindow(asset, count > 1 ? selectedIds() : undefined),
               },
             ]
           : []),
@@ -2374,6 +2632,17 @@ export default function ManagementApp() {
         disabled: scanningThis || !!busy(),
         onSelect: () => editLibrary(library),
       },
+      ...(desktop && library.source_kind && library.source_kind !== 'local' && library.storage_id
+        ? ([
+            {
+              label: '连接设置…',
+              ariaLabel: `${library.name} 连接设置`,
+              icon: 'cloud',
+              disabled: scanningThis || !!busy(),
+              onSelect: () => reconnectLibrarySource(library),
+            },
+          ] as MenuEntry[])
+        : []),
       ...(desktop
         ? ([
             {
@@ -2537,6 +2806,10 @@ export default function ManagementApp() {
     // or listener; never re-read unchanged assets, detail or image resources.
     void registerAssetListener();
     void drainAssetUpdates();
+    if (section() === 'libraries' && !overlay()) {
+      const current = libraries().find((item) => item.id === libraryId());
+      scheduleQuickSync(current, 'focus');
+    }
   }
   onMount(() => {
     void updates.start();
@@ -2573,7 +2846,14 @@ export default function ManagementApp() {
       const prev = untrack(defaultSort);
       const next = readDefaultLibrarySort();
       setDefaultSort(next);
-      if (untrack(sort) === prev.sortBy && untrack(direction) === prev.direction) {
+      const activeLib = untrack(libraryId);
+      const libPref = activeLib ? readLibraryViewPref(activeLib) : {};
+      if (
+        !libPref.sortBy &&
+        !libPref.direction &&
+        untrack(sort) === prev.sortBy &&
+        untrack(direction) === prev.direction
+      ) {
         setSort(next.sortBy);
         setDirection(next.direction);
       }
@@ -2723,6 +3003,8 @@ export default function ManagementApp() {
             extraActions={<TaskPill tasks={tasks} />}
             onOpen={(library) => enterLibrary(library)}
             onRelocate={(library) => void relocateLibrary(library)}
+            onRetryConnection={(library) => void retryLibraryConnection(library)}
+            onReconnectSource={reconnectLibrarySource}
             onCreate={() => {
               if (desktop) newLibrary();
               else {
@@ -2864,29 +3146,60 @@ export default function ManagementApp() {
                             <Button size="sm" onClick={() => void relocateLibrary(library())}>
                               重新定位目录…
                             </Button>
-                          </Show>
-                          <Show when={availabilityPresentation(library()).action}>
-                            {(fix) => (
-                              <Button size="sm" onClick={() => navigate(fix().section)}>
-                                {fix().label}
-                              </Button>
-                            )}
-                          </Show>
-                          <Show when={desktop}>
                             <Button
                               size="sm"
                               variant="ghost"
-                              disabled={
-                                !!library().storage_id &&
-                                checkingSourceIds().has(library().storage_id!)
-                              }
                               onClick={() => void retryLibraryConnection(library())}
                             >
-                              {library().storage_id &&
-                              checkingSourceIds().has(library().storage_id!)
-                                ? '正在重试…'
-                                : '重试'}
+                              重试
                             </Button>
+                          </Show>
+                          <Show when={desktop && availabilityPresentation(library()).action}>
+                            {(fix) => {
+                              const checkingThis = () =>
+                                !!library().storage_id &&
+                                checkingSourceIds().has(library().storage_id!);
+                              return (
+                                <>
+                                  <Show
+                                    when={fix().kind === 'reconnect'}
+                                    fallback={
+                                      <>
+                                        <Button
+                                          size="sm"
+                                          disabled={checkingThis()}
+                                          onClick={() => void retryLibraryConnection(library())}
+                                        >
+                                          {checkingThis() ? '正在检查…' : fix().label}
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          onClick={() => reconnectLibrarySource(library())}
+                                        >
+                                          连接设置
+                                        </Button>
+                                      </>
+                                    }
+                                  >
+                                    <Button
+                                      size="sm"
+                                      onClick={() => reconnectLibrarySource(library())}
+                                    >
+                                      {fix().label}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={checkingThis()}
+                                      onClick={() => void retryLibraryConnection(library())}
+                                    >
+                                      {checkingThis() ? '正在重试…' : '重试'}
+                                    </Button>
+                                  </Show>
+                                </>
+                              );
+                            }}
                           </Show>
                         </>
                       }
@@ -2967,7 +3280,7 @@ export default function ManagementApp() {
                             ? '当前旗标筛选已排除淘汰照片'
                             : '隐藏已标记为淘汰的照片'
                         }
-                        onChange={(on) => chooseFlag(on ? 'not_reject' : 'any')}
+                        onChange={(on) => toggleHideRejected(on)}
                         icon="eye-off"
                       >
                         隐藏淘汰
@@ -2980,7 +3293,7 @@ export default function ManagementApp() {
                         value={sort()}
                         title={sortSelectTitle(sort())}
                         onChange={(value) =>
-                          setSort(value as NonNullable<AssetListOptions['sort_by']>)
+                          chooseSortField(value as NonNullable<AssetListOptions['sort_by']>)
                         }
                         options={SORT_OPTIONS}
                       />
@@ -2992,7 +3305,7 @@ export default function ManagementApp() {
                             ? '排序方向：降序，切换为升序'
                             : '排序方向：升序，切换为降序'
                         }
-                        onClick={() => setDirection(direction() === 'desc' ? 'asc' : 'desc')}
+                        onClick={() => toggleSortDirection()}
                       />
                     </Show>
                     <Show
@@ -3002,11 +3315,9 @@ export default function ManagementApp() {
                           includeSort={toolbarDensity() === 'narrow'}
                           iconOnly={toolbarWidth() > 0 && toolbarWidth() < 490}
                           sort={sort()}
-                          onSort={(value) => setSort(value)}
+                          onSort={(value) => chooseSortField(value)}
                           direction={direction()}
-                          onToggleDirection={() =>
-                            setDirection(direction() === 'desc' ? 'asc' : 'desc')
-                          }
+                          onToggleDirection={() => toggleSortDirection()}
                           defaultSort={defaultSort()}
                           burstStacks={burstStacks()}
                           onBurstStacks={(on) => toggleBurstStacks(on)}
@@ -3014,13 +3325,15 @@ export default function ManagementApp() {
                             flag() === 'not_reject' || flag() === 'pick' || flag() === 'none'
                           }
                           hideRejectedLocked={flag() === 'pick' || flag() === 'none'}
-                          onHideRejected={(on) => chooseFlag(on ? 'not_reject' : 'any')}
+                          onHideRejected={(on) => toggleHideRejected(on)}
                           thumbSize={thumbSize()}
                           onThumbSize={(value) => {
                             setThumbSize(value);
                             saveThumbSize(value);
                           }}
                           onReset={() => {
+                            const activeLib = libraryId();
+                            if (activeLib) clearLibraryViewPref(activeLib);
                             const preferred = readDefaultLibrarySort();
                             setDefaultSort(preferred);
                             setSort(preferred.sortBy);
@@ -3053,7 +3366,7 @@ export default function ManagementApp() {
                       shortcut="I"
                       pressed={info()}
                       disabled={!selected()}
-                      onClick={() => setInfo((value) => !value)}
+                      onClick={() => setGridInfo((value) => !value)}
                     />
                   </Show>
                 </Toolbar>
@@ -3272,6 +3585,10 @@ export default function ManagementApp() {
                                           openAsset(
                                             variant,
                                             variantViewerIds(assets(), asset.id, variant.id),
+                                            {
+                                              useLibraryQueue: true,
+                                              replaceRepresentativeId: asset.id,
+                                            },
                                           )
                                         }
                                       >
@@ -3350,7 +3667,7 @@ export default function ManagementApp() {
                         loading={detail.loading}
                         management
                         busy={!!busy()}
-                        onClose={() => setInfo(false)}
+                        onClose={() => setGridInfo(false)}
                         onRate={rate}
                         onColorLabel={(color) => void setInspectorColorLabel(color)}
                         onKeywordsUpdated={(keywords) => void onInspectorKeywordsUpdated(keywords)}
@@ -3363,6 +3680,7 @@ export default function ManagementApp() {
                   </Show>
                   <BatchDock
                     count={selectedIds().length}
+                    sharedRating={sharedSelectionRating()}
                     canTrash={library().source_kind === 'local' || !library().source_kind}
                     exportBusy={tasks.isRunning('export')}
                     trashBusy={!!busy()}
@@ -3385,6 +3703,7 @@ export default function ManagementApp() {
         </Show>
         <div class="persistent-workspace" hidden={section() !== 'sources'}>
           <StorageWorkspace
+            active={section() === 'sources'}
             sources={sources()}
             checkingIds={checkingSourceIds()}
             removableLibraries={removableLibraries()}
@@ -3404,8 +3723,10 @@ export default function ManagementApp() {
             onCreateLibrary={() => newLibrary()}
             onOpenLibrary={enterLibrary}
             onCull={(library, batch) => void cullBatch(library, batch)}
-            onOpenLocations={() => navigate('sources')}
             sources={sources()}
+            onWriteChecked={handleWriteChecked}
+            onRetryConnection={retryLibraryConnection}
+            onReconnectSource={reconnectLibrarySource}
             onImported={() => {
               void refreshLibraries();
               if (libraryId()) void loadAssets();
@@ -3485,12 +3806,20 @@ export default function ManagementApp() {
           existing={editingSource()}
           onClose={() => setDialog(null)}
           onAdded={(source, verified) => {
+            const wasEditing = !!editingSource();
             updateSource(
               verified ? { ...source, connected: true, availability: 'online' } : source,
             );
-            void checkRemoteSources([source], true);
+            void checkRemoteSources([source], true).then(() => {
+              void refreshLibraries();
+              if (section() === 'libraries' && currentLibrary()?.storage_id === source.id) {
+                void loadAssets(false, true);
+              }
+            });
             setDialog(null);
-            setSection('sources');
+            if (!wasEditing && section() !== 'libraries' && section() !== 'cards') {
+              setSection('sources');
+            }
             setNotice(
               verified
                 ? `已保存并连接 ${source.name}。`
@@ -3532,6 +3861,7 @@ export default function ManagementApp() {
             initialAssets={assets()}
             initialMode={context().mode}
             initialQueue={context().queue}
+            initialReplaceRepresentativeId={context().replaceRepresentativeId}
             onClose={closeOverlay}
             onCurrent={(id) => (viewerCurrent = id)}
             onAssetChanged={(asset) => void acceptAsset(asset)}

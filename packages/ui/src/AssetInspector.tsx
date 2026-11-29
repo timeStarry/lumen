@@ -39,6 +39,7 @@ export default function AssetInspector(props: {
   management?: boolean;
   busy?: boolean;
   loading?: boolean;
+  deferHistogram?: boolean;
   cropMode?: boolean;
   crop?: Crop;
   setCrop?: (crop: Crop) => void;
@@ -109,7 +110,8 @@ export default function AssetInspector(props: {
     }
   }
   const [histogram] = createResource(
-    () => (props.asset.kind === 'video' ? false : imageRequestKey(props.asset)),
+    () =>
+      props.asset.kind === 'video' || props.deferHistogram ? false : imageRequestKey(props.asset),
     async (key) => {
       try {
         return {
