@@ -489,4 +489,25 @@
 .import-rail-list,
 .import-advanced-panel {
   min-width: 0;
+  overflow: hidden;
+}
+.import-stacked-row {
+  padding: var(--nl-s-3) var(--nl-s-4);
+  border-top: 1px solid var(--nl-line);
+  min-width: 0;
+}
+.import-stacked-row:first-child {
+  border-top: 0;
+}
+.import-stacked-row .nl-select,
+.import-stacked-row .nl-input-wrap {
+  width: 100%;
+  min-width: 0;
+}
+.import-stacked-path {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--nl-s-2);
+  min-width: 0;
 }

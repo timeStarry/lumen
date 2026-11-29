@@ -60,7 +60,6 @@ import {
   IconButton,
   ListRow,
   PageHeader,
-  Segmented,
   Select,
   Spinner,
   SplitPage,
@@ -819,6 +818,10 @@ export default function ImportWorkspace(props: {
         <SplitPage
           class="import-workbench"
           asideLabel="导入设置与操作"
+          asideWidth={380}
+          asideMinWidth={320}
+          asideMaxWidth={540}
+          asideStorageKey="nebulume.import.aside-width"
           main={
             <div class="import-workbench-main">
               <form class="import-source-panel" onSubmit={generatePlan} aria-busy={planning()}>
@@ -1262,6 +1265,7 @@ export default function ImportWorkspace(props: {
                   enabled={backupEnabled()}
                   path={backupPath()}
                   disabled={executing()}
+                  stacked
                   onToggle={setBackupEnabled}
                   onPathChange={setBackupPath}
                 />
@@ -1290,42 +1294,52 @@ export default function ImportWorkspace(props: {
                 </div>
                 <Show when={advancedOpen()}>
                   <div class="nl-list import-advanced-panel" aria-label="高级整理规则">
-                    <ListRow
-                      title="分类依据"
-                      control={
-                        <Segmented
-                          size="sm"
-                          role="radiogroup"
-                          label="分类依据"
-                          value={rules().date_basis}
-                          onChange={(basis) => updateRules({ date_basis: basis })}
-                          options={(['capture', 'import', 'preserve', 'none'] as const).map(
-                            (basis) => ({
-                              value: basis,
-                              label: basisName(basis),
-                            }),
-                          )}
-                        />
-                      }
-                    />
-                    <Show when={rules().date_basis === 'capture' || rules().date_basis === 'import'}>
-                      <ListRow
-                        title="日期层级"
-                        description={
-                          rules().date_basis === 'import' ? '导入日在扫描来源时确定。' : undefined
-                        }
-                        control={
+                    <div class="import-stacked-row">
+                      <Field label="分类依据">
+                        {(id) => (
                           <Select
+                            id={id}
                             size="sm"
-                            aria-label="日期层级"
-                            value={rules().date_layout ?? 'Y-M-D'}
+                            aria-label="分类依据"
+                            value={rules().date_basis}
+                            disabled={executing()}
                             onChange={(value) =>
-                              updateRules({ date_layout: value as OrganizeRules['date_layout'] })
+                              updateRules({ date_basis: value as OrganizeRules['date_basis'] })
                             }
-                            options={dateLayouts}
+                            options={[
+                              { value: 'capture', label: '按拍摄日期（EXIF 拍摄时间）' },
+                              { value: 'import', label: '按导入日期' },
+                              { value: 'preserve', label: '保留卡内原目录结构' },
+                              { value: 'none', label: '不分日期（全部平铺）' },
+                            ]}
                           />
-                        }
-                      />
+                        )}
+                      </Field>
+                    </div>
+                    <Show when={rules().date_basis === 'capture' || rules().date_basis === 'import'}>
+                      <div class="import-stacked-row">
+                        <Field
+                          label="日期层级"
+                          help={
+                            rules().date_basis === 'import' ? '导入日在扫描来源时确定。' : undefined
+                          }
+                        >
+                          {(id, describedBy) => (
+                            <Select
+                              id={id}
+                              size="sm"
+                              aria-label="日期层级"
+                              aria-describedby={describedBy}
+                              value={rules().date_layout ?? 'Y-M-D'}
+                              disabled={executing()}
+                              onChange={(value) =>
+                                updateRules({ date_layout: value as OrganizeRules['date_layout'] })
+                              }
+                              options={dateLayouts}
+                            />
+                          )}
+                        </Field>
+                      </div>
                     </Show>
                     <Show when={rules().date_basis === 'capture'}>
                       <ListRow
@@ -1335,6 +1349,7 @@ export default function ImportWorkspace(props: {
                           <Switch
                             label="无拍摄时间时用修改日期"
                             checked={rules().unknown_date === 'modified_time'}
+                            disabled={executing()}
                             onChange={(on) =>
                               updateRules({ unknown_date: on ? 'modified_time' : 'folder' })
                             }
@@ -1342,22 +1357,27 @@ export default function ImportWorkspace(props: {
                         }
                       />
                     </Show>
-                    <ListRow
-                      title="子目录"
-                      labelFor="import-subfolder"
-                      description={subfolderError(rules().subfolder) || '可选，例如 Camera/Z8'}
-                      control={
-                        <TextInput
-                          id="import-subfolder"
-                          size="sm"
-                          aria-label="子目录（可选）"
-                          value={rules().subfolder ?? ''}
-                          onInput={(e) => updateRules({ subfolder: e.currentTarget.value.trim() })}
-                          placeholder="例如 Camera/Z8"
-                          invalid={!!subfolderError(rules().subfolder)}
-                        />
-                      }
-                    />
+                    <div class="import-stacked-row">
+                      <Field
+                        label="子目录"
+                        error={subfolderError(rules().subfolder) || undefined}
+                        help={subfolderError(rules().subfolder) ? undefined : '可选，例如 Camera/Z8'}
+                      >
+                        {(id, describedBy) => (
+                          <TextInput
+                            id={id}
+                            size="sm"
+                            aria-label="子目录（可选）"
+                            aria-describedby={describedBy}
+                            value={rules().subfolder ?? ''}
+                            disabled={executing()}
+                            onInput={(e) => updateRules({ subfolder: e.currentTarget.value.trim() })}
+                            placeholder="例如 Camera/Z8"
+                            invalid={!!subfolderError(rules().subfolder)}
+                          />
+                        )}
+                      </Field>
+                    </div>
                     <ListRow
                       title="按类型分目录"
                       description="RAW / JPG / TIFF / VIDEO"
@@ -1365,6 +1385,7 @@ export default function ImportWorkspace(props: {
                         <Switch
                           label="按类型分目录"
                           checked={rules().type_split === 'by_kind'}
+                          disabled={executing()}
                           onChange={(on) => updateRules({ type_split: on ? 'by_kind' : 'none' })}
                         />
                       }
@@ -1372,6 +1393,7 @@ export default function ImportWorkspace(props: {
                     <RenameRuleSection
                       rules={rules()}
                       disabled={executing()}
+                      stacked
                       onChange={updateRules}
                     />
                   </div>

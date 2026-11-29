@@ -239,11 +239,11 @@ mod tests {
     fn secondary_instance_resolves_relative_paths_from_its_own_working_directory() {
         let cwd = std::env::temp_dir().join("second-launch-directory");
         let result = forwarded_paths(
-            vec!["nebulume".into(), "nested/photo.jpg".into()],
+            vec!["lumen".into(), "nested/photo.jpg".into()],
             cwd.to_str().unwrap(),
         );
         assert_eq!(result, [cwd.join("nested/photo.jpg")]);
-        assert!(forwarded_paths(vec!["nebulume".into()], cwd.to_str().unwrap()).is_empty());
+        assert!(forwarded_paths(vec!["lumen".into()], cwd.to_str().unwrap()).is_empty());
     }
 
     #[test]

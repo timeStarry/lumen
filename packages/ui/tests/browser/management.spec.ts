@@ -2042,6 +2042,23 @@ test('completed import auto-resets on navigation away and viewer exposes top-bar
 
   await nav(page, '导入').click();
   await selectChoice(page.getByLabel('目标图片库'), local.id);
+  // Expanding advanced organize rules inside the resizable right rail never overflows horizontally.
+  const importAside = page.getByRole('complementary', { name: '导入设置与操作' });
+  await importAside.getByRole('button', { name: '高级整理规则' }).click();
+  const asideBody = importAside.locator('.nl-split-aside-body');
+  const overflow = await asideBody.evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1);
+  const resizer = importAside.getByRole('separator', { name: '拖动调整右侧栏宽度' });
+  await expect(resizer).toBeVisible();
+  const initialBox = await importAside.boundingBox();
+  await resizer.focus();
+  await page.keyboard.press('ArrowLeft');
+  const widenedBox = await importAside.boundingBox();
+  expect(widenedBox!.width).toBeGreaterThan(initialBox!.width);
+
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
   await expect(page.getByLabel('导入统计概览')).toContainText('RAW 1');
   await page.getByRole('button', { name: /开始导入/ }).click();
