@@ -231,6 +231,7 @@ fn is_windows_unc(path: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn ensure_dir_not_reparse(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .context("Target directory is unavailable or was replaced by a link")?;
