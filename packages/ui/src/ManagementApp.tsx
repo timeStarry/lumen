@@ -362,6 +362,7 @@ export default function ManagementApp() {
     ids: string[];
     mode?: ViewerMode;
     queue?: CullQueue;
+    replaceRepresentativeId?: string;
   }>();
   // The photo the in-window viewer shows, so closing zooms back to its tile.
   let viewerCurrent: string | undefined;
@@ -2032,11 +2033,37 @@ export default function ManagementApp() {
       `[data-asset-id="${CSS.escape(id)}"] img:not([style*="hidden"])`,
     );
   }
+  function currentLibraryQueue(): CullQueue | undefined {
+    const id = libraryId();
+    if (!id) return undefined;
+    return { library_id: id, options: { ...listOptions(), library_id: id } };
+  }
+  function seedIdsAround(targetId: string, loadedIds: string[], limit = 200): string[] {
+    if (loadedIds.length <= limit) return loadedIds;
+    const pos = loadedIds.indexOf(targetId);
+    if (pos < 0) return [targetId, ...loadedIds.slice(0, limit - 1)];
+    const half = Math.floor(limit / 2);
+    const start = Math.max(0, Math.min(pos - half, loadedIds.length - limit));
+    return loadedIds.slice(start, start + limit);
+  }
   /** Opens a photo inside this window, growing it out of its tile. */
-  function openAsset(asset: Pick<Asset, 'id'>, ids = assets().map((item) => item.id)) {
+  function openAsset(
+    asset: Pick<Asset, 'id'>,
+    explicitIds?: string[],
+    options?: { useLibraryQueue?: boolean; replaceRepresentativeId?: string },
+  ) {
+    const ids = explicitIds ?? assets().map((item) => item.id);
+    const shouldAttachQueue =
+      (explicitIds === undefined || options?.useLibraryQueue) && total() > assets().length;
+    const queue = shouldAttachQueue ? currentLibraryQueue() : undefined;
     const image = tileImage(asset.id);
     viewerCurrent = asset.id;
-    setOverlay({ id: asset.id, ids });
+    setOverlay({
+      id: asset.id,
+      ids,
+      queue,
+      replaceRepresentativeId: options?.replaceRepresentativeId,
+    });
     if (image)
       fly(image, image.getBoundingClientRect(), () => {
         const wrapRect = document
@@ -2050,10 +2077,13 @@ export default function ManagementApp() {
       });
   }
   /** A separate viewer window, for a second screen or side-by-side work. */
-  async function openAssetWindow(asset: Pick<Asset, 'id'>, ids = assets().map((item) => item.id)) {
-    if (!desktop) return openAsset(asset, ids);
+  async function openAssetWindow(asset: Pick<Asset, 'id'>, explicitIds?: string[]) {
+    if (!desktop) return openAsset(asset, explicitIds);
+    const loaded = explicitIds ?? assets().map((item) => item.id);
+    const queue = explicitIds === undefined && total() > assets().length ? currentLibraryQueue() : undefined;
+    const seed = queue ? seedIdsAround(asset.id, loaded, 200) : loaded;
     await action('正在打开查看窗口…', async () => {
-      await openViewerWindow(asset.id, ids);
+      await openViewerWindow(asset.id, seed, queue ? { queue } : {});
     });
   }
   function closeOverlay() {
@@ -2063,12 +2093,26 @@ export default function ManagementApp() {
     setOverlay(undefined);
     document.title = 'Lumen';
     if (!id) return;
-    // Come back to the photo the viewer ended on. The viewer hands focus back to
-    // the tile it opened from as it unmounts, so move selection and focus after it.
-    queueMicrotask(() => {
-      if (!assets().some((item) => item.id === id)) return;
+    // Come back to the photo the viewer ended on. If the user browsed past the grid's
+    // initially loaded 200-item page, load pages up to that photo so selection stays in sync.
+    const focusIfPresent = () => {
+      if (!assets().some((item) => item.id === id)) return false;
       setSelectedId(id);
       focusThumbnail(id);
+      return true;
+    };
+    queueMicrotask(() => {
+      if (focusIfPresent()) return;
+      if (assets().length >= total()) return;
+      void (async () => {
+        const targetLibrary = libraryId();
+        for (let step = 0; step < 10; step++) {
+          if (disposed || overlay() || libraryId() !== targetLibrary) return;
+          if (assets().length >= total()) break;
+          await loadAssets(true);
+          if (focusIfPresent()) return;
+        }
+      })();
     });
     if (photo && from) fly(photo, from, () => tileImage(id)?.getBoundingClientRect());
   }
@@ -2355,19 +2399,14 @@ export default function ManagementApp() {
         {
           label: count > 1 ? '在查看器中打开（所选照片）' : '在查看器中打开',
           icon: 'expand',
-          onSelect: () =>
-            void openAsset(asset, count > 1 ? selectedIds() : assets().map((item) => item.id)),
+          onSelect: () => void openAsset(asset, count > 1 ? selectedIds() : undefined),
         },
         ...(desktop
           ? [
               {
                 label: '在新窗口中打开',
                 icon: 'app-window' as const,
-                onSelect: () =>
-                  void openAssetWindow(
-                    asset,
-                    count > 1 ? selectedIds() : assets().map((item) => item.id),
-                  ),
+                onSelect: () => void openAssetWindow(asset, count > 1 ? selectedIds() : undefined),
               },
             ]
           : []),
@@ -3546,6 +3585,10 @@ export default function ManagementApp() {
                                           openAsset(
                                             variant,
                                             variantViewerIds(assets(), asset.id, variant.id),
+                                            {
+                                              useLibraryQueue: true,
+                                              replaceRepresentativeId: asset.id,
+                                            },
                                           )
                                         }
                                       >
@@ -3818,6 +3861,7 @@ export default function ManagementApp() {
             initialAssets={assets()}
             initialMode={context().mode}
             initialQueue={context().queue}
+            initialReplaceRepresentativeId={context().replaceRepresentativeId}
             onClose={closeOverlay}
             onCurrent={(id) => (viewerCurrent = id)}
             onAssetChanged={(asset) => void acceptAsset(asset)}

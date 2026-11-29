@@ -30,7 +30,7 @@ export interface KeyLike {
 export type AutoAdvanceMode = 'off' | 'fast' | 'standard' | 'relaxed';
 export type AutoAdvanceSpeed = Exclude<AutoAdvanceMode, 'off'>;
 
-export const CULL_QUEUE_LIMIT = 10_000;
+export const CULL_QUEUE_LIMIT = 100_000;
 export const CULL_MARK_ANIMATION_MS = 200;
 export const AUTO_ADVANCE_KEY = 'nebulume.cull.auto-advance';
 export const AUTO_ADVANCE_SPEED_KEY = 'nebulume.cull.auto-advance-speed';
@@ -165,6 +165,8 @@ export async function snapshotQueue(
   startId: string,
   /** Receives every listed photo, so the strip and counts need no extra reads. */
   collect?: (items: Asset[]) => void,
+  /** Optional progressive update after each fetched page so large libraries expand immediately. */
+  onPage?: (partialIds: string[]) => void,
 ): Promise<string[]> {
   const ids: string[] = [];
   for (let offset = 0; ids.length < CULL_QUEUE_LIMIT; ) {
@@ -176,6 +178,10 @@ export async function snapshotQueue(
     });
     ids.push(...page.items.map((item) => item.id));
     collect?.(page.items);
+    if (onPage && page.items.length) {
+      const partial = [...new Set(ids)].slice(0, CULL_QUEUE_LIMIT);
+      onPage(partial.includes(startId) ? partial : [startId, ...partial].slice(0, CULL_QUEUE_LIMIT));
+    }
     offset += page.items.length;
     if (!page.items.length || offset >= page.total) break;
   }

@@ -46,6 +46,7 @@ import {
   isTextEntry,
   validCrop,
   type Asset,
+  type AssetIdsResult,
   type AssetListOptions,
   type AssetListResult,
   type ColorLabel,
@@ -113,6 +114,7 @@ export default function Viewer(props: {
   initialAssets?: Asset[];
   initialMode?: ViewerMode;
   initialQueue?: CullQueue;
+  initialReplaceRepresentativeId?: string;
   onClose?: () => void;
   onAssetChanged?: (asset: Asset) => void;
   /** The photo on screen, so the library can return to it when the viewer closes. */
@@ -693,21 +695,137 @@ export default function Viewer(props: {
       ],
     });
   }
-  async function adoptQueue(startId: string, ids: string[], queue?: CullQueue | null) {
-    setIds(viewerIds(startId, ids));
+  let activeQueue: CullQueue | null | undefined;
+  const hydratedPages = new Set<number>();
+  let queueDisposed = false;
+  const HYDRATE_PAGE_SIZE = 200;
+
+  async function hydrateQueuePage(pageIndex: number) {
+    const queue = activeQueue;
+    if (!queue || queueDisposed || pageIndex < 0 || hydratedPages.has(pageIndex)) return;
+    hydratedPages.add(pageIndex);
+    try {
+      const page = await execute<AssetListResult>('asset.list', {
+        ...queue.options,
+        library_id: queue.library_id,
+        limit: HYDRATE_PAGE_SIZE,
+        offset: pageIndex * HYDRATE_PAGE_SIZE,
+      });
+      if (!queueDisposed && page?.items?.length) remember(page.items);
+    } catch {
+      hydratedPages.delete(pageIndex);
+    }
+  }
+
+  function hydrateAround(position: number) {
+    if (!activeQueue || queueDisposed) return;
+    const list = ids();
+    if (!list.length || position < 0) return;
+    const start = Math.max(0, position - 45);
+    const end = Math.min(list.length - 1, position + 45);
+    const map = items();
+    const pagesToFetch = new Set<number>();
+    for (let i = start; i <= end; i++) {
+      if (!map[list[i]]) {
+        pagesToFetch.add(Math.floor(i / HYDRATE_PAGE_SIZE));
+      }
+    }
+    for (const pageIdx of pagesToFetch) {
+      void hydrateQueuePage(pageIdx);
+    }
+  }
+
+  let cullMetadataHydrated = false;
+  createEffect(
+    on([id, ids, mode], ([_currentId, list, currentMode]) => {
+      const pos = index();
+      if (pos >= 0 && activeQueue) hydrateAround(pos);
+      if (currentMode === 'cull' && activeQueue && !cullMetadataHydrated && list.length > 0) {
+        cullMetadataHydrated = true;
+        void hydrateCullMetadata(activeQueue, list.length);
+      }
+    }),
+  );
+
+  async function hydrateCullMetadata(queue: CullQueue, totalIds: number) {
+    // Hydrate full metadata in the background for moderate culling queues so pick/reject
+    // counters and CullReview include pre-existing marks across the entire queue.
+    const cap = Math.min(totalIds, 5000);
+    for (let offset = 0; offset < cap; offset += 1000) {
+      if (queueDisposed || activeQueue !== queue) return;
+      try {
+        const page = await execute<AssetListResult>('asset.list', {
+          ...queue.options,
+          library_id: queue.library_id,
+          limit: 1000,
+          offset,
+        });
+        if (queueDisposed || activeQueue !== queue) return;
+        if (page?.items?.length) remember(page.items);
+        if (!page?.items?.length || offset + page.items.length >= page.total) break;
+      } catch {
+        break;
+      }
+    }
+  }
+
+  async function adoptQueue(
+    startId: string,
+    seedIds: string[],
+    queue?: CullQueue | null,
+    replaceRepresentativeId?: string,
+  ) {
+    setIds(viewerIds(startId, seedIds));
     if (!queue) return;
+    activeQueue = queue;
+    hydratedPages.clear();
+    cullMetadataHydrated = false;
     // Freeze membership once: marks made in this session never remove images.
     setQueueLoading(true);
     try {
-      setIds(
-        await snapshotQueue(
-          (command, params) => execute<AssetListResult>(command, params),
-          queue.library_id,
-          queue.options,
-          startId,
-          remember,
-        ),
-      );
+      // Fast path: fetch every ordered, pair-collapsed ID in a single lightweight SQLite query
+      // so viewing or culling never hits a 200-item grid page wall or a 10k hydration stall.
+      let fastIds: string[] | undefined;
+      try {
+        const res = await execute<AssetIdsResult>('asset.ids', {
+          ...queue.options,
+          library_id: queue.library_id,
+        });
+        if (Array.isArray(res?.ids) && res.ids.length > 0) {
+          fastIds = replaceRepresentativeId
+            ? res.ids.map((each) => (each === replaceRepresentativeId ? startId : each))
+            : res.ids;
+        }
+      } catch {
+        fastIds = undefined;
+      }
+
+      if (fastIds) {
+        const resolved = viewerIds(startId, fastIds);
+        setIds(resolved);
+        const startPos = resolved.indexOf(startId);
+        hydrateAround(startPos >= 0 ? startPos : 0);
+        if (mode() === 'cull' && !cullMetadataHydrated) {
+          cullMetadataHydrated = true;
+          void hydrateCullMetadata(queue, resolved.length);
+        }
+      } else {
+        setIds(
+          await snapshotQueue(
+            (command, params) => execute<AssetListResult>(command, params),
+            queue.library_id,
+            queue.options,
+            startId,
+            remember,
+            (partial) => {
+              const mapped = replaceRepresentativeId
+                ? partial.map((each) => (each === replaceRepresentativeId ? startId : each))
+                : partial;
+              setIds(viewerIds(startId, mapped));
+            },
+          ),
+        );
+      }
     } catch (e) {
       setError(`无法载入选图队列，仅显示已打开的照片：${errorMessage(e)}`);
     } finally {
@@ -720,7 +838,12 @@ export default function Viewer(props: {
     // Single-letter shortcuts are active only while focus belongs to this viewer.
     container.focus({ preventScroll: true });
     if (props.initialAssetId) {
-      void adoptQueue(props.initialAssetId, props.initialAssetIds || [], props.initialQueue);
+      void adoptQueue(
+        props.initialAssetId,
+        props.initialAssetIds || [],
+        props.initialQueue,
+        props.initialReplaceRepresentativeId,
+      );
     } else if (desktop)
       void viewerContext()
         .then((context) => {
@@ -772,6 +895,7 @@ export default function Viewer(props: {
     window.addEventListener('resize', syncFullscreen);
     document.addEventListener('fullscreenchange', syncFullscreen);
     onCleanup(() => {
+      queueDisposed = true;
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);

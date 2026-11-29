@@ -2080,3 +2080,41 @@ test('completed import auto-resets on navigation away and viewer exposes top-bar
     .click();
   await expect(page.getByRole('complementary', { name: '选片面板' })).toHaveClass(/cull-bar/);
 });
+
+test('opening a photo from a 350-item library exposes the full queue past the 200-item grid page', async ({
+  page,
+}) => {
+  const allPhotos: Asset[] = Array.from({ length: 350 }, (_, index) => ({
+    ...photo,
+    id: `p-${index + 1}`,
+    filename: `DSC_${String(index + 1).padStart(4, '0')}.JPG`,
+    library_id: local.id,
+  }));
+  const byId = new Map(allPhotos.map((item) => [item.id, item]));
+  await fixture(page, (call) => {
+    if (call.command === 'asset.list') {
+      const offset = Number(call.params.offset || 0);
+      const limit = Number(call.params.limit || 200);
+      return { items: allPhotos.slice(offset, offset + limit), total: allPhotos.length };
+    }
+    if (call.command === 'asset.ids') {
+      return { ids: allPhotos.map((item) => item.id), total: allPhotos.length };
+    }
+    if (call.command === 'asset.get') {
+      return byId.get(String(call.params.id)) ?? allPhotos[0];
+    }
+    return undefined;
+  });
+
+  await page.getByRole('button', { name: '打开图片库 本地摄影' }).click();
+  await expect(page.locator('.thumbnail').first()).toBeVisible();
+  await page.locator('.thumbnail').first().dblclick();
+
+  // Even though the grid only paged 200 items, the viewer immediately adopts all 350 IDs.
+  await expect(page.locator('.viewer-overlay header')).toContainText('1 / 350');
+  await page
+    .getByRole('tablist', { name: '查看模式' })
+    .getByRole('tab', { name: '选片', exact: true })
+    .click();
+  await expect(page.getByRole('complementary', { name: '选片面板' })).toContainText('1 / 350');
+});
