@@ -2,7 +2,7 @@ import { Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onM
 import { desktop, execute } from './api';
 import Icon from './Icon';
 import type { Asset, Preview } from './model';
-import { mediaUrl, previewUrl } from './preview-url';
+import { mediaUrl, previewCrossOrigin, previewUrl } from './preview-url';
 import { Button, VideoControls, VideoHeroPlay } from './ui';
 import {
   clampSeekTime,
@@ -215,7 +215,17 @@ export default function VideoStage(props: {
           when={!failed()}
           fallback={
             <>
-              <Show when={cover()}>{(url) => <img class="video-stage-backdrop" src={url()} alt="" aria-hidden="true" />}</Show>
+              <Show when={cover()}>
+                {(url) => (
+                  <img
+                    class="video-stage-backdrop"
+                    src={url()}
+                    crossOrigin={previewCrossOrigin(url())}
+                    alt=""
+                    aria-hidden="true"
+                  />
+                )}
+              </Show>
               <div class="video-stage-fallback" role="status">
                 <Icon name="player-play" size={28} />
                 <p class="video-stage-fallback-title">当前内置播放器暂不支持此视频编码</p>
@@ -235,7 +245,15 @@ export default function VideoStage(props: {
           }
         >
           <Show when={!frameReady() && cover()}>
-            {(url) => <img class="video-stage-cover" src={url()} alt="" aria-hidden="true" />}
+            {(url) => (
+              <img
+                class="video-stage-cover"
+                src={url()}
+                crossOrigin={previewCrossOrigin(url())}
+                alt=""
+                aria-hidden="true"
+              />
+            )}
           </Show>
           <Show when={src()}>
             {(mediaSrc) => (

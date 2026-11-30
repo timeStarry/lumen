@@ -1,6 +1,7 @@
 /* Photo rendering stays neutral in both themes; color is reserved for controls. */
 .immersive-viewer {
   --viewer-bar-offset: 0px;
+  --viewer-bottom-inset: 0px;
   position: relative;
   display: flex;
   width: 100%;
@@ -40,7 +41,7 @@
 }
 .immersive-viewer .viewer {
   position: absolute;
-  inset: var(--viewer-bar-offset) 0 0;
+  inset: var(--viewer-bar-offset) 0 var(--viewer-bottom-inset);
   min-height: 0;
 }
 .photo-stage {
@@ -226,7 +227,7 @@
 .viewer-nav {
   position: absolute;
   z-index: 3;
-  top: 50%;
+  top: calc((100% - var(--viewer-bottom-inset)) / 2);
   transform: translateY(-50%);
   width: var(--nl-h-lg);
   height: 52px;
@@ -337,7 +338,7 @@
   position: absolute;
   z-index: 4;
   left: var(--nl-s-5);
-  bottom: 72px;
+  bottom: calc(var(--viewer-bottom-inset) + 72px);
   display: flex;
   align-items: center;
   gap: var(--nl-s-2);
@@ -369,7 +370,7 @@
 }
 .viewer-loading {
   position: absolute;
-  inset: var(--viewer-bar-offset) 0 0;
+  inset: var(--viewer-bar-offset) 0 var(--viewer-bottom-inset);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -450,12 +451,14 @@
   }
 }
 @media (max-width: 959px) {
-  .immersive-viewer .asset-inspector {
+  .immersive-viewer .asset-inspector,
+  .immersive-viewer .edit-panel {
     position: absolute;
     top: 0;
     right: 0;
     bottom: 0;
     width: min(var(--nl-aside-width), calc(100% - 24px));
+    min-width: 0;
     border-left: 1px solid var(--nl-v-line);
   }
   .viewer-filename {

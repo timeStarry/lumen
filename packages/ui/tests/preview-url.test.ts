@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   TIER_PIXELS,
   gridTier,
+  loadImage,
   mediaUrl,
   previewTier,
   previewUrl,
@@ -112,5 +113,30 @@ describe('watchDevicePixelRatio', () => {
     expect(queries[1].listeners.size).toBe(1);
     stop();
     expect(queries[1].listeners.size).toBe(0);
+  });
+});
+
+describe('loadImage CORS policy', () => {
+  it('sets anonymous crossOrigin for desktop neb protocol URLs so WebGL2 texImage2D never taints', async () => {
+    const mkImg = () => {
+      const img = {
+        crossOrigin: null as string | null,
+        decoding: '',
+        src: '',
+        decode: async () => undefined,
+      };
+      return img as unknown as HTMLImageElement;
+    };
+    const winImg = mkImg();
+    await loadImage('http://neb.localhost/a1/p2560/1/0', winImg);
+    expect(winImg.crossOrigin).toBe('anonymous');
+
+    const macImg = mkImg();
+    await loadImage('neb://localhost/a1/p2560/1/0', macImg);
+    expect(macImg.crossOrigin).toBe('anonymous');
+
+    const blobImg = mkImg();
+    await loadImage('blob:http://localhost/123', blobImg);
+    expect(blobImg.crossOrigin).toBeNull();
   });
 });

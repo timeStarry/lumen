@@ -24,7 +24,7 @@ import {
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
 import type { ExportRecipe } from './export-presets';
-import { previewUrl } from './preview-url';
+import { previewCrossOrigin, previewUrl } from './preview-url';
 import AssetInspector from './AssetInspector';
 import CompareStage from './CompareStage';
 import { fitCropToAspect, resolveAspectRatio, type AspectPreset } from './crop-aspect';
@@ -2255,29 +2255,6 @@ export default function Viewer(props: {
             />
             <IconButton
               size="sm"
-              icon="crop"
-              label={
-                asset()?.kind === 'video'
-                  ? '视频不支持裁剪'
-                  : cropMode()
-                    ? '退出裁剪（R）'
-                    : '裁剪（R）'
-              }
-              shortcut={asset()?.kind === 'video' ? undefined : 'R'}
-              pressed={cropMode()}
-              disabled={!asset() || asset()?.kind === 'video' || !!busy() || mode() === 'cull'}
-              onClick={() => {
-                if (cropMode()) {
-                  setCropMode(false);
-                  setStraightenActive(false);
-                  void flushEditSave();
-                } else {
-                  beginCrop();
-                }
-              }}
-            />
-            <IconButton
-              size="sm"
               icon={isFullscreen() ? 'arrows-minimize' : 'arrows-maximize'}
               label={isFullscreen() ? '退出全屏（F）' : '全屏（F）'}
               shortcut="F"
@@ -2367,9 +2344,9 @@ export default function Viewer(props: {
                 total: ids().length,
                 folder: folder()?.folderName,
               }}
-              visible={overlayVisible()}
+              visible={overlayVisible() && !cropMode()}
               editing={editingOverlay()}
-              suppressHistogram={info() && !editingOverlay()}
+              suppressHistogram={(info() || editOpen()) && !editingOverlay()}
               deferHistogram={previewPending()}
               onEditing={(value) => {
                 setEditingOverlay(value);
@@ -2430,6 +2407,7 @@ export default function Viewer(props: {
                             <img
                               class="photo-placeholder previous-frame"
                               src={src()}
+                              crossOrigin={previewCrossOrigin(src())}
                               alt=""
                               aria-hidden="true"
                             />
@@ -2438,7 +2416,13 @@ export default function Viewer(props: {
                       }
                     >
                       {(src) => (
-                        <img class="photo-placeholder" src={src()} alt="" aria-hidden="true" />
+                        <img
+                          class="photo-placeholder"
+                          src={src()}
+                          crossOrigin={previewCrossOrigin(src())}
+                          alt=""
+                          aria-hidden="true"
+                        />
                       )}
                     </Show>
                     <span class="viewer-message over-placeholder">

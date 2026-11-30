@@ -1,7 +1,18 @@
-import { For, Show, createEffect, createMemo, createSignal } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
 import { execute } from '../api';
 import Icon from '../Icon';
 import type { Asset, Crop, PairVariant } from '../model';
+import {
+  Badge,
+  Button,
+  Checkbox,
+  IconButton,
+  ParameterSlider,
+  Segmented,
+  Select,
+  TextInput,
+  Toggle,
+} from '../ui';
 import {
   CROP_ASPECT_PRESETS,
   CROP_OVERLAY_LABELS,
@@ -30,6 +41,8 @@ import {
 import type { LiveHistogram, ThresholdMode } from './webgl-engine';
 import './EditPanel.css';
 
+const WB_SELECT_OPTIONS = WB_PRESETS.map((p) => ({ value: p.mode, label: p.label }));
+
 function histPath(bins: number[], ceiling: number): string {
   if (!bins.length) return '';
   const points: string[] = ['M 0 64'];
@@ -43,63 +56,47 @@ function histPath(bins: number[], ceiling: number): string {
   return points.join(' ');
 }
 
-function SliderRow(props: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  defaultValue?: number;
-  format?: (v: number) => string;
-  trackClass?: string;
-  onInput: (v: number) => void;
-  onAltDrag?: (active: boolean) => void;
+function EditAccordion(props: {
+  title: string;
+  open: boolean;
+  dirty?: boolean;
+  summary?: string;
+  onToggle: () => void;
+  onReset?: () => void;
+  actions?: JSX.Element;
+  children: JSX.Element;
 }) {
-  const def = () => props.defaultValue ?? 0;
-  const formatted = () =>
-    props.format
-      ? props.format(props.value)
-      : props.value > 0
-        ? `+${Math.round(props.value)}`
-        : `${Math.round(props.value)}`;
-  const isDirty = () => Math.abs(props.value - def()) > 1e-3;
-
   return (
-    <div class="edit-slider-row">
-      <div class="edit-slider-head">
-        <span
-          class="edit-slider-label"
-          classList={{ dirty: isDirty() }}
-          title="双击复位"
-          onDblClick={() => props.onInput(def())}
+    <section class="edit-section" aria-label={props.title}>
+      <div class="edit-section-head">
+        <button
+          type="button"
+          class="edit-section-trigger"
+          aria-expanded={props.open}
+          onClick={props.onToggle}
         >
-          {props.label}
-        </span>
-        <span
-          class="edit-slider-val"
-          title="双击复位"
-          onDblClick={() => props.onInput(def())}
-        >
-          {formatted()}
-        </span>
+          <Icon name={props.open ? 'chevron-down' : 'chevron-right'} size={14} />
+          <span class="edit-section-title">{props.title}</span>
+          <Show when={props.dirty}>
+            <span class="edit-dirty-dot" aria-hidden="true" />
+          </Show>
+          <Show when={!props.open && props.summary}>
+            <span class="edit-section-summary">{props.summary}</span>
+          </Show>
+        </button>
+        <div class="edit-section-actions">
+          {props.actions}
+          <Show when={props.dirty && props.onReset}>
+            <button type="button" class="edit-link-btn" onClick={() => props.onReset?.()}>
+              重置
+            </button>
+          </Show>
+        </div>
       </div>
-      <input
-        type="range"
-        class={`edit-slider-input ${props.trackClass || ''}`}
-        aria-label={props.label}
-        min={props.min}
-        max={props.max}
-        step={props.step ?? 1}
-        value={props.value}
-        onPointerDown={(e) => {
-          if (e.altKey) props.onAltDrag?.(true);
-        }}
-        onPointerUp={() => props.onAltDrag?.(false)}
-        onPointerCancel={() => props.onAltDrag?.(false)}
-        onBlur={() => props.onAltDrag?.(false)}
-        onInput={(e) => props.onInput(Number(e.currentTarget.value))}
-      />
-    </div>
+      <Show when={props.open}>
+        <div class="edit-section-body">{props.children}</div>
+      </Show>
+    </section>
   );
 }
 
@@ -130,7 +127,13 @@ export default function EditPanel(props: {
   onClose: () => void;
   onNotify?: (msg: string) => void;
 }) {
+  const [cropOpen, setCropOpen] = createSignal(false);
+  const [wbOpen, setWbOpen] = createSignal(true);
+  const [toneOpen, setToneOpen] = createSignal(true);
+  const [colorOpen, setColorOpen] = createSignal(true);
+  const [detailOpen, setDetailOpen] = createSignal(false);
   const [opticsOpen, setOpticsOpen] = createSignal(false);
+
   const [popover, setPopover] = createSignal<'none' | 'presets' | 'snapshots' | 'paste'>('none');
   const [presets, setPresets] = createSignal<EditPreset[]>([]);
   const [snapshots, setSnapshots] = createSignal<EditSnapshot[]>([]);
@@ -138,6 +141,11 @@ export default function EditPanel(props: {
   const [newSnapshotName, setNewSnapshotName] = createSignal('');
   const [pasteSections, setPasteSections] = createSignal<EditSection[]>([...DEFAULT_SYNC_SECTIONS]);
   const [hasClipboard, setHasClipboard] = createSignal(Boolean(readRecipeClipboard()));
+
+  // Auto-expand Crop & Straighten section whenever crop mode becomes active (via R or toggle).
+  createEffect(() => {
+    if (props.cropActive) setCropOpen(true);
+  });
 
   const imageAspect = createMemo(() => {
     const w = props.asset.width || 3;
@@ -154,6 +162,56 @@ export default function EditPanel(props: {
       max = Math.max(max, h.red[i], h.green[i], h.blue[i], h.luma[i]);
     }
     return max;
+  });
+
+  const variantOptions = createMemo(() =>
+    (props.variants ?? []).map((v) => ({ value: v.id, label: v.extension.toUpperCase() })),
+  );
+
+  // Per-section dirty flags (used for subtle indicator dots & contextual Reset buttons).
+  const geomDirty = createMemo(() => {
+    const g = props.recipe.geometry;
+    return Boolean(g.crop || Math.abs(g.angle) > 0.01 || g.rotate_90 !== 0 || g.flip_h || g.flip_v);
+  });
+  const geomSummary = createMemo(() => {
+    const g = props.recipe.geometry;
+    const parts: string[] = [];
+    if (g.crop && g.aspect_preset && g.aspect_preset !== 'free') {
+      const found = CROP_ASPECT_PRESETS.find((p) => p.key === g.aspect_preset);
+      if (found) parts.push(found.label);
+    } else if (g.crop) {
+      parts.push('已裁剪');
+    }
+    if (Math.abs(g.angle) > 0.05) parts.push(`${g.angle >= 0 ? '+' : ''}${g.angle.toFixed(1)}°`);
+    if (g.rotate_90 !== 0) parts.push(`${g.rotate_90}°`);
+    return parts.join(' · ');
+  });
+  const wbDirty = createMemo(() => {
+    const w = props.recipe.wb;
+    return w.mode !== 'as_shot' || Math.abs(w.temp - 5500) > 1 || Math.abs(w.tint) > 0.5;
+  });
+  const toneDirty = createMemo(() => {
+    const t = props.recipe.tone;
+    return (
+      Math.abs(t.exposure) > 0.005 ||
+      Math.abs(t.contrast) > 0.5 ||
+      Math.abs(t.highlights) > 0.5 ||
+      Math.abs(t.shadows) > 0.5 ||
+      Math.abs(t.whites) > 0.5 ||
+      Math.abs(t.blacks) > 0.5
+    );
+  });
+  const colorDirty = createMemo(() => {
+    const c = props.recipe.color;
+    return Math.abs(c.vibrance) > 0.5 || Math.abs(c.saturation) > 0.5;
+  });
+  const detailDirty = createMemo(() => {
+    const d = props.recipe.detail;
+    return d.chroma > 0.5 || d.luma > 0.5 || d.sharpness > 0.5;
+  });
+  const opticsDirty = createMemo(() => {
+    const o = props.recipe.optics;
+    return o.enabled && (o.tca_enabled || Math.abs(o.distortion) > 0.5 || Math.abs(o.vignetting) > 0.5);
   });
 
   createEffect(() => {
@@ -303,7 +361,9 @@ export default function EditPanel(props: {
   }
 
   async function createSnapshot() {
-    const name = newSnapshotName().trim() || `快照 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+    const name =
+      newSnapshotName().trim() ||
+      `快照 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
     try {
       await execute('edit.snapshot.create', {
         asset_id: props.asset.id,
@@ -342,129 +402,116 @@ export default function EditPanel(props: {
 
   return (
     <aside class="edit-panel" aria-label="编辑工作台" data-testid="edit-panel">
-      <div class="edit-panel-header">
+      <header class="edit-panel-header">
         <div class="edit-panel-title-wrap">
           <Icon name="adjustments-horizontal" size={16} />
           <h2 class="edit-panel-title">编辑</h2>
-          <span class="edit-target-badge" title="当前编辑目标文件">
-            {props.asset.extension.toUpperCase()}
-          </span>
+          <Badge>{props.asset.extension.toUpperCase()}</Badge>
           <Show when={props.saving}>
             <span class="edit-saving-dot" aria-label="正在保存" />
           </Show>
         </div>
-        <button
-          type="button"
-          class="edit-icon-btn"
-          aria-label="关闭编辑面板"
-          title="关闭编辑面板（E）"
+        <IconButton
+          size="sm"
+          icon="close"
+          tipAlign="end"
+          label="关闭编辑面板"
+          shortcut="E"
           onClick={props.onClose}
-        >
-          <Icon name="close" size={15} />
-        </button>
-      </div>
+        />
+      </header>
 
-      <Show when={props.variants && props.variants.length === 2}>
-        <div class="edit-variant-bar" role="group" aria-label="切换编辑源文件">
+      <Show when={variantOptions().length === 2}>
+        <div class="edit-variant-bar">
           <span class="edit-variant-label">编辑目标</span>
-          <div class="edit-variant-pills">
-            <For each={props.variants}>
-              {(v) => (
-                <button
-                  type="button"
-                  class="edit-chip"
-                  classList={{ active: v.id === props.asset.id }}
-                  onClick={() => props.onSwitchVariant?.(v.id)}
-                >
-                  {v.extension.toUpperCase()}
-                </button>
-              )}
-            </For>
-          </div>
+          <Segmented
+            size="sm"
+            role="radiogroup"
+            label="切换编辑源文件"
+            value={props.asset.id}
+            options={variantOptions()}
+            onChange={(id) => props.onSwitchVariant?.(id)}
+          />
         </div>
       </Show>
 
       <Show when={props.asset.external_xmp_advanced}>
         <div class="edit-xmp-notice">
-          <Icon name="info" size={13} />
+          <Icon name="info" size={14} />
           <span>检测到外部 XMP 高级曲线/蒙版，Lumen 将完整保留不覆盖</span>
         </div>
       </Show>
 
-      {/* Compact Live 76px Histogram */}
-      <div class="edit-hist-card">
-        <button
-          type="button"
-          class="edit-clip-tri left"
-          classList={{
-            active: props.clippingWarning,
-            warn: Boolean(props.histogram?.shadowClipped),
-          }}
-          title="切换暗部溢出提示（J）"
-          aria-label="暗部溢出提示"
-          onClick={props.onToggleClipping}
-        />
-        <button
-          type="button"
-          class="edit-clip-tri right"
-          classList={{
-            active: props.clippingWarning,
-            warn: Boolean(props.histogram?.highlightClipped),
-          }}
-          title="切换高光溢出提示（J）"
-          aria-label="高光溢出提示"
-          onClick={props.onToggleClipping}
-        />
-        <svg class="edit-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none" aria-label="实时直方图">
-          <Show when={props.histogram}>
-            {(h) => (
-              <>
-                <path class="hist-r" d={histPath(h().red, histCeiling())} />
-                <path class="hist-g" d={histPath(h().green, histCeiling())} />
-                <path class="hist-b" d={histPath(h().blue, histCeiling())} />
-              </>
-            )}
-          </Show>
-        </svg>
+      {/* Live Histogram */}
+      <div class="edit-hist-wrap">
+        <div class="edit-hist-card">
+          <button
+            type="button"
+            class="edit-clip-tri left"
+            classList={{
+              active: props.clippingWarning,
+              warn: Boolean(props.histogram?.shadowClipped),
+            }}
+            title="切换暗部溢出提示（J）"
+            aria-label="暗部溢出提示"
+            onClick={props.onToggleClipping}
+          />
+          <button
+            type="button"
+            class="edit-clip-tri right"
+            classList={{
+              active: props.clippingWarning,
+              warn: Boolean(props.histogram?.highlightClipped),
+            }}
+            title="切换高光溢出提示（J）"
+            aria-label="高光溢出提示"
+            onClick={props.onToggleClipping}
+          />
+          <svg
+            class="edit-hist-svg"
+            viewBox="0 0 256 64"
+            preserveAspectRatio="none"
+            aria-label="实时直方图"
+          >
+            <Show when={props.histogram}>
+              {(h) => (
+                <>
+                  <path class="hist-r" d={histPath(h().red, histCeiling())} />
+                  <path class="hist-g" d={histPath(h().green, histCeiling())} />
+                  <path class="hist-b" d={histPath(h().blue, histCeiling())} />
+                </>
+              )}
+            </Show>
+          </svg>
+        </div>
       </div>
 
       <div class="edit-panel-scroll">
-        {/* Geometry / Crop & Straighten */}
-        <section class="edit-section" aria-label="裁剪与旋转">
-          <div class="edit-section-head">
-            <span>裁剪与旋转</span>
-            <div class="edit-section-actions">
-              <button
-                type="button"
-                class="edit-chip"
-                classList={{ active: props.cropActive }}
-                aria-pressed={props.cropActive}
-                title="进入/退出裁剪模式（R）"
-                onClick={props.onToggleCrop}
-              >
-                <Icon name="crop" size={13} />
-                <span>{props.cropActive ? '完成裁剪' : '裁剪（R）'}</span>
-              </button>
-              <button
-                type="button"
-                class="edit-link-btn"
-                onClick={() =>
-                  updateRecipe((d) => {
-                    d.geometry = { ...defaultRecipe().geometry };
-                  })
-                }
-              >
-                重置
-              </button>
-            </div>
-          </div>
-
+        {/* Geometry / Crop & Straighten (compact by default; auto-expands when Crop mode starts) */}
+        <EditAccordion
+          title="裁剪与旋转"
+          open={cropOpen()}
+          dirty={geomDirty()}
+          summary={geomSummary()}
+          onToggle={() => setCropOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.geometry = { ...defaultRecipe().geometry };
+            })
+          }
+          actions={
+            <Toggle pressed={props.cropActive} onChange={() => props.onToggleCrop()}>
+              <Icon name="crop" size={14} />
+              <span>{props.cropActive ? '完成裁剪' : '裁剪（R）'}</span>
+            </Toggle>
+          }
+        >
           <div class="edit-preset-grid" role="group" aria-label="裁切画幅比例">
             <For each={CROP_ASPECT_PRESETS}>
               {(p) => (
                 <button
                   type="button"
-                  class="edit-chip"
+                  class="edit-seg-btn"
                   classList={{ active: (props.recipe.geometry.aspect_preset || 'free') === p.key }}
                   onClick={() => selectAspectPreset(p.key)}
                 >
@@ -474,7 +521,7 @@ export default function EditPanel(props: {
             </For>
             <button
               type="button"
-              class="edit-chip"
+              class="edit-seg-btn"
               title="切换横竖比例（X）"
               onClick={props.onSwapAspect}
             >
@@ -482,7 +529,7 @@ export default function EditPanel(props: {
             </button>
           </div>
 
-          <SliderRow
+          <ParameterSlider
             label="拉直角度"
             value={props.recipe.geometry.angle}
             min={-45}
@@ -496,10 +543,10 @@ export default function EditPanel(props: {
             }}
           />
 
-          <div class="edit-tool-row">
+          <div class="edit-transform-grid">
             <button
               type="button"
-              class="edit-chip"
+              class="edit-seg-btn"
               classList={{ active: props.straightenActive }}
               title="在画面上拉一条地平线自动调平"
               onClick={() => {
@@ -511,7 +558,7 @@ export default function EditPanel(props: {
             </button>
             <button
               type="button"
-              class="edit-chip"
+              class="edit-seg-btn"
               title="向左旋转 90°"
               onClick={() => rotate90(270)}
             >
@@ -519,7 +566,7 @@ export default function EditPanel(props: {
             </button>
             <button
               type="button"
-              class="edit-chip"
+              class="edit-seg-btn"
               title="向右旋转 90°"
               onClick={() => rotate90(90)}
             >
@@ -527,66 +574,76 @@ export default function EditPanel(props: {
             </button>
             <button
               type="button"
-              class="edit-chip"
+              class="edit-seg-btn"
               classList={{ active: props.recipe.geometry.flip_h }}
+              aria-label="水平翻转"
               title="水平翻转"
-              onClick={() => updateRecipe((d) => { d.geometry.flip_h = !d.geometry.flip_h; })}
+              onClick={() =>
+                updateRecipe((d) => {
+                  d.geometry.flip_h = !d.geometry.flip_h;
+                })
+              }
             >
-              水平翻转
+              水平
             </button>
             <button
               type="button"
-              class="edit-chip"
+              class="edit-seg-btn"
               classList={{ active: props.recipe.geometry.flip_v }}
+              aria-label="垂直翻转"
               title="垂直翻转"
-              onClick={() => updateRecipe((d) => { d.geometry.flip_v = !d.geometry.flip_v; })}
+              onClick={() =>
+                updateRecipe((d) => {
+                  d.geometry.flip_v = !d.geometry.flip_v;
+                })
+              }
             >
-              垂直翻转
+              垂直
             </button>
           </div>
 
           <Show when={props.cropActive}>
-            <div class="edit-tool-row">
-              <button
-                type="button"
-                class="edit-chip"
-                title="切换构图辅助线（O）"
-                onClick={props.onCycleOverlay}
-              >
-                参考线：{CROP_OVERLAY_LABELS[props.cropOverlay]}（O）
-              </button>
-            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              class="edit-full-btn"
+              title="切换构图辅助线（O）"
+              onClick={props.onCycleOverlay}
+            >
+              参考线：{CROP_OVERLAY_LABELS[props.cropOverlay]}（O）
+            </Button>
           </Show>
-        </section>
+        </EditAccordion>
 
         {/* White Balance */}
-        <section class="edit-section" aria-label="白平衡">
-          <div class="edit-section-head">
-            <span>白平衡</span>
-            <div class="edit-section-actions">
-              <button
-                type="button"
-                class="edit-chip"
-                classList={{ active: props.eyedropperActive }}
-                aria-pressed={props.eyedropperActive}
-                title="白平衡中性灰吸管（W）"
-                onClick={props.onToggleEyedropper}
-              >
-                吸管（W）
-              </button>
-              <select
-                class="edit-select"
-                aria-label="白平衡预设"
-                value={props.recipe.wb.mode}
-                onChange={(e) => selectWbPreset(e.currentTarget.value as WbMode)}
-              >
-                <For each={WB_PRESETS}>
-                  {(p) => <option value={p.mode}>{p.label}</option>}
-                </For>
-              </select>
-            </div>
+        <EditAccordion
+          title="白平衡"
+          open={wbOpen()}
+          dirty={wbDirty()}
+          onToggle={() => setWbOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.wb = { ...defaultRecipe().wb };
+            })
+          }
+          actions={
+            <Toggle pressed={props.eyedropperActive} onChange={() => props.onToggleEyedropper()}>
+              吸管（W）
+            </Toggle>
+          }
+        >
+          <div class="edit-wb-row">
+            <span class="edit-wb-row-label">预设</span>
+            <Select
+              size="sm"
+              wrapClass="edit-wb-select"
+              aria-label="白平衡预设"
+              value={props.recipe.wb.mode}
+              options={WB_SELECT_OPTIONS}
+              onChange={(v) => selectWbPreset(v as WbMode)}
+            />
           </div>
-          <SliderRow
+          <ParameterSlider
             label="色温"
             value={props.recipe.wb.temp}
             min={2000}
@@ -594,44 +651,46 @@ export default function EditPanel(props: {
             step={50}
             defaultValue={5500}
             format={(v) => `${Math.round(v)} K`}
-            trackClass="track-wb-temp"
+            trackTone="wb-temp"
             onInput={(v) =>
               updateRecipe((d) => {
-                d.wb.mode = Math.abs(v - 5500) < 1 && Math.abs(d.wb.tint) < 1 ? 'as_shot' : 'custom';
+                d.wb.mode =
+                  Math.abs(v - 5500) < 1 && Math.abs(d.wb.tint) < 1 ? 'as_shot' : 'custom';
                 d.wb.temp = v;
               })
             }
           />
-          <SliderRow
+          <ParameterSlider
             label="色调"
             value={props.recipe.wb.tint}
             min={-150}
             max={150}
             step={1}
             defaultValue={0}
-            trackClass="track-wb-tint"
+            trackTone="wb-tint"
             onInput={(v) =>
               updateRecipe((d) => {
-                d.wb.mode = Math.abs(d.wb.temp - 5500) < 1 && Math.abs(v) < 1 ? 'as_shot' : 'custom';
+                d.wb.mode =
+                  Math.abs(d.wb.temp - 5500) < 1 && Math.abs(v) < 1 ? 'as_shot' : 'custom';
                 d.wb.tint = v;
               })
             }
           />
-        </section>
+        </EditAccordion>
 
         {/* Tone */}
-        <section class="edit-section" aria-label="光影色调">
-          <div class="edit-section-head">
-            <span>光影色调</span>
-            <button
-              type="button"
-              class="edit-link-btn"
-              onClick={() => updateRecipe((d) => { d.tone = { ...defaultRecipe().tone }; })}
-            >
-              重置
-            </button>
-          </div>
-          <SliderRow
+        <EditAccordion
+          title="光影色调"
+          open={toneOpen()}
+          dirty={toneDirty()}
+          onToggle={() => setToneOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.tone = { ...defaultRecipe().tone };
+            })
+          }
+        >
+          <ParameterSlider
             label="曝光"
             value={props.recipe.tone.exposure}
             min={-5}
@@ -639,199 +698,244 @@ export default function EditPanel(props: {
             step={0.05}
             defaultValue={0}
             format={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} EV`}
-            onInput={(v) => updateRecipe((d) => { d.tone.exposure = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.tone.exposure = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="对比度"
             value={props.recipe.tone.contrast}
             min={-100}
             max={100}
-            onInput={(v) => updateRecipe((d) => { d.tone.contrast = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.tone.contrast = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="高光"
             value={props.recipe.tone.highlights}
             min={-100}
             max={100}
-            onInput={(v) => updateRecipe((d) => { d.tone.highlights = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.tone.highlights = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="阴影"
             value={props.recipe.tone.shadows}
             min={-100}
             max={100}
-            onInput={(v) => updateRecipe((d) => { d.tone.shadows = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.tone.shadows = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="白色色阶"
             value={props.recipe.tone.whites}
             min={-100}
             max={100}
             onAltDrag={(active) => props.onThresholdMode(active ? 'whites' : 'none')}
-            onInput={(v) => updateRecipe((d) => { d.tone.whites = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.tone.whites = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="黑色色阶"
             value={props.recipe.tone.blacks}
             min={-100}
             max={100}
             onAltDrag={(active) => props.onThresholdMode(active ? 'blacks' : 'none')}
-            onInput={(v) => updateRecipe((d) => { d.tone.blacks = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.tone.blacks = v;
+              })
+            }
           />
-        </section>
+        </EditAccordion>
 
         {/* Color */}
-        <section class="edit-section" aria-label="色彩">
-          <div class="edit-section-head">
-            <span>色彩</span>
-            <button
-              type="button"
-              class="edit-link-btn"
-              onClick={() => updateRecipe((d) => { d.color = { ...defaultRecipe().color }; })}
-            >
-              重置
-            </button>
-          </div>
-          <SliderRow
+        <EditAccordion
+          title="色彩"
+          open={colorOpen()}
+          dirty={colorDirty()}
+          onToggle={() => setColorOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.color = { ...defaultRecipe().color };
+            })
+          }
+        >
+          <ParameterSlider
             label="自然饱和度"
             value={props.recipe.color.vibrance}
             min={-100}
             max={100}
-            onInput={(v) => updateRecipe((d) => { d.color.vibrance = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.color.vibrance = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="饱和度"
             value={props.recipe.color.saturation}
             min={-100}
             max={100}
-            onInput={(v) => updateRecipe((d) => { d.color.saturation = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.color.saturation = v;
+              })
+            }
           />
-        </section>
+        </EditAccordion>
 
         {/* Detail & Denoise */}
-        <section class="edit-section" aria-label="细节与降噪">
-          <div class="edit-section-head">
-            <span>细节与降噪</span>
-            <button
-              type="button"
-              class="edit-link-btn"
-              onClick={() => updateRecipe((d) => { d.detail = { ...defaultRecipe().detail }; })}
-            >
-              重置
-            </button>
-          </div>
-          <SliderRow
+        <EditAccordion
+          title="细节与降噪"
+          open={detailOpen()}
+          dirty={detailDirty()}
+          onToggle={() => setDetailOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.detail = { ...defaultRecipe().detail };
+            })
+          }
+        >
+          <ParameterSlider
             label="去杂色（彩噪）"
             value={props.recipe.detail.chroma}
             min={0}
             max={100}
             defaultValue={0}
             format={(v) => `${Math.round(v)}`}
-            onInput={(v) => updateRecipe((d) => { d.detail.chroma = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.detail.chroma = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="明度降噪"
             value={props.recipe.detail.luma}
             min={0}
             max={100}
             defaultValue={0}
             format={(v) => `${Math.round(v)}`}
-            onInput={(v) => updateRecipe((d) => { d.detail.luma = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.detail.luma = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="细节保留"
             value={props.recipe.detail.detail}
             min={0}
             max={100}
             defaultValue={50}
             format={(v) => `${Math.round(v)}`}
-            onInput={(v) => updateRecipe((d) => { d.detail.detail = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.detail.detail = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="锐化"
             value={props.recipe.detail.sharpness}
             min={0}
             max={100}
             defaultValue={0}
             format={(v) => `${Math.round(v)}`}
-            onInput={(v) => updateRecipe((d) => { d.detail.sharpness = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.detail.sharpness = v;
+              })
+            }
           />
-          <SliderRow
+          <ParameterSlider
             label="锐化蒙版"
             value={props.recipe.detail.sharpness_mask}
             min={0}
             max={100}
             defaultValue={25}
             format={(v) => `${Math.round(v)}`}
-            onInput={(v) => updateRecipe((d) => { d.detail.sharpness_mask = v; })}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.detail.sharpness_mask = v;
+              })
+            }
           />
-        </section>
+        </EditAccordion>
 
-        {/* Collapsible Lens Optics */}
-        <section class="edit-section" aria-label="镜头光学">
-          <button
-            type="button"
-            class="edit-section-toggle"
-            aria-expanded={opticsOpen()}
-            onClick={() => setOpticsOpen((o) => !o)}
+        {/* Lens Optics */}
+        <EditAccordion
+          title="镜头光学"
+          open={opticsOpen()}
+          dirty={opticsDirty()}
+          onToggle={() => setOpticsOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.optics = { ...defaultRecipe().optics };
+            })
+          }
+        >
+          <Checkbox
+            checked={props.recipe.optics.enabled}
+            onChange={(checked) =>
+              updateRecipe((d) => {
+                d.optics.enabled = checked;
+              })
+            }
           >
-            <span>镜头光学</span>
-            <Icon name={opticsOpen() ? 'chevron-up' : 'chevron-down'} size={14} />
-          </button>
-          <Show when={opticsOpen()}>
-            <div class="edit-optics-body">
-              <label class="edit-check-row">
-                <input
-                  type="checkbox"
-                  checked={props.recipe.optics.enabled}
-                  onChange={(e) =>
-                    updateRecipe((d) => {
-                      d.optics.enabled = e.currentTarget.checked;
-                    })
-                  }
-                />
-                <span>启用镜头几何与暗角校正</span>
-              </label>
-              <label class="edit-check-row">
-                <input
-                  type="checkbox"
-                  checked={props.recipe.optics.tca_enabled}
-                  onChange={(e) =>
-                    updateRecipe((d) => {
-                      d.optics.enabled = d.optics.enabled || e.currentTarget.checked;
-                      d.optics.tca_enabled = e.currentTarget.checked;
-                    })
-                  }
-                />
-                <span>消除横向色差（紫边）</span>
-              </label>
-              <SliderRow
-                label="畸变校正"
-                value={props.recipe.optics.distortion}
-                min={-100}
-                max={100}
-                onInput={(v) =>
-                  updateRecipe((d) => {
-                    d.optics.enabled = true;
-                    d.optics.distortion = v;
-                  })
-                }
-              />
-              <SliderRow
-                label="暗角补偿"
-                value={props.recipe.optics.vignetting}
-                min={-100}
-                max={100}
-                onInput={(v) =>
-                  updateRecipe((d) => {
-                    d.optics.enabled = true;
-                    d.optics.vignetting = v;
-                  })
-                }
-              />
-            </div>
-          </Show>
-        </section>
+            启用镜头几何与暗角校正
+          </Checkbox>
+          <Checkbox
+            checked={props.recipe.optics.tca_enabled}
+            onChange={(checked) =>
+              updateRecipe((d) => {
+                d.optics.enabled = d.optics.enabled || checked;
+                d.optics.tca_enabled = checked;
+              })
+            }
+          >
+            消除横向色差（紫边）
+          </Checkbox>
+          <ParameterSlider
+            label="畸变校正"
+            value={props.recipe.optics.distortion}
+            min={-100}
+            max={100}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.optics.enabled = true;
+                d.optics.distortion = v;
+              })
+            }
+          />
+          <ParameterSlider
+            label="暗角补偿"
+            value={props.recipe.optics.vignetting}
+            min={-100}
+            max={100}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.optics.enabled = true;
+                d.optics.vignetting = v;
+              })
+            }
+          />
+        </EditAccordion>
       </div>
 
       {/* Popovers for Presets / Snapshots / Selective Paste */}
@@ -840,20 +944,22 @@ export default function EditPanel(props: {
           <Show when={popover() === 'presets'}>
             <div class="edit-popover-head">
               <span>调色预设</span>
-              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>关闭</button>
+              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>
+                关闭
+              </button>
             </div>
             <div class="edit-popover-form">
-              <input
-                type="text"
-                class="edit-text-input"
+              <TextInput
+                size="sm"
+                wrapClass="edit-popover-input"
                 placeholder="输入新预设名称…"
                 value={newPresetName()}
                 onInput={(e) => setNewPresetName(e.currentTarget.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void savePreset()}
               />
-              <button type="button" class="edit-chip active" onClick={() => void savePreset()}>
+              <Button size="sm" variant="primary" onClick={() => void savePreset()}>
                 保存当前
-              </button>
+              </Button>
             </div>
             <div class="edit-popover-list">
               <Show when={presets().length > 0} fallback={<p class="edit-empty">暂无已保存预设</p>}>
@@ -864,7 +970,9 @@ export default function EditPanel(props: {
                         type="button"
                         class="edit-list-main"
                         onClick={() => {
-                          props.onChangeRecipe(applySections(props.recipe, preset.recipe, preset.sections));
+                          props.onChangeRecipe(
+                            applySections(props.recipe, preset.recipe, preset.sections),
+                          );
                           setPopover('none');
                           props.onNotify?.(`已应用预设「${preset.name}」`);
                         }}
@@ -889,23 +997,28 @@ export default function EditPanel(props: {
           <Show when={popover() === 'snapshots'}>
             <div class="edit-popover-head">
               <span>编辑快照</span>
-              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>关闭</button>
+              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>
+                关闭
+              </button>
             </div>
             <div class="edit-popover-form">
-              <input
-                type="text"
-                class="edit-text-input"
+              <TextInput
+                size="sm"
+                wrapClass="edit-popover-input"
                 placeholder="快照名称（留空使用时间）"
                 value={newSnapshotName()}
                 onInput={(e) => setNewSnapshotName(e.currentTarget.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void createSnapshot()}
               />
-              <button type="button" class="edit-chip active" onClick={() => void createSnapshot()}>
+              <Button size="sm" variant="primary" onClick={() => void createSnapshot()}>
                 新建快照
-              </button>
+              </Button>
             </div>
             <div class="edit-popover-list">
-              <Show when={snapshots().length > 0} fallback={<p class="edit-empty">暂无版本快照</p>}>
+              <Show
+                when={snapshots().length > 0}
+                fallback={<p class="edit-empty">暂无版本快照</p>}
+              >
                 <For each={snapshots()}>
                   {(snap) => (
                     <div class="edit-list-item">
@@ -934,91 +1047,86 @@ export default function EditPanel(props: {
           <Show when={popover() === 'paste'}>
             <div class="edit-popover-head">
               <span>选择性粘贴参数</span>
-              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>关闭</button>
+              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>
+                关闭
+              </button>
             </div>
             <div class="edit-section-checks">
               <For each={Object.keys(EDIT_SECTION_LABELS) as EditSection[]}>
                 {(sec) => (
-                  <label class="edit-check-row">
-                    <input
-                      type="checkbox"
-                      checked={pasteSections().includes(sec)}
-                      onChange={(e) => {
-                        const checked = e.currentTarget.checked;
-                        setPasteSections((prev) =>
-                          checked ? [...new Set([...prev, sec])] : prev.filter((s) => s !== sec),
-                        );
-                      }}
-                    />
-                    <span>{EDIT_SECTION_LABELS[sec]}</span>
-                  </label>
+                  <Checkbox
+                    checked={pasteSections().includes(sec)}
+                    onChange={(checked) =>
+                      setPasteSections((prev) =>
+                        checked ? [...new Set([...prev, sec])] : prev.filter((s) => s !== sec),
+                      )
+                    }
+                  >
+                    {EDIT_SECTION_LABELS[sec]}
+                  </Checkbox>
                 )}
               </For>
             </div>
-            <button
-              type="button"
-              class="edit-chip active"
+            <Button
+              size="sm"
+              variant="primary"
+              class="edit-full-btn"
               disabled={!hasClipboard() || !pasteSections().length}
               onClick={() => pasteRecipe(pasteSections())}
             >
               确认粘贴所选模块
-            </button>
+            </Button>
           </Show>
         </div>
       </Show>
 
       {/* Bottom Sticky Footer */}
-      <div class="edit-panel-footer">
-        <div class="edit-footer-row">
-          <button
-            type="button"
-            class="edit-chip"
-            classList={{ active: props.splitBeforeAfter }}
+      <footer class="edit-panel-footer">
+        <div class="edit-footer-grid">
+          <Button
+            size="sm"
+            variant="secondary"
+            class={props.splitBeforeAfter ? 'is-active' : undefined}
+            aria-pressed={props.splitBeforeAfter}
             title="分屏前后对比（按住 \ 快速看原图）"
             onClick={props.onToggleSplit}
           >
             前后对比
-          </button>
-          <button
-            type="button"
-            class="edit-chip"
-            classList={{ active: popover() === 'presets' }}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            class={popover() === 'presets' ? 'is-active' : undefined}
             onClick={() => openPopover('presets')}
           >
             预设
-          </button>
-          <button
-            type="button"
-            class="edit-chip"
-            classList={{ active: popover() === 'snapshots' }}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            class={popover() === 'snapshots' ? 'is-active' : undefined}
             onClick={() => openPopover('snapshots')}
           >
             快照
-          </button>
+          </Button>
         </div>
-        <div class="edit-footer-row">
-          <button type="button" class="edit-chip" onClick={copyRecipe}>
-            <Icon name="copy" size={13} />
-            <span>复制</span>
-          </button>
-          <button
-            type="button"
-            class="edit-chip"
-            classList={{ active: popover() === 'paste' }}
+        <div class="edit-footer-grid">
+          <Button size="sm" variant="secondary" icon="copy" onClick={copyRecipe}>
+            复制
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            class={popover() === 'paste' ? 'is-active' : undefined}
             onClick={() => openPopover('paste')}
           >
             粘贴…
-          </button>
-          <button
-            type="button"
-            class="edit-chip danger"
-            disabled={!dirty()}
-            onClick={props.onResetAll}
-          >
+          </Button>
+          <Button size="sm" variant="danger" disabled={!dirty()} onClick={props.onResetAll}>
             全部复位
-          </button>
+          </Button>
         </div>
-      </div>
+      </footer>
     </aside>
   );
 }

@@ -62,6 +62,14 @@ export function mediaUrl(asset: Pick<Asset, 'id' | 'preview_revision'>): string 
   );
 }
 /**
+ * Desktop `neb://` / `http://neb.localhost` previews live on a distinct origin from `http://tauri.localhost`.
+ * Requesting them with `crossOrigin="anonymous"` everywhere ensures one consistent HTTP cache partition
+ * and prevents WebGL2 (`texImage2D`) and Canvas2D (`getImageData`) security tainting.
+ */
+export function previewCrossOrigin(url: string | undefined): 'anonymous' | undefined {
+  return url && /^(https?:\/\/neb\.localhost\b|neb:\/\/)/i.test(url) ? 'anonymous' : undefined;
+}
+/**
  * Fetches and decodes an image into the element that will be displayed, so each image costs
  * one request and one decode. Settles only when the request does (load+decode or error):
  * `src` is never cleared, because that would hide a backend render that keeps running.
@@ -71,6 +79,8 @@ export function loadImage(
   url: string,
   image: HTMLImageElement = new Image(),
 ): Promise<HTMLImageElement> {
+  const cors = previewCrossOrigin(url);
+  if (cors) image.crossOrigin = cors;
   image.decoding = 'async';
   image.src = url;
   return image.decode().then(

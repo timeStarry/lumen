@@ -344,7 +344,7 @@ test('the viewer top bar has one entry per action', async ({ page }) => {
   await fixture(page, { fromFile: true });
   await page.goto('/?viewer=1');
   const bar = page.locator('.nl-viewer-bar');
-  for (const name of ['叠加信息（D）', '影像信息（I）', '编辑（E）', '裁剪（R）', '更多'])
+  for (const name of ['叠加信息（D）', '影像信息（I）', '编辑（E）', '更多'])
     await expect(bar.getByRole('button', { name, exact: true })).toBeVisible();
   await expect(bar.getByRole('button', { name: '导出 JPEG' })).toHaveCount(0);
   await expect(bar.getByRole('button', { name: '重新读取原图' })).toHaveCount(0);
@@ -352,4 +352,32 @@ test('the viewer top bar has one entry per action', async ({ page }) => {
   await bar.getByRole('button', { name: '更多', exact: true }).click();
   for (const name of ['导出原片…', '导出 JPEG…', '全屏', '复制文件路径', '编辑叠加信息…', '移到废纸篓'])
     await expect(page.getByRole('menuitem', { name })).toBeVisible();
+});
+
+test('culling mode bottom overlays stay clear of CullBar and viewer zoom controls', async ({ page }) => {
+  await fixture(page, {
+    metadata: {
+      Camera: 'NIKON Z 30',
+      Lens: 'NIKKOR Z DX 16-50mm f/3.5-6.3 VR',
+      Aperture: 'f/6.3',
+      Shutter: '1/80 s',
+      ISO: '1400',
+      'Focal Length': '50 mm',
+    },
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/?viewer=1');
+  const cullBar = page.locator('.cull-panel.cull-bar');
+  const bl = page.locator('.nl-overlay-corner--bl');
+  const br = page.locator('.nl-overlay-corner--br');
+  const controls = page.locator('.viewer-controls');
+  await expect(cullBar).toBeVisible();
+  await expect(bl).toBeVisible();
+  await expect(controls).toBeVisible();
+  const barBox = (await cullBar.boundingBox())!;
+  const blBox = (await bl.boundingBox())!;
+  const brBox = (await br.boundingBox())!;
+  const controlsBox = (await controls.boundingBox())!;
+  expect(blBox.y + blBox.height).toBeLessThanOrEqual(barBox.y + 1);
+  expect(brBox.y + brBox.height).toBeLessThanOrEqual(controlsBox.y + 1);
 });

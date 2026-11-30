@@ -16,7 +16,7 @@ export type { SegmentedOption } from './Segmented';
 export { default as Switch } from './Switch';
 export { default as Checkbox } from './Checkbox';
 export { default as Radio } from './Radio';
-export { default as Slider } from './Slider';
+export { default as Slider, ParameterSlider } from './Slider';
 export { Chip, Toggle, Badge, StatusDot } from './Chip';
 export type { Tone } from './Chip';
 export { Banner, FieldHint, Toast, Progress, EmptyState } from './Feedback';

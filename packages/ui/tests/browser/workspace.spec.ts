@@ -44,10 +44,11 @@ test('real browser files support review, crop invalidation, reset and JPEG expor
   await expect(viewer).toBeVisible();
   await expect(viewer.getByRole('complementary')).not.toBeVisible();
   await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 800);
-  await viewer.getByRole('button', { name: '裁剪（R）', exact: true }).click();
+  await viewer.getByRole('button', { name: '编辑（E）', exact: true }).click();
+  await viewer.getByTestId('edit-panel').getByRole('button', { name: '裁剪（R）', exact: true }).click();
   await expect(viewer.getByTestId('crop-canvas')).toBeVisible();
   await viewer.getByRole('group', { name: '裁切画幅比例' }).getByRole('button', { name: '1:1' }).click();
-  await viewer.getByRole('button', { name: '退出裁剪（R）', exact: true }).click();
+  await viewer.getByTestId('edit-panel').getByRole('button', { name: '完成裁剪', exact: true }).click();
   await viewer.getByRole('button', { name: '关闭编辑面板' }).click();
   await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 600);
   await expect(viewer.locator('.histogram-source')).toHaveCount(0);

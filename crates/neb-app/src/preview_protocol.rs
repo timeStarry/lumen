@@ -8,7 +8,11 @@ use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::Manager;
 
 const MAX_ID_LEN: usize = 64;
-const APP_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+const APP_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PreviewRequest {
@@ -313,11 +317,20 @@ fn handle(request: &Request<Vec<u8>>, service: Option<&Service>) -> Response<Vec
             "Service is still starting",
         ),
         Ok(ProtocolRoute::Preview(preview)) => {
-            let if_none_match = request
-                .headers()
-                .get(header::IF_NONE_MATCH)
-                .and_then(|value| value.to_str().ok());
-            respond(&preview, if_none_match, service.expect("checked above"))
+            if *request.method() == Method::OPTIONS {
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "If-None-Match")
+                    .body(Vec::new())
+                    .expect("static preflight headers are valid")
+            } else {
+                let if_none_match = request
+                    .headers()
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|value| value.to_str().ok());
+                respond(&preview, if_none_match, service.expect("checked above"))
+            }
         }
         Ok(ProtocolRoute::Media(media)) => {
             let range = request
@@ -332,14 +345,17 @@ fn handle(request: &Request<Vec<u8>>, service: Option<&Service>) -> Response<Vec
             )
         }
     };
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     let origin = request
         .headers()
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
     if let Some(origin) = allowed_origin(origin).and_then(|o| o.parse().ok()) {
-        let headers = response.headers_mut();
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
 }

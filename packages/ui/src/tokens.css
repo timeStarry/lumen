@@ -73,8 +73,8 @@
   --nl-crop-grid: rgba(255, 255, 255, 0.4);
   --nl-crop-guide: rgba(255, 255, 255, 0.48);
   --nl-crop-guide-strong: rgba(255, 255, 255, 0.9);
-  --nl-wb-temp-track: linear-gradient(90deg, #4b82d6 0%, #7d7d7d 50%, #e0a64b 100%);
-  --nl-wb-tint-track: linear-gradient(90deg, #4fa86c 0%, #7d7d7d 50%, #c75ea9 100%);
+  --nl-wb-temp-track: linear-gradient(90deg, #4b73a8 0%, #5a5a5a 50%, #b88c4a 100%);
+  --nl-wb-tint-track: linear-gradient(90deg, #4e8a62 0%, #5a5a5a 50%, #9e5a88 100%);
   --nl-clip-shadow: #3d7ef2;
   --nl-clip-highlight: #ee4c43;
 

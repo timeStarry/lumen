@@ -36,11 +36,52 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
   const viewer = page.getByRole('dialog', { name: '沉浸影像查看器' });
   await expect(viewer).toBeVisible();
 
+  // Viewer top bar exposes single Edit entry (no duplicate standalone Crop button)
+  const bar = viewer.locator('.nl-viewer-bar');
+  await expect(bar.getByRole('button', { name: '编辑（E）', exact: true })).toBeVisible();
+  await expect(bar.getByRole('button', { name: /裁剪/ })).toHaveCount(0);
+
   // E opens EditPanel and mounts WebGL2 canvas
   await page.keyboard.press('e');
   const panel = viewer.getByTestId('edit-panel');
   await expect(panel).toBeVisible();
   await expect(viewer.getByTestId('edit-webgl-canvas')).toBeVisible();
+
+  // Design-system compliance: zero raw <select>, 40px header aligned with viewer bar, visible 4px slider tracks
+  await expect(panel.locator('select')).toHaveCount(0);
+  await expect(panel.getByRole('combobox', { name: '白平衡预设' })).toBeVisible();
+  const headerH = await panel.locator('.edit-panel-header').evaluate((el) => el.getBoundingClientRect().height);
+  expect(Math.round(headerH)).toBe(40);
+  const trackH = await panel.locator('.nl-param-slider-track').first().evaluate((el) => el.getBoundingClientRect().height);
+  expect(Math.round(trackH)).toBe(4);
+  // Stage overlay histogram is suppressed while EditPanel displays its own live histogram
+  await expect(viewer.locator('.nl-overlay .nl-widget-hist')).toHaveCount(0);
+  // Verify WebGL2 canvas actually renders non-black image pixels and populates live histogram!
+  await expect
+    .poll(async () =>
+      viewer.getByTestId('edit-webgl-canvas').evaluate((el) => {
+        const c = el as HTMLCanvasElement;
+        if (!c.width || !c.height) return 0;
+        const probe = document.createElement('canvas');
+        probe.width = 4;
+        probe.height = 4;
+        const ctx = probe.getContext('2d')!;
+        ctx.drawImage(c, 0, 0, 4, 4);
+        const d = ctx.getImageData(0, 0, 4, 4).data;
+        let sum = 0;
+        for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+        return sum;
+      }),
+    )
+    .toBeGreaterThan(200);
+  await expect(panel.locator('.edit-hist-svg path.hist-r')).toHaveAttribute('d', /L /);
+
+  // Verify range input height matches its 20px control container (thumb centered on 4px track)
+  const sliderH = await panel
+    .locator('.nl-param-slider-input')
+    .first()
+    .evaluate((el) => Math.round(el.getBoundingClientRect().height));
+  expect(sliderH).toBe(20);
 
   // Adjust Exposure & Vibrance sliders and verify live readout
   const expSlider = panel.getByLabel('曝光');

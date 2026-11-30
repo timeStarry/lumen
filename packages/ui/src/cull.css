@@ -3,23 +3,14 @@
   --cull-strip-height: 92px;
   --cull-bar-height: 46px;
 }
-.immersive-viewer.culling:has(.cull-strip):not(:has(.cull-bar)) .viewer,
-.immersive-viewer.culling:has(.cull-strip):not(:has(.cull-bar)) .viewer-loading {
-  bottom: var(--cull-strip-height);
+.immersive-viewer.culling:has(.cull-strip):not(:has(.cull-bar)) {
+  --viewer-bottom-inset: var(--cull-strip-height);
 }
-.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) .viewer,
-.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) .viewer-loading {
-  bottom: var(--cull-bar-height);
+.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) {
+  --viewer-bottom-inset: var(--cull-bar-height);
 }
-.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) .viewer,
-.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) .viewer-loading {
-  bottom: calc(var(--cull-strip-height) + var(--cull-bar-height));
-}
-.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) .nl-overlay--bottom {
-  bottom: calc(var(--cull-bar-height) + var(--nl-s-3));
-}
-.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) .nl-overlay--bottom {
-  bottom: calc(var(--cull-strip-height) + var(--cull-bar-height) + var(--nl-s-3));
+.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) {
+  --viewer-bottom-inset: calc(var(--cull-strip-height) + var(--cull-bar-height));
 }
 .immersive-viewer.culling.rejected .main-photo {
   opacity: 0.55;
@@ -198,7 +189,7 @@
   position: absolute;
   z-index: 5;
   left: var(--nl-s-3);
-  bottom: calc(var(--cull-strip-height) + var(--nl-s-3));
+  bottom: calc(var(--viewer-bottom-inset) + var(--nl-s-3));
   padding: var(--nl-s-2) var(--nl-s-2);
   border-radius: var(--nl-r-sm);
   background: var(--nl-v-overlay);

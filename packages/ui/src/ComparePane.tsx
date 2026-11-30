@@ -12,7 +12,7 @@ import {
 import { isQueueAbort } from './concurrency';
 import { imageRequestKey, type Asset, type Preview } from './model';
 import { decodedThumbnail, rememberDecodedPreview } from './PhotoView';
-import { loadImage, previewUrl } from './preview-url';
+import { loadImage, previewCrossOrigin, previewUrl } from './preview-url';
 
 export default function ComparePane(props: {
   asset: Asset;
@@ -266,7 +266,15 @@ export default function ComparePane(props: {
             when={decodedThumbnail(props.asset)}
             fallback={<span class="muted">解析中…</span>}
           >
-            {(src) => <img class="photo-placeholder" src={src()} alt="" aria-hidden="true" />}
+            {(src) => (
+              <img
+                class="photo-placeholder"
+                src={src()}
+                crossOrigin={previewCrossOrigin(src())}
+                alt=""
+                aria-hidden="true"
+              />
+            )}
           </Show>
         }
       >

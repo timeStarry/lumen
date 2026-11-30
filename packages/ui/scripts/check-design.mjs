@@ -123,11 +123,30 @@ export function checkCss(path, text) {
   return findings;
 }
 
-function walk(dir, out = []) {
+/**
+ * Flags raw native `<select>` or `<input type="range">` controls outside `src/ui/`.
+ * All dropdowns and sliders must go through the design-system primitives (`Select`, `Slider`, `ParameterSlider`).
+ */
+export function checkTsx(path, text) {
+  if (exempt(path)) return [];
+  const findings = [];
+  const lines = text.split('\n');
+  lines.forEach((lineText, idx) => {
+    if (/<select(?:\s|>|$)/.test(lineText)) {
+      findings.push({ line: idx + 1, rule: 'raw-select', snippet: lineText.trim() });
+    }
+    if (/type\s*=\s*['"]range['"]/.test(lineText)) {
+      findings.push({ line: idx + 1, rule: 'raw-range', snippet: lineText.trim() });
+    }
+  });
+  return findings;
+}
+
+function walk(dir, ext, out = []) {
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full, out);
-    else if (name.endsWith('.css')) out.push(full);
+    if (statSync(full).isDirectory()) walk(full, ext, out);
+    else if (name.endsWith(ext)) out.push(full);
   }
   return out;
 }
@@ -138,10 +157,18 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     JSON.parse(readFileSync(new URL('./design-allowlist.json', import.meta.url), 'utf8')),
   );
   let failed = 0;
-  for (const file of walk(join(root, 'src'))) {
+  for (const file of walk(join(root, 'src'), '.css')) {
     const path = relative(root, file).split(sep).join('/');
     if (allow.has(path)) continue;
     for (const finding of checkCss(path, readFileSync(file, 'utf8'))) {
+      failed++;
+      console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
+    }
+  }
+  for (const file of walk(join(root, 'src'), '.tsx')) {
+    const path = relative(root, file).split(sep).join('/');
+    if (allow.has(path)) continue;
+    for (const finding of checkTsx(path, readFileSync(file, 'utf8'))) {
       failed++;
       console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
     }

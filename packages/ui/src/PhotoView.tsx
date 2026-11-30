@@ -11,7 +11,7 @@ import {
 } from 'solid-js';
 import { execute, schedulePreview } from './api';
 import { isQueueAbort, untilAborted } from './concurrency';
-import { loadImage, previewUrl, type PreviewTier } from './preview-url';
+import { loadImage, previewCrossOrigin, previewUrl, type PreviewTier } from './preview-url';
 import ClippingOverlay from './ClippingOverlay';
 import { needsFullTier } from './compare-sync';
 import { cropFromPointsWithAspect } from './crop-aspect';
@@ -416,8 +416,10 @@ export default function PhotoView(props: {
 
   let stage!: HTMLDivElement;
   let wrap!: HTMLDivElement;
-  let editCanvasRef: HTMLCanvasElement | undefined;
+  const [editCanvasEl, setEditCanvasEl] = createSignal<HTMLCanvasElement | null>(null);
   let engine: EditWebglEngine | null = null;
+  let engineCanvas: HTMLCanvasElement | null = null;
+  const [engineRev, setEngineRev] = createSignal(0);
   let histTimer: ReturnType<typeof setTimeout> | undefined;
   const [splitPos, setSplitPos] = createSignal(0.5);
   const [size, setSize] = createSignal({ width: 1, height: 1 });
@@ -799,27 +801,52 @@ export default function PhotoView(props: {
     () => Boolean(props.editActive && showingCurrentFrame() && activeImage()),
   );
 
-  // Upload decoded image to WebGL2 engine when active photo changes.
+  // Upload decoded image to WebGL2 engine whenever canvas mounts or active photo changes.
   createEffect(() => {
     const active = useWebglCanvas();
     const img = activeImage();
-    if (!active || !img || !editCanvasRef) {
+    const canvas = editCanvasEl();
+    if (!active || !img || !canvas) {
       if (!props.editActive && engine) {
         engine.dispose();
         engine = null;
+        engineCanvas = null;
       }
       return;
     }
-    if (!engine) {
-      engine = new EditWebglEngine(editCanvasRef);
+    if (!engine || engineCanvas !== canvas) {
+      engine?.dispose();
+      engine = new EditWebglEngine(canvas);
+      engineCanvas = canvas;
     }
-    engine.setImage(img);
+    try {
+      engine.setImage(img);
+      setEngineRev((n) => n + 1);
+    } catch {
+      // Defensive fallback if an image arrived without CORS (e.g. legacy cache entry).
+      const src = img.currentSrc || img.src;
+      if (!src) return;
+      const corsImg = new Image();
+      corsImg.crossOrigin = 'anonymous';
+      corsImg.src = src;
+      void corsImg.decode().then(
+        () => {
+          if (!disposed && engine && activeImage() === img) {
+            engine.setImage(corsImg);
+            setEngineRev((n) => n + 1);
+          }
+        },
+        () => undefined,
+      );
+    }
   });
 
-  // Re-render WebGL2 canvas at 60fps whenever recipe, view flags, or display size change.
+  // Re-render WebGL2 canvas at 60fps whenever engine/image, recipe, view flags, or display size change.
   createEffect(() => {
+    engineRev();
     const active = useWebglCanvas();
     const img = activeImage();
+    const canvas = editCanvasEl();
     const recipe = props.editRecipe ?? defaultRecipe();
     const dim = imageSize();
     const cropPrev = props.cropMode;
@@ -827,7 +854,7 @@ export default function PhotoView(props: {
     const split = props.splitBeforeAfter && !props.cropMode ? splitPos() : null;
     const clip = Boolean(props.clippingEnabled);
     const thresh = props.thresholdMode ?? 'none';
-    if (!active || !img || !editCanvasRef || !engine) return;
+    if (!active || !img || !canvas || !engine) return;
     engine.render(
       {
         recipe,
@@ -1018,13 +1045,19 @@ export default function PhotoView(props: {
             <Show
               when={!useTargetPlaceholder()}
               fallback={
-                <img class="photo-placeholder" src={placeholder()!} alt="" aria-hidden="true" />
+                <img
+                  class="photo-placeholder"
+                  src={placeholder()!}
+                  crossOrigin={previewCrossOrigin(placeholder()!)}
+                  alt=""
+                  aria-hidden="true"
+                />
               }
             >
               <Show when={useWebglCanvas()} fallback={activeImage()}>
                 <canvas
                   ref={(el) => {
-                    editCanvasRef = el;
+                    setEditCanvasEl(el);
                   }}
                   class="main-photo edit-webgl-canvas"
                   data-testid="edit-webgl-canvas"

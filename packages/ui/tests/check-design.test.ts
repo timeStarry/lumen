@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 // @ts-expect-error plain ESM script without type declarations
-import { checkCss } from '../scripts/check-design.mjs';
+import { checkCss, checkTsx } from '../scripts/check-design.mjs';
 
 type Finding = { line: number; rule: string; snippet: string };
 
@@ -132,5 +132,19 @@ describe('governance rules: spacing', () => {
     expect(rules('.a {\n  padding: var(--nl-s-2) var(--nl-s-3);\n}')).toEqual([]);
     expect(rules('.a {\n  margin: -1px;\n  padding: 2px 0;\n}')).toEqual([]);
     expect(rules('.a {\n  padding-left: calc(var(--depth) * 14px);\n}')).toEqual([]);
+  });
+});
+
+describe('governance rules: raw native form controls in TSX', () => {
+  test('raw <select> and range <input> outside src/ui/ are caught while src/ui/ is exempt', () => {
+    expect(checkTsx('src/EditPanel.tsx', '<select value={x} />').map((f: Finding) => f.rule)).toEqual([
+      'raw-select',
+    ]);
+    expect(checkTsx('src/EditPanel.tsx', '<input type="range" />').map((f: Finding) => f.rule)).toEqual([
+      'raw-range',
+    ]);
+    expect(checkTsx('src/EditPanel.tsx', '<Select value={x} />')).toEqual([]);
+    expect(checkTsx('src/ui/Slider.tsx', '<input type="range" />')).toEqual([]);
+    expect(checkTsx('src/ui/Select.tsx', '<select />')).toEqual([]);
   });
 });
