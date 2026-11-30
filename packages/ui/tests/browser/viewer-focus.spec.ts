@@ -188,8 +188,8 @@ test('focus is detected automatically while display stays opt-in and follows zoo
   await page.getByLabel('左侧').press('Shift+F');
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   expect(focusCalls()).toHaveLength(1);
-  await page.getByLabel('左侧').fill('25');
-  await page.getByLabel('宽度').fill('50');
+  await page.getByRole('spinbutton', { name: '左侧' }).fill('25');
+  await page.getByRole('spinbutton', { name: '宽度' }).fill('50');
   await page.getByRole('button', { name: '保存裁剪', exact: true }).click();
   await expect(toggle).toHaveAttribute('aria-disabled', 'false');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
