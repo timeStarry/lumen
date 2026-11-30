@@ -241,7 +241,7 @@ impl Service {
         Ok(())
     }
 
-    fn asset_value(&self, asset: &Asset) -> Result<Value> {
+    pub(super) fn asset_value(&self, asset: &Asset) -> Result<Value> {
         let mut value = serde_json::to_value(asset)?;
         if let Some(variants) = self.core.asset_variants(asset)? {
             value["variants"] = variants;
@@ -423,8 +423,17 @@ impl Service {
             .as_ref()
             .and_then(|s| s["size"].as_u64())
             .unwrap_or(asset.size);
+        let edit_suffix = if uncropped {
+            String::new()
+        } else {
+            asset
+                .effective_edit()
+                .filter(neb_core::EditRecipe::has_non_crop_edits)
+                .map(|e| format!(":e={}", e.stable_hash()))
+                .unwrap_or_default()
+        };
         Ok(format!(
-            "preview-v3:{}:{}:{}:{}:{}{kind_suffix}{mode_suffix}",
+            "preview-v3:{}:{}:{}:{}:{}{edit_suffix}{kind_suffix}{mode_suffix}",
             asset.id,
             fingerprint,
             size,
@@ -711,7 +720,7 @@ impl Service {
             self.core.bind_original_revision(&asset.id)?;
         }
 
-        let (image, companion_p2560) = if lease.is_some() {
+        let (mut image, companion_p2560) = if lease.is_some() {
             (
                 self.core
                     .preview_image_with_mode(&asset.id, tier, uncropped, prefer_raw)?,
@@ -727,16 +736,25 @@ impl Service {
                     && (asset.size == 0
                         || asset.size >= JPEG_RANGE_MIN_BYTES
                         || policy == "manual"));
+            let has_non_crop_edit = !uncropped
+                && asset
+                    .effective_edit()
+                    .is_some_and(|e| e.has_non_crop_edits());
+            let fetch_crop = if uncropped || has_non_crop_edit {
+                None
+            } else {
+                asset.crop
+            };
             if should_try_range {
-                match self.range_preview_bundle(
-                    asset,
-                    if uncropped { None } else { asset.crop },
-                    tier,
-                ) {
+                match self.range_preview_bundle(asset, fetch_crop, tier) {
                     Ok((primary, companion)) => (Arc::new(primary), companion),
-                    Err(error) if Self::may_fallback(&error) => {
-                        self.fallback_remote_preview(asset, tier, uncropped, prefer_raw, &policy)?
-                    }
+                    Err(error) if Self::may_fallback(&error) => self.fallback_remote_preview(
+                        asset,
+                        tier,
+                        uncropped || has_non_crop_edit,
+                        prefer_raw,
+                        &policy,
+                    )?,
                     Err(error)
                         if matches!(
                             Self::range_read_error(&error),
@@ -750,9 +768,32 @@ impl Service {
                     Err(error) => return Err(error),
                 }
             } else {
-                self.fallback_remote_preview(asset, tier, uncropped, prefer_raw, &policy)?
+                self.fallback_remote_preview(
+                    asset,
+                    tier,
+                    uncropped || has_non_crop_edit,
+                    prefer_raw,
+                    &policy,
+                )?
             }
         };
+
+        if lease.is_none() && !uncropped {
+            if let Some(recipe) = asset
+                .effective_edit()
+                .filter(neb_core::EditRecipe::has_non_crop_edits)
+            {
+                if let Ok((jpeg, w, h)) =
+                    neb_core::apply_edit_to_preview_jpeg(&image.jpeg, &recipe, tier.jpeg_quality())
+                {
+                    let mut updated = (*image).clone();
+                    updated.jpeg = jpeg;
+                    updated.width = w;
+                    updated.height = h;
+                    image = Arc::new(updated);
+                }
+            }
+        }
 
         if let Some(inspection) = image.extras.get("inspection") {
             self.core.record_remote_inspection(&asset.id, inspection)?;

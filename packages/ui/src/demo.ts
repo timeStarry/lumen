@@ -16,11 +16,37 @@ import {
   type SmartCollectionRules,
 } from './model';
 import { browserAssetFacets, browserAssetList } from './workspace';
+import {
+  applySections,
+  defaultRecipe,
+  extractSections,
+  isIdentityRecipe,
+  normalizeRecipe,
+  resetSections,
+  serializeRecipeForApi,
+  type EditPreset,
+  type EditRecipe,
+  type EditSection,
+  type EditSnapshot,
+} from './edit/recipe';
 
 const files = new Map<string, File>();
 const assets = new Map<string, Asset>();
 const demoCollections = new Map<string, Collection>();
 const demoCollectionItems = new Map<string, Set<string>>();
+const demoSnapshots = new Map<string, EditSnapshot>();
+const demoPresets = new Map<string, EditPreset>();
+const demoBatches = new Map<
+  string,
+  {
+    id: string;
+    label: string;
+    source: 'user' | 'auto' | 'ai';
+    undone: boolean;
+    created_at: string;
+    items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }>;
+  }
+>();
 const previewCache = new Map<string, Promise<{ url: string; width: number; height: number }>>();
 const mediaUrlCache = new Map<string, string>();
 const videoPosterCache = new Map<string, HTMLCanvasElement>();
@@ -552,17 +578,250 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         height: Number(params.height),
       };
       if (!validCrop(crop)) throw new Error('裁剪区域超出图像。');
-      asset.crop = crop;
+      const nextEdit = normalizeRecipe(asset.edit, crop);
+      nextEdit.geometry.crop = crop;
+      asset.edit = serializeRecipeForApi(nextEdit);
+      asset.crop = asset.edit?.geometry.crop ?? null;
+      asset.has_edits = Boolean(asset.edit || asset.crop);
       autoSyncDemoSidecar(asset);
       result = { ...asset };
       break;
     }
-    case 'asset.reset_crop':
+    case 'asset.reset_crop': {
       if (!asset) throw new Error('图片不存在。');
+      const nextEdit = normalizeRecipe(asset.edit, null);
+      nextEdit.geometry.crop = null;
+      asset.edit = serializeRecipeForApi(nextEdit);
       asset.crop = null;
+      asset.has_edits = Boolean(asset.edit);
       autoSyncDemoSidecar(asset);
       result = { ...asset };
       break;
+    }
+    case 'edit.get': {
+      if (!asset) throw new Error('图片不存在。');
+      const eff = serializeRecipeForApi(normalizeRecipe(asset.edit, asset.crop));
+      result = {
+        id: asset.id,
+        edit: eff,
+        has_edits: Boolean(eff),
+        external_xmp_advanced: Boolean(asset.external_xmp_advanced),
+      };
+      break;
+    }
+    case 'edit.set': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_UNSUPPORTED: 视频暂不支持调色与裁剪编辑');
+      let next: EditRecipe | null = null;
+      if ('recipe' in params) {
+        next = params.recipe
+          ? serializeRecipeForApi(normalizeRecipe(params.recipe as Partial<EditRecipe>))
+          : null;
+      } else if (params.patch && typeof params.patch === 'object') {
+        const cur = normalizeRecipe(asset.edit, asset.crop);
+        const p = params.patch as Record<string, Record<string, unknown>>;
+        const merged = {
+          ...cur,
+          geometry: { ...cur.geometry, ...(p.geometry || {}) },
+          optics: { ...cur.optics, ...(p.optics || {}) },
+          wb: { ...cur.wb, ...(p.wb || {}) },
+          tone: { ...cur.tone, ...(p.tone || {}) },
+          color: { ...cur.color, ...(p.color || {}) },
+          detail: { ...cur.detail, ...(p.detail || {}) },
+        } as EditRecipe;
+        next = serializeRecipeForApi(normalizeRecipe(merged));
+      }
+      asset.edit = next;
+      asset.crop = next?.geometry.crop ?? null;
+      asset.has_edits = Boolean(next || asset.crop);
+      autoSyncDemoSidecar(asset);
+      result = { ...asset };
+      break;
+    }
+    case 'edit.reset': {
+      if (!asset) throw new Error('图片不存在。');
+      const secs = Array.isArray(params.sections) ? (params.sections as EditSection[]) : [];
+      if (!secs.length || (secs as string[]).includes('all')) {
+        asset.edit = null;
+        asset.crop = null;
+        asset.has_edits = false;
+      } else {
+        const cur = normalizeRecipe(asset.edit, asset.crop);
+        const next = serializeRecipeForApi(resetSections(cur, secs));
+        asset.edit = next;
+        asset.crop = next?.geometry.crop ?? null;
+        asset.has_edits = Boolean(next);
+      }
+      autoSyncDemoSidecar(asset);
+      result = { ...asset };
+      break;
+    }
+    case 'edit.batch_apply': {
+      const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
+      const secs = Array.isArray(params.sections) ? (params.sections as EditSection[]) : [];
+      const srcRecipe = params.recipe
+        ? normalizeRecipe(params.recipe as Partial<EditRecipe>)
+        : null;
+      const batchId = crypto.randomUUID();
+      const items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }> = [];
+      const skipped: string[] = [];
+      for (const id of ids) {
+        const target = assets.get(id);
+        if (!target) continue;
+        if (target.kind === 'video') {
+          skipped.push(id);
+          continue;
+        }
+        const beforeEdit = target.edit ? normalizeRecipe(target.edit) : null;
+        const beforeCrop = target.crop ? { ...target.crop } : null;
+        items.push({ id, beforeEdit, beforeCrop });
+        let next: EditRecipe | null = null;
+        if (params.recipe === null) {
+          next = secs.length
+            ? serializeRecipeForApi(resetSections(normalizeRecipe(target.edit, target.crop), secs))
+            : null;
+        } else if (srcRecipe) {
+          next = secs.length
+            ? serializeRecipeForApi(applySections(normalizeRecipe(target.edit, target.crop), srcRecipe, secs))
+            : serializeRecipeForApi(srcRecipe);
+        } else if (params.patch && typeof params.patch === 'object') {
+          const cur = normalizeRecipe(target.edit, target.crop);
+          const p = params.patch as Record<string, Record<string, unknown>>;
+          const merged = {
+            ...cur,
+            geometry: { ...cur.geometry, ...(p.geometry || {}) },
+            optics: { ...cur.optics, ...(p.optics || {}) },
+            wb: { ...cur.wb, ...(p.wb || {}) },
+            tone: { ...cur.tone, ...(p.tone || {}) },
+            color: { ...cur.color, ...(p.color || {}) },
+            detail: { ...cur.detail, ...(p.detail || {}) },
+          } as EditRecipe;
+          next = serializeRecipeForApi(normalizeRecipe(merged));
+        }
+        target.edit = next;
+        target.crop = next?.geometry.crop ?? null;
+        target.has_edits = Boolean(next || target.crop);
+        autoSyncDemoSidecar(target);
+      }
+      if (items.length) {
+        demoBatches.set(batchId, {
+          id: batchId,
+          label: String(params.label || '批量编辑'),
+          source: (params.source as 'user' | 'auto' | 'ai') || 'user',
+          undone: false,
+          created_at: new Date().toISOString(),
+          items,
+        });
+      }
+      result = { batch_id: items.length ? batchId : null, updated: items.length, skipped };
+      break;
+    }
+    case 'edit.batch_undo': {
+      const batchId = String(params.batch_id || '');
+      const entry = demoBatches.get(batchId);
+      if (!entry) throw new Error('E_NOT_FOUND: Edit batch does not exist');
+      if (entry.undone) throw new Error('E_CONFLICT: Edit batch has already been undone');
+      let restored = 0;
+      for (const item of entry.items) {
+        const target = assets.get(item.id);
+        if (!target) continue;
+        target.edit = item.beforeEdit;
+        target.crop = item.beforeCrop;
+        target.has_edits = Boolean(item.beforeEdit || item.beforeCrop);
+        autoSyncDemoSidecar(target);
+        restored++;
+      }
+      entry.undone = true;
+      result = { batch_id: batchId, restored };
+      break;
+    }
+    case 'edit.batch_list': {
+      result = [...demoBatches.values()]
+        .reverse()
+        .map((b) => ({
+          id: b.id,
+          label: b.label,
+          source: b.source,
+          count: b.items.length,
+          undone: b.undone,
+          created_at: b.created_at,
+        }));
+      break;
+    }
+    case 'edit.snapshot.list': {
+      const aid = String(params.asset_id || '');
+      result = [...demoSnapshots.values()]
+        .filter((s) => s.asset_id === aid)
+        .reverse();
+      break;
+    }
+    case 'edit.snapshot.create': {
+      const target = assets.get(String(params.asset_id || ''));
+      if (!target) throw new Error('图片不存在。');
+      const snap: EditSnapshot = {
+        id: crypto.randomUUID(),
+        asset_id: target.id,
+        name: String(params.name || '快照'),
+        source: (params.source as 'user' | 'auto' | 'ai') || 'user',
+        edit: serializeRecipeForApi(normalizeRecipe(target.edit, target.crop)),
+        created_at: new Date().toISOString(),
+      };
+      demoSnapshots.set(snap.id, snap);
+      result = snap;
+      break;
+    }
+    case 'edit.snapshot.restore': {
+      const snap = demoSnapshots.get(String(params.id || ''));
+      if (!snap) throw new Error('快照不存在。');
+      const target = assets.get(snap.asset_id);
+      if (!target) throw new Error('图片不存在。');
+      target.edit = snap.edit ? normalizeRecipe(snap.edit) : null;
+      target.crop = target.edit?.geometry.crop ?? null;
+      target.has_edits = Boolean(target.edit || target.crop);
+      result = { ...target };
+      break;
+    }
+    case 'edit.snapshot.delete': {
+      const sid = String(params.id || '');
+      demoSnapshots.delete(sid);
+      result = { id: sid, deleted: true };
+      break;
+    }
+    case 'edit.preset.list': {
+      result = [...demoPresets.values()];
+      break;
+    }
+    case 'edit.preset.save': {
+      const pid = (params.id as string) || crypto.randomUUID();
+      const now = new Date().toISOString();
+      const sections = (
+        Array.isArray(params.sections) && params.sections.length
+          ? params.sections
+          : ['wb', 'tone', 'color', 'detail']
+      ) as EditSection[];
+      const recipe = extractSections(
+        normalizeRecipe(params.recipe as Partial<EditRecipe>),
+        sections,
+      );
+      const preset: EditPreset = {
+        id: pid,
+        name: String(params.name || '预设'),
+        category: String(params.category || '自定义'),
+        recipe: isIdentityRecipe(recipe) ? defaultRecipe() : recipe,
+        sections,
+        created_at: demoPresets.get(pid)?.created_at || now,
+        updated_at: now,
+      };
+      demoPresets.set(pid, preset);
+      result = preset;
+      break;
+    }
+    case 'edit.preset.delete': {
+      const pid = String(params.id || '');
+      demoPresets.delete(pid);
+      result = { id: pid, deleted: true };
+      break;
+    }
     case 'asset.preview': {
       const tier = demoTier(params);
       if (!asset || !files.has(asset.id))

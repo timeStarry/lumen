@@ -5,7 +5,6 @@ import {
   createMemo,
   createResource,
   createSignal,
-  createUniqueId,
 } from 'solid-js';
 import { desktop, execute } from './api';
 import type { CacheStats } from './cache-model';
@@ -15,7 +14,6 @@ import {
   histogramPath,
   imageRequestKey,
   renderSourceLabel,
-  validCrop,
   type Asset,
   type ColorLabel,
   type Crop,
@@ -23,7 +21,7 @@ import {
   type Preview,
 } from './model';
 import { displayDate } from './workspace';
-import { ASPECT_PRESETS, type AspectPreset } from './crop-aspect';
+import type { AspectPreset } from './crop-aspect';
 import Icon from './Icon';
 import {
   diagnosticLabels,
@@ -56,7 +54,6 @@ export default function AssetInspector(props: {
   onRefresh?: () => void;
   onClose: () => void;
 }) {
-  const cropErrorId = createUniqueId();
   const [offlineBusy, setOfflineBusy] = createSignal(false);
   const [offlineError, setOfflineError] = createSignal('');
   createEffect(() => {
@@ -263,102 +260,14 @@ export default function AssetInspector(props: {
           />
         </Show>
       </div>
-      <Show when={props.cropMode && props.crop}>
-        <section class="inspector-section crop-panel">
+      <Show when={props.asset.external_xmp_advanced}>
+        <section class="inspector-section">
           <div class="section-title">
-            <h3>裁剪选区</h3>
+            <h3>外部 XMP 提示</h3>
           </div>
-          <p class="muted">拖动选区或选择摄影画幅比例，保存为无损配方，原图不变。</p>
-          <Show when={props.onSelectCropAspect}>
-            <div class="crop-aspect-bar" role="group" aria-label="裁剪画幅比例">
-              <For each={ASPECT_PRESETS}>
-                {(item) => (
-                  <button
-                    type="button"
-                    class="crop-aspect-pill"
-                    classList={{ active: (props.cropAspectPreset || 'free') === item.id }}
-                    aria-pressed={(props.cropAspectPreset || 'free') === item.id}
-                    disabled={props.busy}
-                    onClick={() =>
-                      props.onSelectCropAspect!(item.id, !!props.cropAspectSwapped)
-                    }
-                  >
-                    {item.label}
-                  </button>
-                )}
-              </For>
-              <button
-                type="button"
-                class="crop-aspect-pill swap"
-                classList={{ active: !!props.cropAspectSwapped }}
-                aria-pressed={!!props.cropAspectSwapped}
-                disabled={
-                  props.busy ||
-                  !props.cropAspectPreset ||
-                  props.cropAspectPreset === 'free' ||
-                  props.cropAspectPreset === '1:1'
-                }
-                onClick={() =>
-                  props.onSelectCropAspect!(
-                    props.cropAspectPreset || 'free',
-                    !props.cropAspectSwapped,
-                  )
-                }
-                title="切换横向 / 纵向画幅方向"
-              >
-                横竖 ↔
-              </button>
-            </div>
-          </Show>
-          <div class="crop-inputs">
-            <For each={['x', 'y', 'width', 'height'] as const}>
-              {(key) => (
-                <label>
-                  {{ x: '左侧', y: '顶部', width: '宽度', height: '高度' }[key]}
-                  <div>
-                    <input
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.1"
-                      disabled={props.busy}
-                      aria-invalid={!validCrop(props.crop!)}
-                      aria-describedby={!validCrop(props.crop!) ? cropErrorId : undefined}
-                      value={Number((props.crop![key] * 100).toFixed(1))}
-                      onInput={(event) =>
-                        props.setCrop?.({
-                          ...props.crop!,
-                          [key]: Number(event.currentTarget.value) / 100,
-                        })
-                      }
-                    />
-                    <span>%</span>
-                  </div>
-                </label>
-              )}
-            </For>
-          </div>
-          <Show when={!validCrop(props.crop!)}>
-            <p id={cropErrorId} class="form-error" role="alert">
-              选区须位于图像范围内，宽高须大于 0。
-            </p>
-          </Show>
-          <div class="crop-actions">
-            <button
-              class="button"
-              disabled={props.busy}
-              onClick={() => props.setCrop?.({ x: 0, y: 0, width: 1, height: 1 })}
-            >
-              全图
-            </button>
-            <button
-              class="button primary"
-              disabled={props.busy || !validCrop(props.crop!)}
-              onClick={props.onSaveCrop}
-            >
-              保存裁剪
-            </button>
-          </div>
+          <p class="muted">
+            检测到 Lightroom / Camera Raw 高级曲线或局部蒙版，Lumen 将原样保留不覆盖。
+          </p>
         </section>
       </Show>
       <Show when={props.asset.kind !== 'video'}>

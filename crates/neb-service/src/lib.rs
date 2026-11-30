@@ -501,10 +501,14 @@ impl Service {
             } else {
                 None
             }
-        } else if command.starts_with("asset.")
+        } else if (command.starts_with("asset.")
             && !matches!(
                 command,
                 "asset.list" | "asset.ids" | "asset.facets" | "asset.stats"
+            ))
+            || matches!(
+                command,
+                "edit.get" | "edit.set" | "edit.reset" | "edit.analyze"
             )
         {
             let asset = self
@@ -594,6 +598,114 @@ impl Service {
         self.preview_entry(id, || {
             self.render_preview_with_mode(&self.preview_asset(id)?, tier, uncropped, prefer_raw)
         })
+    }
+
+    /// Renders a token-efficient sRGB color-managed proxy for multimodal AI Agents,
+    /// supporting sandbox `--recipe`, Before/After comparison sprites, and `ai-detail` 1:1 crops.
+    pub fn render_ai_proxy(
+        &self,
+        id: &str,
+        profile: neb_core::AiProxyProfile,
+        sandbox_recipe: Option<&neb_core::EditRecipe>,
+        compare_before: bool,
+    ) -> Result<neb_core::AiProxyRender, CommandError> {
+        (|| -> Result<neb_core::AiProxyRender> {
+            let asset = self.core.asset(id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持 AI 调色代理渲染"
+            );
+            let base_edit = asset.effective_edit();
+            let focus_center = if profile == neb_core::AiProxyProfile::AiDetail {
+                self.asset_focus_center(&asset)
+            } else {
+                None
+            };
+            if asset.source_key.is_none() {
+                let path = self.core.local_original_path(id)?;
+                neb_core::render_ai_proxy(
+                    &path,
+                    base_edit.as_ref(),
+                    sandbox_recipe,
+                    profile,
+                    compare_before,
+                    &asset.metadata,
+                    focus_center,
+                )
+            } else {
+                let tier = if profile == neb_core::AiProxyProfile::AiDetail {
+                    PreviewTier::Full
+                } else {
+                    PreviewTier::P2560
+                };
+                let base_img = self.render_preview_with_mode(&asset, tier, true, false)?;
+                neb_core::render_ai_proxy_from_jpeg(
+                    &base_img.jpeg,
+                    base_edit.as_ref(),
+                    sandbox_recipe,
+                    profile,
+                    compare_before,
+                    &asset.metadata,
+                    focus_center,
+                )
+            }
+        })()
+        .map_err(Into::into)
+    }
+
+    fn asset_focus_center(&self, asset: &neb_core::Asset) -> Option<(f64, f64)> {
+        if asset.source_key.is_some() {
+            return None;
+        }
+        let path = self.core.local_original_path(&asset.id).ok()?;
+        let focus = self
+            .core
+            .dispatch("asset.focus", json!({"id": asset.id}))
+            .ok()?;
+        let _ = path;
+        let areas = focus.get("areas")?.as_array()?;
+        let first = areas.first()?;
+        let x = first.get("x")?.as_f64()?;
+        let y = first.get("y")?.as_f64()?;
+        let w = first.get("width")?.as_f64().unwrap_or(0.0);
+        let h = first.get("height")?.as_f64().unwrap_or(0.0);
+        Some((x + w * 0.5, y + h * 0.5))
+    }
+
+    /// Renders a numbered sRGB contact sheet (up to 16 photos) for multimodal AI triage.
+    pub fn render_contact_sheet(
+        &self,
+        ids: &[String],
+        tile_size: u32,
+    ) -> Result<(Vec<u8>, u32, u32, Vec<Value>), CommandError> {
+        (|| -> Result<(Vec<u8>, u32, u32, Vec<Value>)> {
+            ensure!(
+                (1..=16).contains(&ids.len()),
+                "E_INVALID: Contact sheet requires 1 to 16 asset ids"
+            );
+            let mut tiles = Vec::with_capacity(ids.len());
+            let mut manifest = Vec::with_capacity(ids.len());
+            for (idx, asset_id) in ids.iter().enumerate() {
+                let asset = self.core.asset(asset_id)?;
+                let preview =
+                    self.render_preview_with_mode(&asset, PreviewTier::T512, false, false)?;
+                let num = idx + 1;
+                tiles.push((num, preview.jpeg.clone()));
+                manifest.push(json!({
+                    "index": num,
+                    "id": asset.id,
+                    "filename": asset.filename,
+                    "kind": asset.kind,
+                    "rating": asset.rating,
+                    "flag": asset.flag,
+                    "has_edits": asset.has_edits,
+                }));
+            }
+            let (jpeg, width, height) =
+                neb_core::render_contact_sheet_from_jpegs(&tiles, tile_size)?;
+            Ok((jpeg, width, height, manifest))
+        })()
+        .map_err(Into::into)
     }
 
     /// Quoted lowercase hex SHA-256 of the `preview-v3:` cache key. Never
@@ -1473,6 +1585,45 @@ impl Service {
             let value = self.core.dispatch(command, params)?;
             self.enqueue_remote_xmp_if_enabled(&ids, command == "asset.keywords.set");
             return Ok(value);
+        }
+        if matches!(command, "edit.set" | "edit.reset") {
+            let asset_id = string(&params, "id")?.to_owned();
+            self.core.dispatch(command, params)?;
+            self.previews
+                .remove_prefix(&format!("preview-v3:{asset_id}:"));
+            self.enqueue_remote_xmp_if_enabled(std::slice::from_ref(&asset_id), false);
+            return self.asset_value(&self.core.asset(&asset_id)?);
+        }
+        if command == "edit.batch_apply" {
+            let ids: Vec<String> = params
+                .get("ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let value = self.core.dispatch(command, params)?;
+            for asset_id in &ids {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+            }
+            self.enqueue_remote_xmp_if_enabled(&ids, false);
+            return Ok(value);
+        }
+        if command == "edit.batch_undo" {
+            let value = self.core.dispatch(command, params)?;
+            self.previews.clear();
+            return Ok(value);
+        }
+        if command == "edit.snapshot.restore" {
+            let value = self.core.dispatch(command, params)?;
+            if let Some(asset_id) = value.get("id").and_then(Value::as_str) {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+                self.enqueue_remote_xmp_if_enabled(&[asset_id.to_owned()], false);
+                return self.asset_value(&self.core.asset(asset_id)?);
+            }
+            return Ok(value);
+        }
+        if command.starts_with("edit.") {
+            return self.core.dispatch(command, params);
         }
         if matches!(
             command,

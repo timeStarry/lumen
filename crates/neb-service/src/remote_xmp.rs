@@ -329,12 +329,14 @@ fn sync_remote_asset_xmp_with_dir(
             }
             None => None,
         };
-        let Some(bytes) = xmp::prepare_sidecar_bytes(
+        let effective_edit = asset.effective_edit();
+        let Some(bytes) = xmp::prepare_sidecar_bytes_with_edit(
             existing_xml,
             asset.rating,
             &asset.flag,
             Some(&asset.color_label),
             asset.crop,
+            effective_edit.as_ref(),
             kw_arg,
         )?
         else {

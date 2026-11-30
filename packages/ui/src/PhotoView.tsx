@@ -24,6 +24,19 @@ import {
   type FocusRegion,
 } from './model';
 import Icon from './Icon';
+import CropCanvas from './edit/CropCanvas';
+import type { CropOverlayKind } from './edit/crop-geometry';
+import {
+  defaultRecipe,
+  hasNonCropEdits,
+  wbFromSampledRgb,
+  type EditRecipe,
+} from './edit/recipe';
+import {
+  EditWebglEngine,
+  type LiveHistogram,
+  type ThresholdMode,
+} from './edit/webgl-engine';
 import {
   acquireViewerImage,
   getViewerFrame,
@@ -317,9 +330,16 @@ export function Thumbnail(props: {
             <span class="tile-stars">{'★'.repeat(props.asset.rating)}</span>
           </span>
         </Show>
-        <Show when={props.asset.crop}>
-          <span class="crop-badge" title="含裁剪配方">
-            <Icon name="crop" size={13} />
+        <Show when={props.asset.has_edits || props.asset.crop}>
+          <span
+            class="crop-badge"
+            title={hasNonCropEdits(props.asset.edit) ? '已编辑调色/裁剪' : '含裁剪配方'}
+            data-testid="edited-badge"
+          >
+            <Icon
+              name={hasNonCropEdits(props.asset.edit) ? 'adjustments-horizontal' : 'crop'}
+              size={13}
+            />
           </span>
         </Show>
       </div>
@@ -365,6 +385,18 @@ export default function PhotoView(props: {
   clippingEnabled?: boolean;
   onToggleClipping?: () => void;
   cropAspect?: number | null;
+  editActive?: boolean;
+  editRecipe?: EditRecipe | null;
+  cropOverlay?: CropOverlayKind;
+  straightenActive?: boolean;
+  eyedropperActive?: boolean;
+  showBefore?: boolean;
+  splitBeforeAfter?: boolean;
+  thresholdMode?: ThresholdMode;
+  onChangeAngle?: (angle: number, nextCrop: Crop) => void;
+  onFinishStraighten?: () => void;
+  onSampleWb?: (temp: number, tint: number) => void;
+  onLiveHistogram?: (hist: LiveHistogram | null) => void;
   onPreviewStateChange?: (state: {
     key: string;
     loading: boolean;
@@ -384,6 +416,10 @@ export default function PhotoView(props: {
 
   let stage!: HTMLDivElement;
   let wrap!: HTMLDivElement;
+  let editCanvasRef: HTMLCanvasElement | undefined;
+  let engine: EditWebglEngine | null = null;
+  let histTimer: ReturnType<typeof setTimeout> | undefined;
+  const [splitPos, setSplitPos] = createSignal(0.5);
   const [size, setSize] = createSignal({ width: 1, height: 1 });
   const [zoom, setZoom] = createSignal(1);
   const [pan, setPan] = createSignal({ x: 0, y: 0 });
@@ -414,17 +450,22 @@ export default function PhotoView(props: {
   onCleanup(() => {
     disposed = true;
     clearTimers();
+    clearTimeout(histTimer);
+    engine?.dispose();
+    engine = null;
     previewController?.abort();
     fullController?.abort();
   });
   let drag: { x: number; y: number; px: number; py: number; crop: boolean } | undefined;
-  const effectivePreferRaw = () => !props.cropMode && !!props.preferRaw && props.asset.kind === 'raw';
+  const wantUncroppedBase = () => props.cropMode || !!props.editActive;
+  const effectivePreferRaw = () =>
+    !wantUncroppedBase() && !!props.preferRaw && props.asset.kind === 'raw';
   const requestKey = createMemo(() =>
-    imageRequestKey(props.asset, props.cropMode, effectivePreferRaw()),
+    imageRequestKey(props.asset, wantUncroppedBase(), effectivePreferRaw()),
   );
   // While p2560 decodes on a cold photo, an already decoded thumbnail can sit inside the exact
   // same locked-aspect-ratio `.photo-wrap` box instead of stretching edge-to-edge.
-  const placeholder = () => (props.cropMode ? undefined : decodedThumbnail(props.asset));
+  const placeholder = () => (wantUncroppedBase() ? undefined : decodedThumbnail(props.asset));
 
   const frameCacheKey = createMemo(() => viewerFrameKey(requestKey(), props.asset));
 
@@ -443,7 +484,7 @@ export default function PhotoView(props: {
           setDisplayed({
             requestKey: key,
             asset: assetSnap,
-            cropMode: props.cropMode,
+            cropMode: wantUncroppedBase(),
             data: warm.data,
             image: warm.image,
           });
@@ -628,13 +669,28 @@ export default function PhotoView(props: {
 
   const sourceDims = createMemo(() => {
     const frame = displayed();
+    let base: { width: number; height: number };
     if (showingCurrentFrame() && frame) {
-      return dimsFromPreview(frame.data, props.asset, props.cropMode);
+      base = dimsFromPreview(frame.data, props.asset, wantUncroppedBase());
+    } else if (holdingDisplayedFrame() && frame) {
+      base = dimsFromPreview(frame.data, frame.asset, frame.cropMode);
+    } else {
+      base = estimatedDimsFromAsset(props.asset, wantUncroppedBase());
     }
-    if (holdingDisplayedFrame() && frame) {
-      return dimsFromPreview(frame.data, frame.asset, frame.cropMode);
+    if (props.editActive && props.editRecipe) {
+      const rot = props.editRecipe.geometry.rotate_90;
+      const swapped = rot === 90 || rot === 270;
+      const orientW = swapped ? base.height : base.width;
+      const orientH = swapped ? base.width : base.height;
+      if (!props.cropMode && props.editRecipe.geometry.crop) {
+        return {
+          width: Math.max(1, Math.round(orientW * props.editRecipe.geometry.crop.width)),
+          height: Math.max(1, Math.round(orientH * props.editRecipe.geometry.crop.height)),
+        };
+      }
+      return { width: orientW, height: orientH };
     }
-    return estimatedDimsFromAsset(props.asset, props.cropMode);
+    return base;
   });
 
   const fitScale = createMemo(() => {
@@ -732,11 +788,66 @@ export default function PhotoView(props: {
   const activeImage = createMemo(() => {
     const key = requestKey();
     if (showingCurrentFrame()) {
-      if (!props.cropMode && fullLayer()?.key === key) return fullLayer()!.image;
+      if (!wantUncroppedBase() && fullLayer()?.key === key) return fullLayer()!.image;
       return displayed()?.image ?? null;
     }
     if (holdingDisplayedFrame()) return displayed()?.image ?? null;
     return null;
+  });
+
+  const useWebglCanvas = createMemo(
+    () => Boolean(props.editActive && showingCurrentFrame() && activeImage()),
+  );
+
+  // Upload decoded image to WebGL2 engine when active photo changes.
+  createEffect(() => {
+    const active = useWebglCanvas();
+    const img = activeImage();
+    if (!active || !img || !editCanvasRef) {
+      if (!props.editActive && engine) {
+        engine.dispose();
+        engine = null;
+      }
+      return;
+    }
+    if (!engine) {
+      engine = new EditWebglEngine(editCanvasRef);
+    }
+    engine.setImage(img);
+  });
+
+  // Re-render WebGL2 canvas at 60fps whenever recipe, view flags, or display size change.
+  createEffect(() => {
+    const active = useWebglCanvas();
+    const img = activeImage();
+    const recipe = props.editRecipe ?? defaultRecipe();
+    const dim = imageSize();
+    const cropPrev = props.cropMode;
+    const showOrig = Boolean(props.showBefore);
+    const split = props.splitBeforeAfter && !props.cropMode ? splitPos() : null;
+    const clip = Boolean(props.clippingEnabled);
+    const thresh = props.thresholdMode ?? 'none';
+    if (!active || !img || !editCanvasRef || !engine) return;
+    engine.render(
+      {
+        recipe,
+        cropPreviewMode: cropPrev,
+        showOriginal: showOrig,
+        splitPosition: split,
+        clippingWarning: clip,
+        thresholdMode: thresh,
+      },
+      dim.width,
+      dim.height,
+    );
+    if (props.onLiveHistogram) {
+      clearTimeout(histTimer);
+      histTimer = setTimeout(() => {
+        if (!disposed && engine) {
+          props.onLiveHistogram?.(engine.computeLiveHistogram());
+        }
+      }, 60);
+    }
   });
   function fit() {
     setZoom(1);
@@ -795,10 +906,21 @@ export default function PhotoView(props: {
   function pointerDown(event: PointerEvent) {
     if (event.button !== 0 || !showingCurrentFrame()) return;
     if ((event.target as HTMLElement).closest('button')) return;
-    if (props.cropMode) {
+    if (props.eyedropperActive && engine && wrap) {
       const p = point(event);
-      if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) return;
-      drag = { x: p.x, y: p.y, px: 0, py: 0, crop: true };
+      if (p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) {
+        const rgb = engine.sampleSourceRgb(p.x, p.y);
+        if (rgb) {
+          const { temp, tint } = wbFromSampledRgb(rgb[0], rgb[1], rgb[2]);
+          props.onSampleWb?.(temp, tint);
+        }
+      }
+      event.preventDefault();
+      return;
+    }
+    if (props.cropMode) {
+      // CropCanvas handles all 8-handle drags, pan, outside-rotate, and straighten lines directly.
+      return;
     } else drag = { x: event.clientX, y: event.clientY, px: pan().x, py: pan().y, crop: false };
     stage.setPointerCapture(event.pointerId);
     setDragging(true);
@@ -822,13 +944,30 @@ export default function PhotoView(props: {
     drag = undefined;
     setDragging(false);
   }
+  function beginSplitDrag(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = wrap.getBoundingClientRect();
+    const update = (clientX: number) => {
+      const next = Math.max(0.02, Math.min(0.98, (clientX - rect.left) / Math.max(1, rect.width)));
+      setSplitPos(next);
+    };
+    const onMove = (e: PointerEvent) => update(e.clientX);
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
   const hasStageFrame = () =>
     !previewError() && (showingCurrentFrame() || holdingDisplayedFrame() || useTargetPlaceholder());
 
   return (
     <div class="viewer">
       <div
-        class={`photo-stage ${props.cropMode ? 'cropping' : ''} ${dragging() ? 'dragging' : ''}`}
+        class={`photo-stage ${props.cropMode ? 'cropping' : ''} ${props.eyedropperActive ? 'eyedropper' : ''} ${dragging() ? 'dragging' : ''}`}
         ref={stage}
         onPointerDown={pointerDown}
         onPointerMove={pointerMove}
@@ -882,31 +1021,55 @@ export default function PhotoView(props: {
                 <img class="photo-placeholder" src={placeholder()!} alt="" aria-hidden="true" />
               }
             >
-              {activeImage()}
+              <Show when={useWebglCanvas()} fallback={activeImage()}>
+                <canvas
+                  ref={(el) => {
+                    editCanvasRef = el;
+                  }}
+                  class="main-photo edit-webgl-canvas"
+                  data-testid="edit-webgl-canvas"
+                  aria-label={props.asset.filename}
+                />
+              </Show>
             </Show>
             <ClippingOverlay
               image={showingCurrentFrame() ? activeImage() : null}
-              enabled={!!props.clippingEnabled && !props.cropMode && showingCurrentFrame()}
+              enabled={
+                !!props.clippingEnabled &&
+                !props.cropMode &&
+                !useWebglCanvas() &&
+                showingCurrentFrame()
+              }
             />
-            <Show when={props.cropMode && showingCurrentFrame()}>
+            <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode}>
               <div
-                class="crop-overlay editable"
-                style={{
-                  left: `${props.crop.x * 100}%`,
-                  top: `${props.crop.y * 100}%`,
-                  width: `${props.crop.width * 100}%`,
-                  height: `${props.crop.height * 100}%`,
-                }}
+                class="edit-split-handle"
+                style={{ left: `${splitPos() * 100}%` }}
+                data-testid="edit-split-handle"
+                title="拖动对比原图与编辑效果"
+                onPointerDown={beginSplitDrag}
               >
-                <i />
-                <i />
-                <i />
-                <i />
-                <span class="crop-corner top-left" />
-                <span class="crop-corner top-right" />
-                <span class="crop-corner bottom-left" />
-                <span class="crop-corner bottom-right" />
+                <span class="edit-split-badge left">原图</span>
+                <span class="edit-split-badge right">编辑后</span>
               </div>
+            </Show>
+            <Show when={props.showBefore && useWebglCanvas()}>
+              <div class="crop-angle-pill" data-testid="before-badge">
+                原图预览（松开 \ 返回）
+              </div>
+            </Show>
+            <Show when={props.cropMode && showingCurrentFrame()}>
+              <CropCanvas
+                crop={props.crop}
+                angle={props.editRecipe?.geometry.angle ?? 0}
+                imageAspect={sourceDims().width / Math.max(1, sourceDims().height)}
+                targetAspect={props.cropAspect ?? null}
+                overlay={props.cropOverlay ?? 'thirds'}
+                straightenActive={Boolean(props.straightenActive)}
+                onChangeCrop={props.setCrop}
+                onChangeAngle={(angle, nextCrop) => props.onChangeAngle?.(angle, nextCrop)}
+                onFinishStraighten={props.onFinishStraighten}
+              />
             </Show>
             <Show
               when={
@@ -1017,9 +1180,9 @@ export default function PhotoView(props: {
             <button
               class={props.preferRaw ? 'active' : ''}
               aria-pressed={!!props.preferRaw}
-              aria-keyshortcuts="R"
+              aria-keyshortcuts="Shift+R"
               onClick={props.onTogglePreferRaw}
-              title="切换相机内嵌预览与 RAW 传感器显影（R）"
+              title="切换相机内嵌预览与 RAW 传感器显影（Shift+R）"
             >
               {props.preferRaw ? 'RAW 显影' : '相机预览'}
             </button>

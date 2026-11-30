@@ -17,7 +17,7 @@ use quick_xml::{
     Reader, Writer,
 };
 
-use crate::Crop;
+use crate::{Crop, EditRecipe};
 
 /// Maximum `.xmp` packet size Nebulume will parse (2 MiB).
 pub const MAX_XMP_BYTES: u64 = 2 * 1024 * 1024;
@@ -37,6 +37,11 @@ pub struct SidecarData {
     /// `Some(Some(crop))` when `crs:HasCrop="True"` with axis-aligned bounds,
     /// `Some(None)` when `crs:HasCrop="False"`, `None` when absent or rotated.
     pub crop: Option<Option<Crop>>,
+    /// Parsed Lumen or Adobe Camera Raw (`crs:*`) non-destructive edit recipe.
+    pub edit: Option<EditRecipe>,
+    /// True when the sidecar contains advanced third-party `crs:*` edits (tone curves,
+    /// local masks, HSL, retouching) that Lumen preserves read-only.
+    pub has_external_advanced: bool,
     pub label: Option<String>,
     /// Normalized catalog color label (`none`, `red`, `yellow`, `green`, `blue`).
     pub color_label: Option<String>,
@@ -237,11 +242,21 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
     let mut dc_subjects: Vec<String> = Vec::new();
     let mut lr_subjects: Vec<String> = Vec::new();
 
+    // Camera Raw & Lumen non-destructive edit fields
+    let mut neb_edit_recipe: Option<EditRecipe> = None;
+    let mut crs_recipe = EditRecipe::default();
+    let mut saw_crs_edit = false;
+    let mut has_external_advanced = false;
+    let mut element_external_advanced = false;
+
     let mut tag_stack: Vec<String> = Vec::new();
 
     let mut apply_kv = |key: &str, val: &str| {
         let local = local_prop_name(key);
         let v = val.trim();
+        if local.0 == "crs" && is_external_advanced_crs_tag(local.1) {
+            has_external_advanced = true;
+        }
         match local {
             ("xmp" | "", "Rating") => {
                 if let Ok(n) = v.parse::<i32>() {
@@ -251,6 +266,14 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
             ("neb", "Flag") => {
                 if matches!(v, "none" | "pick" | "reject") {
                     neb_flag = Some(v.to_owned());
+                }
+            }
+            ("neb", "EditRecipe") => {
+                if let Ok(mut parsed) = serde_json::from_str::<EditRecipe>(v) {
+                    parsed.canonicalize();
+                    if parsed.validate().is_ok() {
+                        neb_edit_recipe = Some(parsed);
+                    }
                 }
             }
             ("xmpDM", "pick") => {
@@ -273,6 +296,185 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
             ("crs", "CropRight") => crop_right = v.parse::<f64>().ok(),
             ("crs", "CropBottom") => crop_bottom = v.parse::<f64>().ok(),
             ("crs", "CropAngle") => crop_angle = v.parse::<f64>().ok(),
+            ("crs", "WhiteBalance") => {
+                let mapped = match v.to_ascii_lowercase().as_str() {
+                    "as shot" | "as_shot" => Some("as_shot"),
+                    "auto" => Some("auto"),
+                    "custom" => Some("custom"),
+                    "daylight" => Some("daylight"),
+                    "cloudy" => Some("cloudy"),
+                    "shade" => Some("shade"),
+                    "tungsten" => Some("tungsten"),
+                    "fluorescent" => Some("fluorescent"),
+                    "flash" => Some("flash"),
+                    _ => None,
+                };
+                if let Some(mode) = mapped {
+                    crs_recipe.wb.mode = mode.to_owned();
+                    if mode != "as_shot" {
+                        saw_crs_edit = true;
+                    }
+                }
+            }
+            ("crs", "Temperature") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        if (1800.0..=25000.0).contains(&n) {
+                            crs_recipe.wb.temp = n.clamp(2000.0, 20000.0);
+                            if crs_recipe.wb.mode == "as_shot" {
+                                crs_recipe.wb.mode = "custom".to_owned();
+                            }
+                            saw_crs_edit = true;
+                        } else if (-100.0..=100.0).contains(&n) && n.abs() > 1e-4 {
+                            // Lightroom JPEG relative Temperature (-100..+100) maps around 5500K
+                            crs_recipe.wb.temp = (5500.0 + n * 35.0).clamp(2000.0, 20000.0);
+                            if crs_recipe.wb.mode == "as_shot" {
+                                crs_recipe.wb.mode = "custom".to_owned();
+                            }
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Tint") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.wb.tint = n.clamp(-150.0, 150.0);
+                        if n.abs() > 1e-4 {
+                            if crs_recipe.wb.mode == "as_shot" {
+                                crs_recipe.wb.mode = "custom".to_owned();
+                            }
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Exposure2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.tone.exposure = n.clamp(-5.0, 5.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Contrast2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.tone.contrast = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Highlights2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.tone.highlights = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Shadows2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.tone.shadows = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Whites2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.tone.whites = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Blacks2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.tone.blacks = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Vibrance") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.color.vibrance = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Saturation") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.color.saturation = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "LuminanceSmoothing") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.detail.luma = n.clamp(0.0, 100.0);
+                        if n > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "LuminanceNoiseReductionDetail") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.detail.detail = n.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "ColorNoiseReduction") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.detail.chroma = n.clamp(0.0, 100.0);
+                        if n > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "ColorNoiseReductionDetail") => {}
+            ("crs", "Sharpness") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.detail.sharpness = n.clamp(0.0, 100.0);
+                        if n > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "LensProfileEnable") if v == "1" || v.eq_ignore_ascii_case("true") => {
+                crs_recipe.optics.enabled = true;
+                saw_crs_edit = true;
+            }
+            ("crs", "AutoLateralCA") if v == "1" || v.eq_ignore_ascii_case("true") => {
+                crs_recipe.optics.tca_enabled = true;
+                saw_crs_edit = true;
+            }
             _ => {}
         }
     };
@@ -281,6 +483,10 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let (ns, prop) = local_prop_name(&name);
+                if ns == "crs" && is_external_advanced_crs_tag(prop) {
+                    element_external_advanced = true;
+                }
                 if is_rdf_description(&name) {
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref());
@@ -293,6 +499,10 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
             }
             Ok(Event::Empty(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let (ns, prop) = local_prop_name(&name);
+                if ns == "crs" && is_external_advanced_crs_tag(prop) {
+                    element_external_advanced = true;
+                }
                 if is_rdf_description(&name) {
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref());
@@ -389,31 +599,23 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
         }
     }
 
-    let angle_zero = crop_angle.is_none_or(|a| a.is_finite() && a.abs() < 1e-4);
-    let crop = match has_crop {
-        Some(false) => Some(None),
-        Some(true) if angle_zero => {
-            if let (Some(l), Some(t), Some(r), Some(b)) =
-                (crop_left, crop_top, crop_right, crop_bottom)
-            {
-                let candidate = Crop {
-                    x: l,
-                    y: t,
-                    width: r - l,
-                    height: b - t,
-                };
-                if candidate.validate().is_ok() {
-                    if (candidate.x).abs() < 1e-6
-                        && (candidate.y).abs() < 1e-6
-                        && (candidate.width - 1.0).abs() < 1e-6
-                        && (candidate.height - 1.0).abs() < 1e-6
-                    {
-                        Some(None)
-                    } else {
-                        Some(Some(candidate))
-                    }
+    let parsed_bounds = match (crop_left, crop_top, crop_right, crop_bottom) {
+        (Some(l), Some(t), Some(r), Some(b)) => {
+            let candidate = Crop {
+                x: l,
+                y: t,
+                width: r - l,
+                height: b - t,
+            };
+            if candidate.validate().is_ok() {
+                if (candidate.x).abs() < 1e-6
+                    && (candidate.y).abs() < 1e-6
+                    && (candidate.width - 1.0).abs() < 1e-6
+                    && (candidate.height - 1.0).abs() < 1e-6
+                {
+                    Some(None)
                 } else {
-                    None
+                    Some(Some(candidate))
                 }
             } else {
                 None
@@ -422,11 +624,47 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
         _ => None,
     };
 
+    let angle_zero = crop_angle.is_none_or(|a| a.is_finite() && a.abs() < 1e-4);
+    // Keep legacy `SidecarData::crop` strictly axis-aligned (None when rotated).
+    let crop = match has_crop {
+        Some(false) => Some(None),
+        Some(true) if angle_zero => parsed_bounds,
+        _ => None,
+    };
+
+    // Build `edit`: prefer lossless `neb:EditRecipe`, else synthesize from `crs:*` tags.
+    let edit = if let Some(mut r) = neb_edit_recipe {
+        r.canonicalize();
+        (!r.is_identity()).then_some(r)
+    } else {
+        if has_crop == Some(true) {
+            if let Some(Some(bounds)) = parsed_bounds {
+                crs_recipe.geometry.crop = Some(bounds);
+                saw_crs_edit = true;
+            }
+            if let Some(angle) = crop_angle.filter(|a| a.is_finite() && (-45.0..=45.0).contains(a))
+            {
+                if angle.abs() >= 1e-4 {
+                    crs_recipe.geometry.angle = angle;
+                    saw_crs_edit = true;
+                }
+            }
+        }
+        if saw_crs_edit {
+            crs_recipe.canonicalize();
+            (!crs_recipe.is_identity()).then_some(crs_recipe)
+        } else {
+            None
+        }
+    };
+
     Ok(SidecarData {
         path: PathBuf::new(),
         rating,
         flag,
         crop,
+        edit,
+        has_external_advanced: has_external_advanced || element_external_advanced,
         label,
         color_label,
         keywords,
@@ -454,6 +692,28 @@ pub fn prepare_sidecar_bytes(
     crop: Option<Crop>,
     keywords: Option<&[String]>,
 ) -> Result<Option<Vec<u8>>> {
+    prepare_sidecar_bytes_with_edit(
+        existing_xml,
+        rating,
+        flag,
+        color_label,
+        crop,
+        None,
+        keywords,
+    )
+}
+
+/// Validate and serialize updated or newly created `.xmp` bytes including non-destructive `EditRecipe`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_sidecar_bytes_with_edit(
+    existing_xml: Option<&str>,
+    rating: u8,
+    flag: &str,
+    color_label: Option<&str>,
+    crop: Option<Crop>,
+    edit: Option<&EditRecipe>,
+    keywords: Option<&[String]>,
+) -> Result<Option<Vec<u8>>> {
     ensure!(rating <= 5, "E_INVALID: Rating must be 0..=5");
     ensure!(
         matches!(flag, "none" | "pick" | "reject"),
@@ -469,6 +729,16 @@ pub fn prepare_sidecar_bytes(
     if let Some(c) = crop {
         c.validate()?;
     }
+    let normalized_edit = match edit {
+        Some(e) => {
+            let mut cloned = e.clone();
+            if cloned.geometry.crop.is_none() {
+                cloned.geometry.crop = crop;
+            }
+            cloned.into_non_identity()?
+        }
+        None => None,
+    };
 
     let cleaned_keywords: Option<Vec<String>> = keywords.map(|list| {
         let mut out = Vec::new();
@@ -489,6 +759,7 @@ pub fn prepare_sidecar_bytes(
         && flag == "none"
         && is_default_label
         && crop.is_none()
+        && normalized_edit.is_none()
         && is_empty_keywords
     {
         return Ok(None);
@@ -500,21 +771,23 @@ pub fn prepare_sidecar_bytes(
             original_xml.len() as u64 <= MAX_XMP_BYTES,
             "E_LIMIT: Existing XMP sidecar exceeds 2 MiB limit"
         );
-        merge_xmp_str_with_tags(
+        merge_xmp_str_with_edit(
             original_xml,
             rating,
             flag,
             normalized_label,
             crop,
+            normalized_edit.as_ref(),
             cleaned_keywords.as_deref(),
             &now,
         )?
     } else {
-        fresh_xmp_packet_with_tags(
+        fresh_xmp_packet_with_edit(
             rating,
             flag,
             normalized_label,
             crop,
+            normalized_edit.as_ref(),
             cleaned_keywords.as_deref(),
             &now,
         )
@@ -530,6 +803,20 @@ pub fn write_sidecar_for_image_with_tags(
     flag: &str,
     color_label: Option<&str>,
     crop: Option<Crop>,
+    keywords: Option<&[String]>,
+) -> Result<Option<PathBuf>> {
+    write_sidecar_for_image_with_edit(image_path, rating, flag, color_label, crop, None, keywords)
+}
+
+/// Atomically write or update `<stem>.xmp` including `EditRecipe` (`crs:*` + `neb:EditRecipe`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_sidecar_for_image_with_edit(
+    image_path: &Path,
+    rating: u8,
+    flag: &str,
+    color_label: Option<&str>,
+    crop: Option<Crop>,
+    edit: Option<&EditRecipe>,
     keywords: Option<&[String]>,
 ) -> Result<Option<PathBuf>> {
     let existing_path = find_sidecar_for_read(image_path);
@@ -550,12 +837,13 @@ pub fn write_sidecar_for_image_with_tags(
         None => None,
     };
 
-    let Some(xml_bytes) = prepare_sidecar_bytes(
+    let Some(xml_bytes) = prepare_sidecar_bytes_with_edit(
         existing_xml.as_deref(),
         rating,
         flag,
         color_label,
         crop,
+        edit,
         keywords,
     )?
     else {
@@ -593,7 +881,16 @@ pub fn merge_xmp_str(
     crop: Option<Crop>,
     metadata_date: &str,
 ) -> Result<Vec<u8>> {
-    merge_xmp_str_with_tags(original_xml, rating, flag, None, crop, None, metadata_date)
+    merge_xmp_str_with_edit(
+        original_xml,
+        rating,
+        flag,
+        None,
+        crop,
+        None,
+        None,
+        metadata_date,
+    )
 }
 
 pub fn merge_xmp_str_with_tags(
@@ -605,15 +902,43 @@ pub fn merge_xmp_str_with_tags(
     keywords: Option<&[String]>,
     metadata_date: &str,
 ) -> Result<Vec<u8>> {
-    // Check whether the existing file has a rotated crop (`crs:CropAngle != 0`) that we must not clobber
-    // when Nebulume's own crop is `None`.
-    let preserve_existing_crop = crop.is_none() && has_non_zero_crop_angle(original_xml);
+    merge_xmp_str_with_edit(
+        original_xml,
+        rating,
+        flag,
+        color_label,
+        crop,
+        None,
+        keywords,
+        metadata_date,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn merge_xmp_str_with_edit(
+    original_xml: &str,
+    rating: u8,
+    flag: &str,
+    color_label: Option<&str>,
+    crop: Option<Crop>,
+    edit: Option<&EditRecipe>,
+    keywords: Option<&[String]>,
+    metadata_date: &str,
+) -> Result<Vec<u8>> {
+    // Only overwrite Camera Raw basic develop tags when Lumen owns an active edit recipe
+    // or when resetting a recipe previously authored by Lumen (`neb:EditRecipe`).
+    // Third-party Lightroom edits are left completely untouched during rating/flag/crop-only saves.
+    let had_lumen_recipe = original_xml.contains("neb:EditRecipe");
+    let manage_edit = edit.is_some() || had_lumen_recipe;
+    let effective_crop = edit.and_then(|e| e.geometry.crop).or(crop);
+    let preserve_existing_crop =
+        effective_crop.is_none() && edit.is_none() && has_non_zero_crop_angle(original_xml);
     let manage_label = color_label.is_some();
     let manage_keywords = keywords.is_some();
     let keyword_list = keywords.unwrap_or(&[]);
 
     let mut reader = Reader::from_str(original_xml);
-    let mut writer = Writer::new(Vec::with_capacity(original_xml.len() + 512));
+    let mut writer = Writer::new(Vec::with_capacity(original_xml.len() + 768));
 
     let mut patched_description = false;
     let mut skip_depth: usize = 0;
@@ -645,6 +970,7 @@ pub fn merge_xmp_str_with_tags(
                     preserve_existing_crop,
                     manage_label,
                     manage_keywords,
+                    manage_edit,
                 ) {
                     skip_depth = 1;
                     continue;
@@ -655,7 +981,9 @@ pub fn merge_xmp_str_with_tags(
                         rating,
                         flag,
                         color_label,
-                        crop,
+                        effective_crop,
+                        edit,
+                        manage_edit,
                         !keyword_list.is_empty(),
                         metadata_date,
                         preserve_existing_crop,
@@ -682,6 +1010,7 @@ pub fn merge_xmp_str_with_tags(
                     preserve_existing_crop,
                     manage_label,
                     manage_keywords,
+                    manage_edit,
                 ) {
                     continue;
                 }
@@ -691,7 +1020,9 @@ pub fn merge_xmp_str_with_tags(
                         rating,
                         flag,
                         color_label,
-                        crop,
+                        effective_crop,
+                        edit,
+                        manage_edit,
                         !keyword_list.is_empty(),
                         metadata_date,
                         preserve_existing_crop,
@@ -724,7 +1055,9 @@ pub fn merge_xmp_str_with_tags(
                         rating,
                         flag,
                         color_label,
-                        crop,
+                        effective_crop,
+                        edit,
+                        manage_edit,
                         !keyword_list.is_empty(),
                         metadata_date,
                         true,
@@ -753,11 +1086,12 @@ pub fn merge_xmp_str_with_tags(
     }
 
     if !patched_description {
-        return Ok(fresh_xmp_packet_with_tags(
+        return Ok(fresh_xmp_packet_with_edit(
             rating,
             flag,
             color_label,
-            crop,
+            effective_crop,
+            edit,
             keywords,
             metadata_date,
         )
@@ -820,6 +1154,8 @@ fn rebuild_description_tag(
     flag: &str,
     color_label: Option<&str>,
     crop: Option<Crop>,
+    edit: Option<&EditRecipe>,
+    manage_edit: bool,
     need_keyword_ns: bool,
     metadata_date: &str,
     preserve_existing_crop: bool,
@@ -841,7 +1177,7 @@ fn rebuild_description_tag(
         if key == "crs:HasCrop" {
             had_has_crop = true;
         }
-        if is_managed_attr(&key, preserve_existing_crop, manage_label) {
+        if is_managed_attr(&key, preserve_existing_crop, manage_label, manage_edit) {
             continue;
         }
         let val = attr
@@ -850,15 +1186,18 @@ fn rebuild_description_tag(
         rebuilt.push_attribute((key.as_ref(), val.as_ref()));
     }
 
+    let has_angle = edit.is_some_and(|e| e.geometry.angle.abs() >= 1e-4);
     inject_managed_attributes(
         &mut rebuilt,
         rating,
         flag,
         color_label,
         crop,
+        edit,
+        manage_edit,
         need_keyword_ns,
         metadata_date,
-        !preserve_existing_crop && (crop.is_some() || had_has_crop),
+        !preserve_existing_crop && (crop.is_some() || has_angle || had_has_crop),
         declared_xmp,
         declared_dm,
         declared_crs,
@@ -876,6 +1215,8 @@ fn inject_managed_attributes(
     flag: &str,
     color_label: Option<&str>,
     crop: Option<Crop>,
+    edit: Option<&EditRecipe>,
+    manage_edit: bool,
     need_keyword_ns: bool,
     metadata_date: &str,
     write_crop_attrs: bool,
@@ -886,6 +1227,7 @@ fn inject_managed_attributes(
     declared_lr: &mut bool,
     declared_neb: &mut bool,
 ) {
+    let need_crs = write_crop_attrs || edit.is_some();
     if !*declared_xmp {
         tag.push_attribute(("xmlns:xmp", NS_XMP));
         *declared_xmp = true;
@@ -894,7 +1236,7 @@ fn inject_managed_attributes(
         tag.push_attribute(("xmlns:xmpDM", NS_XMP_DM));
         *declared_dm = true;
     }
-    if write_crop_attrs && !*declared_crs {
+    if need_crs && !*declared_crs {
         tag.push_attribute(("xmlns:crs", NS_CRS));
         *declared_crs = true;
     }
@@ -932,29 +1274,150 @@ fn inject_managed_attributes(
         tag.push_attribute(("xmp:Label", label_val));
     }
 
+    let angle = edit.map(|e| e.geometry.angle).unwrap_or(0.0);
     if write_crop_attrs {
-        if let Some(c) = crop {
+        if crop.is_some() || angle.abs() >= 1e-4 {
+            let c = crop.unwrap_or(Crop {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            });
             let left = format!("{:.6}", c.x);
             let top = format!("{:.6}", c.y);
             let right = format!("{:.6}", (c.x + c.width).min(1.0));
             let bottom = format!("{:.6}", (c.y + c.height).min(1.0));
+            let angle_str = if angle.abs() < 1e-4 {
+                "0".to_owned()
+            } else {
+                format!("{angle:.3}")
+            };
             tag.push_attribute(("crs:HasCrop", "True"));
             tag.push_attribute(("crs:CropLeft", left.as_str()));
             tag.push_attribute(("crs:CropTop", top.as_str()));
             tag.push_attribute(("crs:CropRight", right.as_str()));
             tag.push_attribute(("crs:CropBottom", bottom.as_str()));
-            tag.push_attribute(("crs:CropAngle", "0"));
+            tag.push_attribute(("crs:CropAngle", angle_str.as_str()));
         } else {
             tag.push_attribute(("crs:HasCrop", "False"));
         }
     }
+
+    if manage_edit {
+        if let Some(recipe) = edit {
+            tag.push_attribute(("crs:HasSettings", "True"));
+            if !recipe.wb.is_identity() {
+                let wb_label = match recipe.wb.mode.as_str() {
+                    "auto" => "Auto",
+                    "daylight" => "Daylight",
+                    "cloudy" => "Cloudy",
+                    "shade" => "Shade",
+                    "tungsten" => "Tungsten",
+                    "fluorescent" => "Fluorescent",
+                    "flash" => "Flash",
+                    "custom" => "Custom",
+                    _ => "As Shot",
+                };
+                tag.push_attribute(("crs:WhiteBalance", wb_label));
+                let temp = format!("{}", recipe.wb.temp.round() as i64);
+                let tint = format_signed_int(recipe.wb.tint.round() as i64);
+                tag.push_attribute(("crs:Temperature", temp.as_str()));
+                tag.push_attribute(("crs:Tint", tint.as_str()));
+            }
+            if recipe.tone.exposure.abs() >= 1e-4 {
+                let s = format!("{:+.2}", recipe.tone.exposure);
+                tag.push_attribute(("crs:Exposure2012", s.as_str()));
+            }
+            if recipe.tone.contrast.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.tone.contrast.round() as i64);
+                tag.push_attribute(("crs:Contrast2012", s.as_str()));
+            }
+            if recipe.tone.highlights.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.tone.highlights.round() as i64);
+                tag.push_attribute(("crs:Highlights2012", s.as_str()));
+            }
+            if recipe.tone.shadows.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.tone.shadows.round() as i64);
+                tag.push_attribute(("crs:Shadows2012", s.as_str()));
+            }
+            if recipe.tone.whites.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.tone.whites.round() as i64);
+                tag.push_attribute(("crs:Whites2012", s.as_str()));
+            }
+            if recipe.tone.blacks.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.tone.blacks.round() as i64);
+                tag.push_attribute(("crs:Blacks2012", s.as_str()));
+            }
+            if recipe.color.vibrance.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.color.vibrance.round() as i64);
+                tag.push_attribute(("crs:Vibrance", s.as_str()));
+            }
+            if recipe.color.saturation.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.color.saturation.round() as i64);
+                tag.push_attribute(("crs:Saturation", s.as_str()));
+            }
+            if recipe.detail.luma >= 1e-4 {
+                let s = format!("{}", recipe.detail.luma.round() as i64);
+                let d = format!("{}", recipe.detail.detail.round() as i64);
+                tag.push_attribute(("crs:LuminanceSmoothing", s.as_str()));
+                tag.push_attribute(("crs:LuminanceNoiseReductionDetail", d.as_str()));
+            }
+            if recipe.detail.chroma >= 1e-4 {
+                let s = format!("{}", recipe.detail.chroma.round() as i64);
+                tag.push_attribute(("crs:ColorNoiseReduction", s.as_str()));
+                tag.push_attribute(("crs:ColorNoiseReductionDetail", "50"));
+            }
+            if recipe.detail.sharpness >= 1e-4 {
+                let s = format!("{}", recipe.detail.sharpness.round() as i64);
+                tag.push_attribute(("crs:Sharpness", s.as_str()));
+            }
+            if recipe.optics.enabled {
+                tag.push_attribute(("crs:LensProfileEnable", "1"));
+            }
+            if recipe.optics.tca_enabled {
+                tag.push_attribute(("crs:AutoLateralCA", "1"));
+            }
+            if let Ok(encoded) = serde_json::to_string(recipe) {
+                tag.push_attribute(("neb:EditRecipe", encoded.as_str()));
+            }
+        }
+    }
 }
 
+fn format_signed_int(v: i64) -> String {
+    if v > 0 {
+        format!("+{v}")
+    } else {
+        v.to_string()
+    }
+}
+
+#[cfg(test)]
 fn fresh_xmp_packet_with_tags(
     rating: u8,
     flag: &str,
     color_label: Option<&str>,
     crop: Option<Crop>,
+    keywords: Option<&[String]>,
+    metadata_date: &str,
+) -> String {
+    fresh_xmp_packet_with_edit(
+        rating,
+        flag,
+        color_label,
+        crop,
+        None,
+        keywords,
+        metadata_date,
+    )
+}
+
+fn fresh_xmp_packet_with_edit(
+    rating: u8,
+    flag: &str,
+    color_label: Option<&str>,
+    crop: Option<Crop>,
+    edit: Option<&EditRecipe>,
     keywords: Option<&[String]>,
     metadata_date: &str,
 ) -> String {
@@ -965,12 +1428,13 @@ fn fresh_xmp_packet_with_tags(
  </rdf:RDF>\n\
 </x:xmpmeta>\n\
 <?xpacket end=\"w\"?>\n";
-    merge_xmp_str_with_tags(
+    merge_xmp_str_with_edit(
         base,
         rating,
         flag,
         color_label,
         crop,
+        edit,
         keywords,
         metadata_date,
     )
@@ -1040,7 +1504,32 @@ fn local_prop_name(name: &str) -> (&str, &str) {
     }
 }
 
-fn is_managed_attr(key: &str, preserve_existing_crop: bool, manage_label: bool) -> bool {
+fn is_external_advanced_crs_tag(prop: &str) -> bool {
+    matches!(
+        prop,
+        "ToneCurvePV2012"
+            | "ToneCurvePV2012Red"
+            | "ToneCurvePV2012Green"
+            | "ToneCurvePV2012Blue"
+            | "MaskGroupBasedCorrections"
+            | "RetouchAreas"
+            | "PaintBasedCorrections"
+            | "CircularGradientBasedCorrections"
+            | "GradientBasedCorrections"
+            | "Look"
+    ) || prop.starts_with("HueAdjustment")
+        || prop.starts_with("SaturationAdjustment")
+        || prop.starts_with("LuminanceAdjustment")
+        || prop.starts_with("SplitToning")
+        || prop.starts_with("ColorGrade")
+}
+
+fn is_managed_attr(
+    key: &str,
+    preserve_existing_crop: bool,
+    manage_label: bool,
+    manage_edit: bool,
+) -> bool {
     if matches!(
         key,
         "xmp:Rating" | "xmp:MetadataDate" | "xmpDM:pick" | "neb:Flag"
@@ -1063,6 +1552,33 @@ fn is_managed_attr(key: &str, preserve_existing_crop: bool, manage_label: bool) 
     {
         return true;
     }
+    if manage_edit
+        && matches!(
+            key,
+            "neb:EditRecipe"
+                | "crs:HasSettings"
+                | "crs:WhiteBalance"
+                | "crs:Temperature"
+                | "crs:Tint"
+                | "crs:Exposure2012"
+                | "crs:Contrast2012"
+                | "crs:Highlights2012"
+                | "crs:Shadows2012"
+                | "crs:Whites2012"
+                | "crs:Blacks2012"
+                | "crs:Vibrance"
+                | "crs:Saturation"
+                | "crs:LuminanceSmoothing"
+                | "crs:LuminanceNoiseReductionDetail"
+                | "crs:ColorNoiseReduction"
+                | "crs:ColorNoiseReductionDetail"
+                | "crs:Sharpness"
+                | "crs:LensProfileEnable"
+                | "crs:AutoLateralCA"
+        )
+    {
+        return true;
+    }
     false
 }
 
@@ -1071,8 +1587,9 @@ fn is_managed_child_element(
     preserve_existing_crop: bool,
     manage_label: bool,
     manage_keywords: bool,
+    manage_edit: bool,
 ) -> bool {
-    if is_managed_attr(name, preserve_existing_crop, manage_label) {
+    if is_managed_attr(name, preserve_existing_crop, manage_label, manage_edit) {
         return true;
     }
     if manage_keywords
@@ -1222,5 +1739,89 @@ mod tests {
         assert!(merged.contains(r#"crs:CropAngle="4.25""#));
         assert!(merged.contains(r#"crs:CropLeft="0.1""#));
         assert!(merged.contains(r#"xmp:Rating="4""#));
+    }
+
+    #[test]
+    fn roundtrips_edit_recipe_to_crs_and_preserves_lightroom_advanced_tags() {
+        let lr_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:Exposure2012="+0.50"
+    crs:Shadows2012="+30"
+    crs:ColorNoiseReduction="25">
+   <crs:ToneCurvePV2012>
+    <rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq>
+   </crs:ToneCurvePV2012>
+   <crs:MaskGroupBasedCorrections>
+    <rdf:Seq><rdf:li>Mask1</rdf:li></rdf:Seq>
+   </crs:MaskGroupBasedCorrections>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+
+        let parsed_lr = parse_xmp_str(lr_xmp).unwrap();
+        assert!(parsed_lr.has_external_advanced);
+        let imported = parsed_lr.edit.expect("parsed crs edit");
+        assert!((imported.tone.exposure - 0.5).abs() < 1e-4);
+        assert!((imported.tone.shadows - 30.0).abs() < 1e-4);
+        assert!((imported.detail.chroma - 25.0).abs() < 1e-4);
+
+        let mut recipe = EditRecipe::default();
+        recipe.geometry.angle = -2.25;
+        recipe.geometry.rotate_90 = 90;
+        recipe.geometry.crop = Some(Crop {
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.8,
+        });
+        recipe.wb.mode = "custom".into();
+        recipe.wb.temp = 6200.0;
+        recipe.wb.tint = 8.0;
+        recipe.tone.exposure = 0.75;
+        recipe.tone.highlights = -40.0;
+        recipe.color.vibrance = 22.0;
+        recipe.detail.luma = 18.0;
+        recipe.optics.enabled = true;
+        recipe.optics.tca_enabled = true;
+
+        let merged = String::from_utf8(
+            merge_xmp_str_with_edit(
+                lr_xmp,
+                5,
+                "pick",
+                Some("blue"),
+                recipe.geometry.crop,
+                Some(&recipe),
+                None,
+                "2026-11-30T12:00:00Z",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(merged.contains(r#"crs:Exposure2012="+0.75""#));
+        assert!(merged.contains(r#"crs:Highlights2012="-40""#));
+        assert!(merged.contains(r#"crs:Temperature="6200""#));
+        assert!(merged.contains(r#"crs:Tint="+8""#));
+        assert!(merged.contains(r#"crs:CropAngle="-2.250""#));
+        assert!(merged.contains(r#"crs:LuminanceSmoothing="18""#));
+        assert!(merged.contains(r#"crs:LensProfileEnable="1""#));
+        assert!(merged.contains(r#"crs:AutoLateralCA="1""#));
+        assert!(merged.contains("neb:EditRecipe="));
+        // Advanced LR elements must remain intact!
+        assert!(merged.contains("<crs:ToneCurvePV2012>"));
+        assert!(merged.contains("<crs:MaskGroupBasedCorrections>"));
+
+        let reparsed = parse_xmp_str(&merged).unwrap();
+        assert!(reparsed.has_external_advanced);
+        let back = reparsed.edit.expect("lossless neb:EditRecipe roundtrip");
+        assert_eq!(back.geometry.rotate_90, 90);
+        assert!((back.geometry.angle - (-2.25)).abs() < 1e-4);
+        assert!((back.tone.exposure - 0.75).abs() < 1e-4);
+        assert!((back.color.vibrance - 22.0).abs() < 1e-4);
     }
 }

@@ -1,0 +1,619 @@
+import type { Crop } from '../model';
+import type { EditRecipe } from './recipe';
+
+export type ThresholdMode = 'none' | 'whites' | 'blacks';
+
+export interface RenderParams {
+  recipe: EditRecipe;
+  /** When true, shows the full frame (for CropCanvas) instead of cropping into `geometry.crop`. */
+  cropPreviewMode: boolean;
+  /** True while holding `\` for instant Before comparison. */
+  showOriginal: boolean;
+  /** Optional split position (`0..1`) for side-by-side Before | After wipe. Null disables split. */
+  splitPosition: number | null;
+  /** `J` clipping zebra highlight/shadow warning overlay. */
+  clippingWarning: boolean;
+  /** `Alt`-drag threshold mask for Whites / Blacks sliders. */
+  thresholdMode: ThresholdMode;
+}
+
+export interface LiveHistogram {
+  red: number[];
+  green: number[];
+  blue: number[];
+  luma: number[];
+  shadowClipped: boolean;
+  highlightClipped: boolean;
+}
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+const vec2 POS[4] = vec2[4](
+  vec2(-1.0, -1.0),
+  vec2( 1.0, -1.0),
+  vec2(-1.0,  1.0),
+  vec2( 1.0,  1.0)
+);
+out vec2 vUv;
+void main() {
+  vec2 p = POS[gl_VertexID];
+  vUv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+
+uniform sampler2D uTex;
+uniform vec2 uTexSize;
+uniform vec4 uCrop;        // x, y, w, h
+uniform float uAngleRad;
+uniform int uRotate90;
+uniform vec2 uFlip;        // flipH, flipV
+uniform int uCropPreview;
+uniform int uShowOriginal;
+uniform float uSplitX;     // < 0 disables split
+uniform int uClipping;
+uniform int uThreshold;    // 0 none, 1 whites, 2 blacks
+
+uniform float uDistortion;
+uniform float uVignetting;
+uniform int uTca;
+
+uniform vec3 uWbGain;
+uniform float uExposure;
+uniform float uContrast;
+uniform float uHighlights;
+uniform float uShadows;
+uniform float uWhites;
+uniform float uBlacks;
+uniform float uVibrance;
+uniform float uSaturation;
+uniform float uChromaNr;
+uniform float uLumaNr;
+uniform float uSharpness;
+uniform float uSharpMask;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float srgbToLin1(float u) {
+  return u <= 0.04045 ? u / 12.92 : pow((u + 0.055) / 1.055, 2.4);
+}
+vec3 srgbToLin(vec3 c) {
+  return vec3(srgbToLin1(c.r), srgbToLin1(c.g), srgbToLin1(c.b));
+}
+float linToSrgb1(float l) {
+  float c = clamp(l, 0.0, 1.0);
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+vec3 linToSrgb(vec3 c) {
+  return vec3(linToSrgb1(c.r), linToSrgb1(c.g), linToSrgb1(c.b));
+}
+float luma709(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+vec3 softRolloff(vec3 c) {
+  vec3 pos = max(c, vec3(0.0));
+  vec3 x = max(pos - vec3(0.92), vec3(0.0));
+  vec3 shoulder = vec3(0.92) + vec3(0.08) * (x / (x + vec3(0.08)));
+  return mix(pos, shoulder, step(vec3(0.92), pos));
+}
+vec3 linToOklab(vec3 c) {
+  float l = 0.41222147 * c.r + 0.53633254 * c.g + 0.05144599 * c.b;
+  float m = 0.21190350 * c.r + 0.68069955 * c.g + 0.10739696 * c.b;
+  float s = 0.08830246 * c.r + 0.28171884 * c.g + 0.62997870 * c.b;
+  float l_ = pow(max(l, 0.0), 1.0 / 3.0);
+  float m_ = pow(max(m, 0.0), 1.0 / 3.0);
+  float s_ = pow(max(s, 0.0), 1.0 / 3.0);
+  return vec3(
+    0.21045426 * l_ + 0.79361779 * m_ - 0.00407205 * s_,
+    1.97799850 * l_ - 2.42859221 * m_ + 0.45059371 * s_,
+    0.02590404 * l_ + 0.78277177 * m_ - 0.80867577 * s_
+  );
+}
+vec3 oklabToLin(vec3 lab) {
+  float l_ = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z;
+  float m_ = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z;
+  float s_ = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z;
+  float l3 = l_ * l_ * l_;
+  float m3 = m_ * m_ * m_;
+  float s3 = s_ * s_ * s_;
+  return max(vec3(
+    4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3,
+   -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
+   -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
+  ), vec3(0.0));
+}
+
+vec2 mapToSourceUv(vec2 uv) {
+  bool swapped = (uRotate90 == 90 || uRotate90 == 270);
+  float orientAspect = swapped ? (uTexSize.y / max(uTexSize.x, 1.0)) : (uTexSize.x / max(uTexSize.y, 1.0));
+  vec2 p = (uCropPreview == 1) ? uv : (uCrop.xy + uv * uCrop.zw);
+
+  if (abs(uAngleRad) > 0.0001) {
+    float ca = cos(-uAngleRad);
+    float sa = sin(-uAngleRad);
+    vec2 d = vec2((p.x - 0.5) * orientAspect, p.y - 0.5);
+    vec2 r = vec2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+    p = vec2(r.x / orientAspect + 0.5, r.y + 0.5);
+  }
+  if (uFlip.x > 0.5) p.x = 1.0 - p.x;
+  if (uFlip.y > 0.5) p.y = 1.0 - p.y;
+
+  vec2 s = p;
+  if (uRotate90 == 90) s = vec2(p.y, 1.0 - p.x);
+  else if (uRotate90 == 180) s = vec2(1.0 - p.x, 1.0 - p.y);
+  else if (uRotate90 == 270) s = vec2(1.0 - p.y, p.x);
+
+  if (abs(uDistortion) > 0.0001) {
+    vec2 dc = s - 0.5;
+    float r2 = dot(dc, dc);
+    s = 0.5 + dc * (1.0 + uDistortion * 0.22 * r2 * 4.0);
+  }
+  return s;
+}
+
+vec3 sampleLinear(vec2 uv) {
+  if (uTca == 1) {
+    vec2 dc = uv - 0.5;
+    float r2 = dot(dc, dc);
+    float r = srgbToLin1(texture(uTex, 0.5 + dc * (1.0 + 0.0008 * r2 * 4.0)).r);
+    float g = srgbToLin1(texture(uTex, uv).g);
+    float b = srgbToLin1(texture(uTex, 0.5 + dc * (1.0 - 0.0008 * r2 * 4.0)).b);
+    return vec3(r, g, b);
+  }
+  return srgbToLin(texture(uTex, uv).rgb);
+}
+
+void main() {
+  bool isBefore = (uShowOriginal == 1) || (uSplitX >= 0.0 && vUv.x < uSplitX);
+  if (isBefore) {
+    vec2 uv0 = vUv;
+    vec3 orig = texture(uTex, uv0).rgb;
+    if (uSplitX >= 0.0 && abs(vUv.x - uSplitX) < 0.0018) {
+      fragColor = vec4(1.0, 1.0, 1.0, 0.9);
+      return;
+    }
+    fragColor = vec4(orig, 1.0);
+    return;
+  }
+
+  vec2 suv = mapToSourceUv(vUv);
+  if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+    fragColor = vec4(0.106, 0.106, 0.106, 1.0);
+    return;
+  }
+
+  vec3 c = sampleLinear(suv);
+  vec2 texel = 1.0 / max(uTexSize, vec2(1.0));
+
+  // Lightweight GPU preview of chroma / luma denoise
+  if (uChromaNr > 0.001 || uLumaNr > 0.001) {
+    vec3 n1 = sampleLinear(suv + vec2(texel.x * 2.0, 0.0));
+    vec3 n2 = sampleLinear(suv - vec2(texel.x * 2.0, 0.0));
+    vec3 n3 = sampleLinear(suv + vec2(0.0, texel.y * 2.0));
+    vec3 n4 = sampleLinear(suv - vec2(0.0, texel.y * 2.0));
+    float yc = luma709(c);
+    float w1 = exp(-pow(luma709(n1) - yc, 2.0) / 0.008);
+    float w2 = exp(-pow(luma709(n2) - yc, 2.0) / 0.008);
+    float w3 = exp(-pow(luma709(n3) - yc, 2.0) / 0.008);
+    float w4 = exp(-pow(luma709(n4) - yc, 2.0) / 0.008);
+    vec3 avg = (c + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / (1.0 + w1 + w2 + w3 + w4);
+    if (uChromaNr > 0.001) {
+      float ya = luma709(avg);
+      vec3 chromaSmooth = max(vec3(yc) + (avg - vec3(ya)), vec3(0.0));
+      c = mix(c, chromaSmooth, uChromaNr * 0.75);
+    }
+    if (uLumaNr > 0.001) {
+      c = mix(c, avg, uLumaNr * 0.55);
+    }
+  }
+
+  // Vignetting gain
+  if (abs(uVignetting) > 0.0001) {
+    vec2 dc = suv - 0.5;
+    float r2 = dot(dc, dc);
+    c *= max(0.05, 1.0 + uVignetting * 0.85 * r2 * 2.0);
+  }
+
+  // White balance + exposure
+  c *= uWbGain * pow(2.0, uExposure);
+
+  // Highlights / Shadows using wide 5-tap perceptual mask
+  if (abs(uHighlights) > 0.001 || abs(uShadows) > 0.001) {
+    vec2 wide = texel * 12.0;
+    float m0 = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
+    float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m3 = pow(clamp(luma709(sampleLinear(suv + vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m4 = pow(clamp(luma709(sampleLinear(suv - vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
+    float shW = pow(1.0 - smoothstep(0.04, 0.58, m), 1.5);
+    float hlW = pow(smoothstep(0.38, 0.96, m), 1.4);
+    float ev = uShadows * 1.45 * shW + uHighlights * 1.35 * hlW;
+    c *= pow(2.0, ev);
+  }
+
+  // Whites / Blacks / Contrast in perceptual domain
+  if (abs(uWhites) > 0.001 || abs(uBlacks) > 0.001 || abs(uContrast) > 0.001) {
+    float yLin = max(luma709(c), 0.000001);
+    float p = pow(yLin, 0.45);
+    if (abs(uBlacks) > 0.001) {
+      float wb = pow(1.0 - smoothstep(0.0, 0.45, p), 1.4);
+      p = max(0.0, p + uBlacks * 0.14 * wb);
+    }
+    if (abs(uWhites) > 0.001) {
+      float ww = pow(smoothstep(0.42, 1.0, p), 1.2);
+      p = max(0.0, p + uWhites * 0.18 * ww);
+    }
+    if (abs(uContrast) > 0.001) {
+      float pivot = 0.46;
+      float slope = 1.0 + uContrast * 0.65;
+      float delta = p - pivot;
+      float sW = 1.0 - pow(min(abs(delta) * 1.35, 0.85), 2.0);
+      p = max(0.0, pivot + delta * (1.0 + (slope - 1.0) * sW));
+    }
+    float yNew = pow(p, 1.0 / 0.45);
+    c *= clamp(yNew / yLin, 0.0, 12.0);
+  }
+
+  // OKLab Vibrance (skin-protected) + Saturation
+  if (abs(uVibrance) > 0.001 || abs(uSaturation) > 0.001) {
+    vec3 lab = linToOklab(c);
+    float chroma = length(lab.yz);
+    float hue = atan(lab.z, lab.y);
+    float skinW = (1.0 - smoothstep(0.0, 0.48, abs(hue - 0.88)))
+      * smoothstep(0.02, 0.06, chroma)
+      * (1.0 - smoothstep(0.14, 0.24, chroma));
+    float vibTerm = uVibrance >= 0.0
+      ? uVibrance * (1.0 - smoothstep(0.04, 0.22, chroma)) * (1.0 - 0.55 * skinW)
+      : uVibrance * (1.0 - 0.35 * skinW);
+    float scale = clamp((1.0 + uSaturation) * (1.0 + vibTerm * 0.72), 0.0, 2.8);
+    c = oklabToLin(vec3(lab.x, lab.y * scale, lab.z * scale));
+  }
+
+  // Edge-masked sharpness
+  if (uSharpness > 0.001) {
+    float yc = luma709(c);
+    float blur = (
+      luma709(sampleLinear(suv + vec2(texel.x, 0.0))) +
+      luma709(sampleLinear(suv - vec2(texel.x, 0.0))) +
+      luma709(sampleLinear(suv + vec2(0.0, texel.y))) +
+      luma709(sampleLinear(suv - vec2(0.0, texel.y)))
+    ) * 0.25 * pow(2.0, uExposure);
+    float hp = yc - blur;
+    float edgeW = uSharpMask > 0.0001 ? smoothstep(uSharpMask * 0.5, uSharpMask * 2.0, abs(hp)) : 1.0;
+    c = max(vec3(0.0), c + vec3(hp * uSharpness * 0.85 * edgeW));
+  }
+
+  vec3 srgb = linToSrgb(softRolloff(c));
+
+  // Alt-drag Whites / Blacks threshold mask
+  if (uThreshold == 1) {
+    vec3 over = step(vec3(0.985), srgb);
+    fragColor = vec4(over, 1.0);
+    return;
+  }
+  if (uThreshold == 2) {
+    vec3 under = vec3(1.0) - step(vec3(0.015), srgb);
+    fragColor = vec4(vec3(1.0) - under, 1.0);
+    return;
+  }
+
+  // J clipping zebra
+  if (uClipping == 1) {
+    if (srgb.r >= 0.992 || srgb.g >= 0.992 || srgb.b >= 0.992) {
+      fragColor = vec4(0.93, 0.30, 0.26, 1.0);
+      return;
+    }
+    if (srgb.r <= 0.008 && srgb.g <= 0.008 && srgb.b <= 0.008) {
+      fragColor = vec4(0.24, 0.49, 0.95, 1.0);
+      return;
+    }
+  }
+
+  fragColor = vec4(srgb, 1.0);
+}
+`;
+
+export function computeWbLinearGains(recipe: EditRecipe): [number, number, number] {
+  const { mode, temp, tint } = recipe.wb;
+  if (mode === 'as_shot' && Math.abs(temp - 5500) < 1e-3 && Math.abs(tint) < 1e-3) {
+    return [1, 1, 1];
+  }
+  const t = Math.max(2000, Math.min(20000, temp));
+  const ti = Math.max(-150, Math.min(150, tint));
+  const miredRef = 1_000_000 / 5500;
+  const miredCur = 1_000_000 / t;
+  const warm = Math.max(-1.35, Math.min(1.35, (miredRef - miredCur) / 140));
+  const tintNorm = Math.max(-1, Math.min(1, ti / 150));
+  const r = Math.pow(2, warm * 0.52 + tintNorm * 0.22);
+  const g = Math.pow(2, -tintNorm * 0.34);
+  const b = Math.pow(2, -warm * 0.58 + tintNorm * 0.22);
+  const norm = Math.max(1e-4, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+  return [r / norm, g / norm, b / norm];
+}
+
+export class EditWebglEngine {
+  private canvas: HTMLCanvasElement;
+  private gl: WebGL2RenderingContext | null = null;
+  private program: WebGLProgram | null = null;
+  private texture: WebGLTexture | null = null;
+  private vao: WebGLVertexArrayObject | null = null;
+  private uniforms: Record<string, WebGLUniformLocation | null> = {};
+  private sourceImage: HTMLImageElement | null = null;
+  private texWidth = 1;
+  private texHeight = 1;
+  private sampleCanvas: HTMLCanvasElement;
+  private sampleCtx: CanvasRenderingContext2D | null;
+  private histCanvas: HTMLCanvasElement;
+  private histCtx: CanvasRenderingContext2D | null;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    this.sampleCanvas = document.createElement('canvas');
+    this.sampleCtx = this.sampleCanvas.getContext('2d', { willReadFrequently: true });
+    this.histCanvas = document.createElement('canvas');
+    this.histCanvas.width = 160;
+    this.histCanvas.height = 120;
+    this.histCtx = this.histCanvas.getContext('2d', { willReadFrequently: true });
+    this.initWebgl();
+  }
+
+  private initWebgl(): void {
+    try {
+      const gl = this.canvas.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
+      });
+      if (!gl) return;
+      const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+      const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+      if (!vs || !fs) return;
+      const prog = gl.createProgram();
+      if (!prog) return;
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog);
+        return;
+      }
+      this.gl = gl;
+      this.program = prog;
+      this.vao = gl.createVertexArray();
+      const names = [
+        'uTex', 'uTexSize', 'uCrop', 'uAngleRad', 'uRotate90', 'uFlip',
+        'uCropPreview', 'uShowOriginal', 'uSplitX', 'uClipping', 'uThreshold',
+        'uDistortion', 'uVignetting', 'uTca', 'uWbGain', 'uExposure',
+        'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks',
+        'uVibrance', 'uSaturation', 'uChromaNr', 'uLumaNr', 'uSharpness', 'uSharpMask',
+      ];
+      for (const n of names) {
+        this.uniforms[n] = gl.getUniformLocation(prog, n);
+      }
+    } catch {
+      this.gl = null;
+    }
+  }
+
+  public isWebglActive(): boolean {
+    return this.gl !== null && this.program !== null;
+  }
+
+  public setImage(image: HTMLImageElement): void {
+    this.sourceImage = image;
+    this.texWidth = Math.max(1, image.naturalWidth || image.width || 1);
+    this.texHeight = Math.max(1, image.naturalHeight || image.height || 1);
+
+    // Populate small sampling canvas for W eyedropper
+    const sMax = 512;
+    const scale = Math.min(1, sMax / Math.max(this.texWidth, this.texHeight));
+    this.sampleCanvas.width = Math.max(1, Math.round(this.texWidth * scale));
+    this.sampleCanvas.height = Math.max(1, Math.round(this.texHeight * scale));
+    this.sampleCtx?.drawImage(image, 0, 0, this.sampleCanvas.width, this.sampleCanvas.height);
+
+    const gl = this.gl;
+    if (!gl) return;
+    if (!this.texture) {
+      this.texture = gl.createTexture();
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+  }
+
+  /** Samples a 5x5 average sRGB triplet from the unedited base image for WB eyedropper. */
+  public sampleSourceRgb(normX: number, normY: number): [number, number, number] | null {
+    if (!this.sampleCtx || !this.sourceImage) return null;
+    const w = this.sampleCanvas.width;
+    const h = this.sampleCanvas.height;
+    const cx = Math.max(0, Math.min(w - 1, Math.round(normX * w)));
+    const cy = Math.max(0, Math.min(h - 1, Math.round(normY * h)));
+    const x0 = Math.max(0, cx - 2);
+    const y0 = Math.max(0, cy - 2);
+    const sw = Math.min(5, w - x0);
+    const sh = Math.min(5, h - y0);
+    try {
+      const data = this.sampleCtx.getImageData(x0, y0, sw, sh).data;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      const count = sw * sh;
+      for (let i = 0; i < data.length; i += 4) {
+        r += data[i];
+        g += data[i + 1];
+        b += data[i + 2];
+      }
+      return [r / count, g / count, b / count];
+    } catch {
+      return null;
+    }
+  }
+
+  public render(params: RenderParams, displayWidth: number, displayHeight: number): void {
+    if (!this.sourceImage) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(1, Math.round(displayWidth * dpr));
+    const targetH = Math.max(1, Math.round(displayHeight * dpr));
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+
+    const gl = this.gl;
+    if (!gl || !this.program || !this.texture) {
+      this.renderCanvas2dFallback(params);
+      return;
+    }
+
+    const r = params.recipe;
+    const crop: Crop = r.geometry.crop ?? { x: 0, y: 0, width: 1, height: 1 };
+    const wb = computeWbLinearGains(r);
+
+    gl.viewport(0, 0, targetW, targetH);
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+
+    gl.uniform1i(this.uniforms.uTex, 0);
+    gl.uniform2f(this.uniforms.uTexSize, this.texWidth, this.texHeight);
+    gl.uniform4f(this.uniforms.uCrop, crop.x, crop.y, crop.width, crop.height);
+    gl.uniform1f(this.uniforms.uAngleRad, (r.geometry.angle * Math.PI) / 180);
+    gl.uniform1i(this.uniforms.uRotate90, r.geometry.rotate_90);
+    gl.uniform2f(this.uniforms.uFlip, r.geometry.flip_h ? 1 : 0, r.geometry.flip_v ? 1 : 0);
+    gl.uniform1i(this.uniforms.uCropPreview, params.cropPreviewMode ? 1 : 0);
+    gl.uniform1i(this.uniforms.uShowOriginal, params.showOriginal ? 1 : 0);
+    gl.uniform1f(this.uniforms.uSplitX, params.splitPosition ?? -1);
+    gl.uniform1i(this.uniforms.uClipping, params.clippingWarning ? 1 : 0);
+    gl.uniform1i(
+      this.uniforms.uThreshold,
+      params.thresholdMode === 'whites' ? 1 : params.thresholdMode === 'blacks' ? 2 : 0,
+    );
+
+    gl.uniform1f(this.uniforms.uDistortion, r.optics.enabled ? r.optics.distortion / 100 : 0);
+    gl.uniform1f(this.uniforms.uVignetting, r.optics.enabled ? r.optics.vignetting / 100 : 0);
+    gl.uniform1i(this.uniforms.uTca, r.optics.enabled && r.optics.tca_enabled ? 1 : 0);
+
+    gl.uniform3f(this.uniforms.uWbGain, wb[0], wb[1], wb[2]);
+    gl.uniform1f(this.uniforms.uExposure, r.tone.exposure);
+    gl.uniform1f(this.uniforms.uContrast, r.tone.contrast / 100);
+    gl.uniform1f(this.uniforms.uHighlights, r.tone.highlights / 100);
+    gl.uniform1f(this.uniforms.uShadows, r.tone.shadows / 100);
+    gl.uniform1f(this.uniforms.uWhites, r.tone.whites / 100);
+    gl.uniform1f(this.uniforms.uBlacks, r.tone.blacks / 100);
+    gl.uniform1f(this.uniforms.uVibrance, r.color.vibrance / 100);
+    gl.uniform1f(this.uniforms.uSaturation, r.color.saturation / 100);
+    gl.uniform1f(this.uniforms.uChromaNr, r.detail.chroma / 100);
+    gl.uniform1f(this.uniforms.uLumaNr, r.detail.luma / 100);
+    gl.uniform1f(this.uniforms.uSharpness, r.detail.sharpness / 100);
+    gl.uniform1f(this.uniforms.uSharpMask, (r.detail.sharpness_mask / 100) * 0.08);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private renderCanvas2dFallback(params: RenderParams): void {
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx || !this.sourceImage) return;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    if (!params.showOriginal) {
+      const r = params.recipe;
+      const brightness = Math.pow(2, r.tone.exposure * 0.65);
+      const contrast = 1 + r.tone.contrast / 150;
+      const saturate = Math.max(0, 1 + (r.color.saturation + r.color.vibrance * 0.5) / 100);
+      ctx.filter = `brightness(${brightness.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${saturate.toFixed(3)})`;
+      ctx.translate(w / 2, h / 2);
+      ctx.rotate(((r.geometry.rotate_90 + r.geometry.angle) * Math.PI) / 180);
+      ctx.scale(r.geometry.flip_h ? -1 : 1, r.geometry.flip_v ? -1 : 1);
+      ctx.drawImage(this.sourceImage, -w / 2, -h / 2, w, h);
+    } else {
+      ctx.drawImage(this.sourceImage, 0, 0, w, h);
+    }
+    ctx.restore();
+  }
+
+  /** Computes a fast downsampled 256-bin live histogram from the rendered canvas. */
+  public computeLiveHistogram(): LiveHistogram | null {
+    if (!this.histCtx || !this.sourceImage || this.canvas.width === 0 || this.canvas.height === 0) {
+      return null;
+    }
+    const hw = this.histCanvas.width;
+    const hh = this.histCanvas.height;
+    try {
+      this.histCtx.drawImage(this.canvas, 0, 0, hw, hh);
+      const data = this.histCtx.getImageData(0, 0, hw, hh).data;
+      const red = new Array<number>(256).fill(0);
+      const green = new Array<number>(256).fill(0);
+      const blue = new Array<number>(256).fill(0);
+      const luma = new Array<number>(256).fill(0);
+      let shadowClip = 0;
+      let highlightClip = 0;
+      const total = hw * hh;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        red[r]++;
+        green[g]++;
+        blue[b]++;
+        const y = Math.min(255, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b));
+        luma[y]++;
+        if (r <= 2 && g <= 2 && b <= 2) shadowClip++;
+        if (r >= 253 || g >= 253 || b >= 253) highlightClip++;
+      }
+      return {
+        red,
+        green,
+        blue,
+        luma,
+        shadowClipped: shadowClip / total > 0.005,
+        highlightClipped: highlightClip / total > 0.005,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  public dispose(): void {
+    const gl = this.gl;
+    if (gl) {
+      if (this.texture) gl.deleteTexture(this.texture);
+      if (this.vao) gl.deleteVertexArray(this.vao);
+      if (this.program) gl.deleteProgram(this.program);
+    }
+    this.texture = null;
+    this.vao = null;
+    this.program = null;
+    this.gl = null;
+    this.sourceImage = null;
+  }
+}
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  source: string,
+): WebGLShader | null {
+  const shader = gl.createShader(type);
+  if (!shader) return null;
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    gl.deleteShader(shader);
+    return null;
+  }
+  return shader;
+}

@@ -18,6 +18,8 @@ export default function BatchDock(props: {
   exportBusy?: boolean;
   trashBusy?: boolean;
   onMark: (mark: { rating?: number; flag?: Flag; color_label?: ColorLabel }) => void;
+  onPasteEdits?: () => void;
+  onResetEdits?: () => void;
   onCollect?: () => void;
   onRemoveFromCollection?: () => void;
   onExport: () => void;
@@ -121,6 +123,32 @@ export default function BatchDock(props: {
             无色
           </Button>
         </span>
+        <Show when={props.onPasteEdits || props.onResetEdits}>
+          <span class="batch-dock-sep" aria-hidden="true" />
+          <span class="library-batch-group" role="group" aria-label="批量编辑">
+            <Show when={props.onPasteEdits}>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="batch-compact-btn"
+                icon="adjustments-horizontal"
+                onClick={() => props.onPasteEdits!()}
+              >
+                粘贴调色
+              </Button>
+            </Show>
+            <Show when={props.onResetEdits}>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="batch-compact-btn"
+                onClick={() => props.onResetEdits!()}
+              >
+                重置编辑
+              </Button>
+            </Show>
+          </span>
+        </Show>
         <Show when={props.onCollect || props.onRemoveFromCollection}>
           <span class="batch-dock-sep" aria-hidden="true" />
           <Show when={props.onCollect}>

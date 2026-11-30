@@ -104,6 +104,20 @@ async function setupStage2Fixture(page: Page, mode: 'view' | 'cull' = 'cull') {
         delete target!.crop;
         result = { ...target };
         break;
+      case 'edit.set': {
+        const recipe = (call.params.recipe as { geometry?: { crop?: Crop | null } } | null) || null;
+        target!.edit = recipe as Asset['edit'];
+        target!.crop = recipe?.geometry?.crop ?? null;
+        target!.has_edits = Boolean(recipe);
+        result = { ...target };
+        break;
+      }
+      case 'edit.reset':
+        target!.edit = null;
+        target!.crop = null;
+        target!.has_edits = false;
+        result = { ...target };
+        break;
       case 'asset.focus':
         result = {
           status: 'missing',
@@ -228,8 +242,8 @@ test('1:1 zoom (Z) upgrades to native full tier and R toggles RAW sensor decode'
     .poll(() => imageRequests.some((req) => req.id === 'shot-1' && req.tier === 'full'))
     .toBe(true);
 
-  // Press R to toggle manual RAW sensor decode; protocol path gains `/raw`.
-  await page.keyboard.press('r');
+  // Press Shift+R (Plan A) to toggle manual RAW sensor decode; protocol path gains `/raw`.
+  await page.keyboard.press('Shift+R');
   await expect(page.getByRole('button', { name: 'RAW 显影' })).toHaveAttribute(
     'aria-pressed',
     'true',
@@ -316,20 +330,18 @@ test('aspect-ratio crop presets constrain pixel ratio and swap orientation clean
   await page.goto('/?viewer=1');
   await expect(page.locator('img.main-photo')).toBeVisible();
 
-  await page.keyboard.press('c');
-  const bar = page.getByRole('group', { name: '裁剪画幅比例' });
+  await page.keyboard.press('r');
+  const bar = page.getByRole('group', { name: '裁切画幅比例' });
   await expect(bar).toBeVisible();
 
   // On a 6000x4000 image, 1:1 square crop yields 4000x4000 pixels -> width = 0.6667, height = 1.
   await bar.getByRole('button', { name: '1:1' }).click();
   await bar.getByRole('button', { name: '4:5' }).click();
   // 4:5 portrait on 6000x4000 -> pixel width = 3200 (0.5333), pixel height = 4000 (1.0).
-  const swapBtn = bar.getByRole('button', { name: /横竖/ });
-  await expect(swapBtn).toBeEnabled();
-  await swapBtn.click();
+  await page.keyboard.press('x');
   // Swapped to 5:4 landscape on 6000x4000 -> pixel width = 5000 (0.8333), pixel height = 4000 (1.0).
 
-  await page.getByRole('button', { name: '保存裁剪' }).click();
+  await page.keyboard.press('Enter');
   await expect.poll(() => !!assets.get('shot-1')?.crop).toBe(true);
   const saved = assets.get('shot-1')!.crop!;
   const pixelRatio = (saved.width * 6000) / (saved.height * 4000);

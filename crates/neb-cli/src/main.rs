@@ -1,3 +1,5 @@
+mod ai_proxy;
+
 use clap::{Parser, Subcommand};
 use neb_core::PreviewTier;
 use neb_service::{CommandError, Service};
@@ -12,7 +14,7 @@ use std::{
 #[command(
     name = "neb",
     version,
-    about = "Nebulume headless photo catalog and verified import commands"
+    about = "Nebulume headless photo catalog, non-destructive editing, and AI vision proxy CLI"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -33,17 +35,53 @@ enum Action {
     /// Keep one local command session over newline-delimited JSON stdin/stdout.
     /// Each input is {"id":...,"command":"...","params":{...}}. No network listener.
     Stdio,
-    /// Write one preview tier (t256, t512, t1024, p2560, full) as JPEG, the same
-    /// bytes the desktop `neb` protocol serves.
+    /// Write one preview tier (t256..full) or an AI Vision Proxy profile (ai-triage, ai-edit, ai-detail) as sRGB JPEG.
     Preview {
         #[arg(long)]
         id: String,
         #[arg(long)]
-        tier: String,
+        tier: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional EditRecipe JSON string or @path/to/recipe.json for sandbox evaluation without mutating catalog.
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Render side-by-side Before | After comparison sprite (requires --profile).
+        #[arg(long)]
+        compare_before: bool,
         #[arg(long)]
         uncropped: bool,
         #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional output path for the 1:1 512px focus/center crop when --profile ai-detail is used.
+        #[arg(long)]
+        detail_out: Option<PathBuf>,
+        /// Emit JSON containing base64 JPEG instead of writing only raw bytes.
+        #[arg(long)]
+        base64: bool,
+    },
+    /// Render up to 16 numbered sRGB tiles into one compact contact sheet JPEG for AI batch triage.
+    ContactSheet {
+        /// Comma-separated asset IDs (1 to 16).
+        #[arg(long)]
+        ids: String,
+        #[arg(long, default_value_t = 384)]
+        tile: u32,
+        #[arg(long)]
         out: PathBuf,
+    },
+    /// Generate a single-call AI Agent context bundle (metadata + analysis + sRGB proxy JPEG(s)).
+    AiContext {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "ai-edit")]
+        profile: String,
+        #[arg(long)]
+        recipe: Option<String>,
+        #[arg(long)]
+        compare_before: bool,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 }
 
@@ -129,20 +167,94 @@ fn run() -> anyhow::Result<()> {
     if let Action::Preview {
         id,
         tier,
+        profile,
+        recipe,
+        compare_before,
         uncropped,
         out,
+        detail_out,
+        base64,
     } = &cli.action
     {
-        if let Err(error) = write_preview(&service, id, tier, *uncropped, out) {
+        if profile.is_some() || recipe.is_some() || *compare_before || *base64 {
+            let effective_profile = profile.as_deref().unwrap_or("ai-edit");
+            match ai_proxy::run_ai_preview(
+                &service,
+                id,
+                effective_profile,
+                recipe.as_deref(),
+                *compare_before,
+                out.as_deref(),
+                detail_out.as_deref(),
+                *base64,
+            ) {
+                Ok(Some(value)) => println!("{}", serde_json::to_string_pretty(&value)?),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("{}", serde_json::to_string(&error)?);
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        let tier_name = tier.as_deref().unwrap_or("p2560");
+        let Some(out_path) = out.as_deref() else {
+            eprintln!(
+                "{}",
+                serde_json::to_string(&CommandError {
+                    code: "E_INVALID",
+                    message: "E_INVALID: --out is required unless --base64 is set".into()
+                })?
+            );
+            std::process::exit(1);
+        };
+        if let Err(error) = write_preview(&service, id, tier_name, *uncropped, out_path) {
             eprintln!("{}", serde_json::to_string(&error)?);
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Action::ContactSheet { ids, tile, out } = &cli.action {
+        match ai_proxy::run_contact_sheet(&service, ids, *tile, out) {
+            Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),
+            Err(error) => {
+                eprintln!("{}", serde_json::to_string(&error)?);
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if let Action::AiContext {
+        id,
+        profile,
+        recipe,
+        compare_before,
+        out_dir,
+    } = &cli.action
+    {
+        match ai_proxy::run_ai_context(
+            &service,
+            id,
+            profile,
+            recipe.as_deref(),
+            *compare_before,
+            out_dir,
+        ) {
+            Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),
+            Err(error) => {
+                eprintln!("{}", serde_json::to_string(&error)?);
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
     let (command, params) = match cli.action {
         Action::Run { command, json } => (command, serde_json::from_str::<Value>(&json)?),
         Action::Info => ("system.info".into(), json!({})),
-        Action::Stdio | Action::Preview { .. } => unreachable!(),
+        Action::Stdio
+        | Action::Preview { .. }
+        | Action::ContactSheet { .. }
+        | Action::AiContext { .. } => unreachable!(),
     };
     match service.execute(&command, params) {
         Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),
@@ -206,5 +318,36 @@ mod tests {
         assert_eq!(invalid.code, "E_INVALID");
         let missing = write_preview(&service, "0000-missing", "t512", false, &out).unwrap_err();
         assert_eq!(missing.code, "E_NOT_FOUND");
+
+        // AI Vision Proxy: sandbox --recipe + --compare-before + ai-context + contact-sheet
+        let compare_out = scratch.path().join("compare.jpg");
+        let ai_meta = ai_proxy::run_ai_preview(
+            &service,
+            id,
+            "ai-edit",
+            Some(r#"{"tone":{"exposure":0.8,"contrast":20}}"#),
+            true,
+            Some(&compare_out),
+            None,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(fs::read(&compare_out).unwrap().starts_with(&[0xFF, 0xD8]));
+        assert!(ai_meta["base64"].as_str().unwrap().len() > 100);
+        // Sandbox preview must NOT mutate catalog edit state
+        let after_sandbox = service.execute("edit.get", json!({"id": id})).unwrap();
+        assert_eq!(after_sandbox["has_edits"], false);
+
+        let ctx_dir = scratch.path().join("ctx");
+        let ctx =
+            ai_proxy::run_ai_context(&service, id, "ai-detail", None, false, &ctx_dir).unwrap();
+        assert!(Path::new(ctx["proxy"]["path"].as_str().unwrap()).is_file());
+        assert!(Path::new(ctx["proxy"]["detail_path"].as_str().unwrap()).is_file());
+
+        let sheet_out = scratch.path().join("sheet.jpg");
+        let sheet = ai_proxy::run_contact_sheet(&service, id, 256, &sheet_out).unwrap();
+        assert_eq!(sheet["count"], 1);
+        assert!(fs::read(&sheet_out).unwrap().starts_with(&[0xFF, 0xD8]));
     }
 }

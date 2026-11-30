@@ -41,6 +41,7 @@ import LibrarySidebar, {
 import AppShell from './AppShell';
 import LibrariesOverview from './LibrariesOverview';
 import BatchDock from './BatchDock';
+import { readRecipeClipboard } from './edit/recipe';
 import TaskPill from './TaskPill';
 import { createTaskCenter } from './tasks';
 import { chunkIds, createSelection } from './selection';
@@ -1150,6 +1151,76 @@ export default function ManagementApp() {
       await loadAssets(false, true);
     }
   }
+  async function batchPasteEdits() {
+    const ids = [...selectedIds()];
+    if (!ids.length) return;
+    const clip = readRecipeClipboard();
+    if (!clip) {
+      setError('剪贴板中暂无已复制的调色参数，请先在编辑面板点击“复制”。');
+      return;
+    }
+    try {
+      const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
+        'edit.batch_apply',
+        {
+          ids,
+          recipe: clip.recipe,
+          sections: clip.sections,
+          label: `批量粘贴调色（${ids.length} 张）`,
+          source: 'user',
+        },
+      );
+      if (res.batch_id && res.updated > 0) {
+        const batchId = res.batch_id;
+        feedback.history.push({
+          label: `已将调色参数应用到 ${res.updated} 张照片。`,
+          toast: true,
+          ids,
+          revert: async () => {
+            await execute('edit.batch_undo', { batch_id: batchId });
+            setNotice(`已撤销 ${res.updated} 张照片的批量调色。`);
+            await loadAssets(false, true);
+          },
+        });
+      }
+      await loadAssets(false, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function batchResetEdits() {
+    const ids = [...selectedIds()];
+    if (!ids.length) return;
+    try {
+      const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
+        'edit.batch_apply',
+        {
+          ids,
+          recipe: null,
+          label: `批量重置编辑（${ids.length} 张）`,
+          source: 'user',
+        },
+      );
+      if (res.batch_id && res.updated > 0) {
+        const batchId = res.batch_id;
+        feedback.history.push({
+          label: `已重置 ${res.updated} 张照片的编辑参数。`,
+          toast: true,
+          ids,
+          revert: async () => {
+            await execute('edit.batch_undo', { batch_id: batchId });
+            setNotice(`已恢复 ${res.updated} 张照片的编辑参数。`);
+            await loadAssets(false, true);
+          },
+        });
+      }
+      await loadAssets(false, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
   interface PregenerateProgressPayload {
     library_id: string;
     processed: number;
@@ -3685,6 +3756,8 @@ export default function ManagementApp() {
                     exportBusy={tasks.isRunning('export')}
                     trashBusy={!!busy()}
                     onMark={(mark) => void markSelection(mark)}
+                    onPasteEdits={() => void batchPasteEdits()}
+                    onResetEdits={() => void batchResetEdits()}
                     onCollect={() => setCollectingIds([...selectedIds()])}
                     onRemoveFromCollection={
                       activeCollection()?.kind === 'manual'

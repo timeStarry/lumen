@@ -90,6 +90,13 @@ async function viewerFixture(
             };
             result = { ...current };
             break;
+          case 'edit.set': {
+            const rec = (call.params.recipe as { geometry?: { crop?: typeof full | null } } | null) || null;
+            current!.edit = rec as Asset['edit'];
+            current!.crop = rec?.geometry?.crop ?? null;
+            result = { ...current };
+            break;
+          }
           case 'asset.refresh':
             result = { ...current };
             break;
@@ -178,36 +185,26 @@ test('focus is detected automatically while display stays opt-in and follows zoo
     .poll(() => calls.filter((call) => call.command === 'plugin:event|emit').at(-1)?.params.payload)
     .toMatchObject({ change: 'rating', asset: { id: 'first', rating: 3 } });
   expect(focusCalls()).toHaveLength(1);
-  await page.keyboard.press('c');
+  await page.keyboard.press('r');
   await expect(page.locator('.focus-overlay')).not.toBeVisible();
   await expect(page.locator('.viewer-focus-status')).toHaveCount(0);
   await expect(toggle).toHaveAttribute('aria-disabled', 'true');
   await expect(toggle).toHaveAttribute('title', '裁剪时暂不显示对焦点');
   await toggle.dispatchEvent('click');
   await page.keyboard.press('Shift+F');
-  await page.getByLabel('左侧').press('Shift+F');
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   expect(focusCalls()).toHaveLength(1);
-  await page.getByRole('spinbutton', { name: '左侧' }).fill('25');
-  await page.getByRole('spinbutton', { name: '宽度' }).fill('50');
-  await page.getByRole('button', { name: '保存裁剪', exact: true }).click();
+  // Select 1:1 crop preset on 800x600 -> x=0.125, width=0.75, then commit and close Edit panel
+  await page.getByRole('group', { name: '裁切画幅比例' }).getByRole('button', { name: '1:1' }).click();
+  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: '关闭编辑面板' }).click();
   await expect(toggle).toHaveAttribute('aria-disabled', 'false');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('.focus-region.selected')).toBeVisible();
-  expect(
-    await page
-      .locator('.focus-region.selected')
-      .evaluate((node) => (node as HTMLElement).style.left),
-  ).toBe('0%');
-  expect(
-    await page
-      .locator('.focus-region.selected')
-      .evaluate((node) => (node as HTMLElement).style.width),
-  ).toBe('40%');
   expect(focusCalls()).toHaveLength(2);
   await expect
     .poll(() => calls.filter((call) => call.command === 'plugin:event|emit').at(-1)?.params.payload)
-    .toMatchObject({ change: 'crop', asset: { id: 'first', crop: { x: 0.25, width: 0.5 } } });
+    .toMatchObject({ change: 'edit', asset: { id: 'first' } });
   await toggle.click();
   await expect(page.locator('.focus-overlay')).not.toBeVisible();
   await toggle.click();

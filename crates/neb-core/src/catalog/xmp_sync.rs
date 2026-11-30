@@ -5,7 +5,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{xmp, Asset, Crop};
+use crate::{xmp, Asset, Crop, EditRecipe};
 
 use super::{collections, Core};
 
@@ -74,19 +74,21 @@ impl Core {
             } else {
                 None
             };
-            let _ = xmp::write_sidecar_for_image_with_tags(
+            let effective_edit = asset.effective_edit();
+            let _ = xmp::write_sidecar_for_image_with_edit(
                 &path,
                 asset.rating,
                 &asset.flag,
                 Some(&asset.color_label),
                 asset.crop,
+                effective_edit.as_ref(),
                 kw_arg,
             );
         }
     }
 
     /// Flush `.xmp` right before handing a local original to an external editor (`Open With`),
-    /// so Lightroom / Capture One / Camera Raw immediately sees Nebulume's stars, flag, color label, keywords, and crop.
+    /// so Lightroom / Capture One / Camera Raw immediately sees Nebulume's stars, flag, color label, keywords, and edits.
     pub fn flush_asset_xmp_for_handoff(&self, id: &str) -> Result<Option<PathBuf>> {
         let asset = self.asset(id)?;
         if asset.source_key.is_some() {
@@ -98,12 +100,14 @@ impl Core {
         } else {
             Some(asset.keywords.as_slice())
         };
-        xmp::write_sidecar_for_image_with_tags(
+        let effective_edit = asset.effective_edit();
+        xmp::write_sidecar_for_image_with_edit(
             &path,
             asset.rating,
             &asset.flag,
             Some(&asset.color_label),
             asset.crop,
+            effective_edit.as_ref(),
             kw_arg,
         )
     }
@@ -137,12 +141,14 @@ impl Core {
                     continue;
                 }
             }
-            match xmp::write_sidecar_for_image_with_tags(
+            let effective_edit = asset.effective_edit();
+            match xmp::write_sidecar_for_image_with_edit(
                 &path,
                 asset.rating,
                 &asset.flag,
                 Some(&asset.color_label),
                 asset.crop,
+                effective_edit.as_ref(),
                 Some(asset.keywords.as_slice()),
             ) {
                 Ok(Some(_)) => written += 1,
@@ -171,6 +177,7 @@ pub struct PendingXmpUpdate {
     pub flag: String,
     pub color_label: String,
     pub crop: Option<Crop>,
+    pub edit: Option<EditRecipe>,
     pub keywords: Option<Vec<String>>,
     pub crop_changed: bool,
 }
@@ -181,20 +188,35 @@ pub fn compute_xmp_update(asset: &Asset, sidecar: xmp::SidecarData) -> Option<Pe
     let next_label = sidecar
         .color_label
         .unwrap_or_else(|| asset.color_label.clone());
-    let next_crop = match sidecar.crop {
-        Some(crop_opt) => crop_opt,
-        None => asset.crop,
+    let current_edit = asset.effective_edit();
+    let next_edit = if let Some(mut incoming) = sidecar.edit {
+        incoming.canonicalize();
+        (!incoming.is_identity()).then_some(incoming)
+    } else if let Some(crop_opt) = sidecar.crop {
+        let mut base = current_edit.clone().unwrap_or_default();
+        base.geometry.crop = crop_opt;
+        base.canonicalize();
+        (!base.is_identity()).then_some(base)
+    } else {
+        current_edit.clone()
     };
+    let next_crop = next_edit
+        .as_ref()
+        .and_then(|e| e.geometry.crop)
+        .or(match sidecar.crop {
+            Some(crop_opt) => crop_opt,
+            None => asset.crop,
+        });
     let mut next_keywords = sidecar.keywords;
     next_keywords.sort();
     let mut current_keywords = asset.keywords.clone();
     current_keywords.sort();
     let kw_changed = !next_keywords.is_empty() && next_keywords != current_keywords;
-    let crop_changed = next_crop != asset.crop;
+    let visual_changed = next_crop != asset.crop || next_edit != current_edit;
     if next_rating != asset.rating
         || next_flag != asset.flag
         || next_label != asset.color_label
-        || crop_changed
+        || visual_changed
         || kw_changed
     {
         Some(PendingXmpUpdate {
@@ -204,8 +226,9 @@ pub fn compute_xmp_update(asset: &Asset, sidecar: xmp::SidecarData) -> Option<Pe
             flag: next_flag,
             color_label: next_label,
             crop: next_crop,
+            edit: next_edit,
             keywords: kw_changed.then_some(next_keywords),
-            crop_changed,
+            crop_changed: visual_changed,
         })
     } else {
         None
@@ -219,19 +242,27 @@ impl Core {
         library_id: &str,
         sidecar: xmp::SidecarData,
     ) -> Result<()> {
-        let crop_json = sidecar
-            .crop
-            .and_then(|c| c)
-            .map(|c| serde_json::to_string(&c))
+        let crop_val = sidecar
+            .edit
+            .as_ref()
+            .and_then(|e| e.geometry.crop)
+            .or_else(|| sidecar.crop.and_then(|c| c));
+        let crop_json = crop_val.map(|c| serde_json::to_string(&c)).transpose()?;
+        let edit_json = sidecar
+            .edit
+            .as_ref()
+            .filter(|e| !e.is_identity())
+            .map(serde_json::to_string)
             .transpose()?;
         if sidecar.rating.is_some()
             || sidecar.flag.is_some()
             || sidecar.color_label.is_some()
             || crop_json.is_some()
+            || edit_json.is_some()
         {
             self.db()?.execute(
-                "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json) WHERE id=?5",
-                params![sidecar.rating, sidecar.flag, sidecar.color_label, crop_json, asset_id],
+                "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json),edit_json=COALESCE(?5,edit_json) WHERE id=?6",
+                params![sidecar.rating, sidecar.flag, sidecar.color_label, crop_json, edit_json, asset_id],
             )?;
         }
         if !sidecar.keywords.is_empty() {
@@ -253,15 +284,22 @@ impl Core {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
                 let mut stmt = tx.prepare_cached(
-                    "UPDATE assets SET rating=?1,flag=?2,color_label=?3,crop_json=?4 WHERE id=?5",
+                    "UPDATE assets SET rating=?1,flag=?2,color_label=?3,crop_json=?4,edit_json=?5 WHERE id=?6",
                 )?;
                 for item in &pending_updates {
                     let crop_json = item.crop.map(|c| serde_json::to_string(&c)).transpose()?;
+                    let edit_json = item
+                        .edit
+                        .as_ref()
+                        .filter(|e| !e.is_identity())
+                        .map(serde_json::to_string)
+                        .transpose()?;
                     stmt.execute(params![
                         item.rating,
                         item.flag,
                         item.color_label,
                         crop_json,
+                        edit_json,
                         item.id
                     ])?;
                     if let Some(kws) = &item.keywords {

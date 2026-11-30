@@ -1,0 +1,765 @@
+//! Non-destructive photo editing recipes (`EditRecipe` v1), validation, selective
+//! sync/copy/paste, deterministic cache hashing, and rotated inscribed-crop math.
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::Crop;
+
+pub const EDIT_RECIPE_VERSION: u32 = 1;
+
+fn recipe_v1() -> u32 {
+    EDIT_RECIPE_VERSION
+}
+
+fn default_wb_mode() -> String {
+    "as_shot".to_owned()
+}
+
+fn default_wb_temp() -> f64 {
+    5500.0
+}
+
+fn default_optics_profile_mode() -> String {
+    "auto".to_owned()
+}
+
+fn default_denoise_mode() -> String {
+    "fast".to_owned()
+}
+
+fn default_detail_level() -> f64 {
+    50.0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    v.abs() < 1e-6
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GeometryEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
+    /// Free straighten angle in degrees (`-45.0..=45.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub angle: f64,
+    /// Right-angle rotation in degrees (`0`, `90`, `180`, or `270`).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub rotate_90: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_h: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_v: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_preset: Option<String>,
+}
+
+impl GeometryEdit {
+    pub fn is_identity(&self) -> bool {
+        self.crop.is_none()
+            && is_zero_f64(&self.angle)
+            && self.rotate_90 == 0
+            && !self.flip_h
+            && !self.flip_v
+    }
+
+    pub fn has_non_crop_transform(&self) -> bool {
+        !is_zero_f64(&self.angle) || self.rotate_90 != 0 || self.flip_h || self.flip_v
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(crop) = self.crop {
+            crop.validate()?;
+        }
+        ensure!(
+            self.angle.is_finite() && (-45.0..=45.0).contains(&self.angle),
+            "E_INVALID: Straighten angle must be within -45..=45 degrees"
+        );
+        ensure!(
+            matches!(self.rotate_90, 0 | 90 | 180 | 270),
+            "E_INVALID: rotate_90 must be 0, 90, 180 or 270"
+        );
+        if let Some(preset) = &self.aspect_preset {
+            ensure!(
+                matches!(
+                    preset.as_str(),
+                    "free" | "original" | "3:2" | "4:3" | "16:9" | "4:5" | "1:1"
+                ),
+                "E_INVALID: Unknown aspect preset"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.angle.abs() < 1e-4 {
+            self.angle = 0.0;
+        }
+        if let Some(c) = self.crop {
+            if c.x <= 1e-6 && c.y <= 1e-6 && c.width >= 1.0 - 1e-6 && c.height >= 1.0 - 1e-6 {
+                self.crop = None;
+            }
+        }
+        if self.is_identity() {
+            self.aspect_preset = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpticsEdit {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    /// `auto`, `off`, or `manual`.
+    #[serde(default = "default_optics_profile_mode")]
+    pub profile_mode: String,
+    /// Manual radial distortion adjustment (`-100.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub distortion: f64,
+    /// Manual radial vignetting adjustment (`-100.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub vignetting: f64,
+    /// Transverse chromatic aberration correction toggle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tca_enabled: bool,
+}
+
+impl Default for OpticsEdit {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            profile_mode: default_optics_profile_mode(),
+            distortion: 0.0,
+            vignetting: 0.0,
+            tca_enabled: false,
+        }
+    }
+}
+
+impl OpticsEdit {
+    pub fn is_identity(&self) -> bool {
+        !self.enabled
+            && is_zero_f64(&self.distortion)
+            && is_zero_f64(&self.vignetting)
+            && !self.tca_enabled
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.profile_mode.as_str(), "auto" | "off" | "manual"),
+            "E_INVALID: optics.profile_mode must be auto, off or manual"
+        );
+        ensure!(
+            self.distortion.is_finite() && (-100.0..=100.0).contains(&self.distortion),
+            "E_INVALID: optics.distortion must be within -100..=100"
+        );
+        ensure!(
+            self.vignetting.is_finite() && (-100.0..=100.0).contains(&self.vignetting),
+            "E_INVALID: optics.vignetting must be within -100..=100"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.distortion.abs() < 1e-4 {
+            self.distortion = 0.0;
+        }
+        if self.vignetting.abs() < 1e-4 {
+            self.vignetting = 0.0;
+        }
+        if self.is_identity() {
+            self.profile_mode = default_optics_profile_mode();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WhiteBalanceEdit {
+    /// `as_shot`, `auto`, `custom`, `daylight`, `cloudy`, `shade`, `tungsten`, `fluorescent`.
+    #[serde(default = "default_wb_mode")]
+    pub mode: String,
+    /// Color temperature in Kelvin (`2000.0..=50000.0`), neutral reference `5500.0`.
+    #[serde(default = "default_wb_temp")]
+    pub temp: f64,
+    /// Green-magenta tint (`-150.0..=150.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tint: f64,
+}
+
+impl Default for WhiteBalanceEdit {
+    fn default() -> Self {
+        Self {
+            mode: default_wb_mode(),
+            temp: default_wb_temp(),
+            tint: 0.0,
+        }
+    }
+}
+
+impl WhiteBalanceEdit {
+    pub fn is_identity(&self) -> bool {
+        self.mode == "as_shot" && (self.temp - 5500.0).abs() < 1e-3 && is_zero_f64(&self.tint)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.mode.as_str(),
+                "as_shot"
+                    | "auto"
+                    | "custom"
+                    | "daylight"
+                    | "cloudy"
+                    | "shade"
+                    | "tungsten"
+                    | "fluorescent"
+            ),
+            "E_INVALID: Unknown white balance mode"
+        );
+        ensure!(
+            self.temp.is_finite() && (2000.0..=50_000.0).contains(&self.temp),
+            "E_INVALID: wb.temp must be within 2000..=50000 K"
+        );
+        ensure!(
+            self.tint.is_finite() && (-150.0..=150.0).contains(&self.tint),
+            "E_INVALID: wb.tint must be within -150..=150"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.tint.abs() < 1e-4 {
+            self.tint = 0.0;
+        }
+        if self.mode == "as_shot" {
+            self.temp = 5500.0;
+            self.tint = 0.0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ToneEdit {
+    /// Exposure offset in EV (`-4.0..=4.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub exposure: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub contrast: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub highlights: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadows: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub whites: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub blacks: f64,
+}
+
+impl ToneEdit {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.exposure)
+            && is_zero_f64(&self.contrast)
+            && is_zero_f64(&self.highlights)
+            && is_zero_f64(&self.shadows)
+            && is_zero_f64(&self.whites)
+            && is_zero_f64(&self.blacks)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.exposure.is_finite() && (-4.0..=4.0).contains(&self.exposure),
+            "E_INVALID: tone.exposure must be within -4.0..=4.0 EV"
+        );
+        for (name, val) in [
+            ("contrast", self.contrast),
+            ("highlights", self.highlights),
+            ("shadows", self.shadows),
+            ("whites", self.whites),
+            ("blacks", self.blacks),
+        ] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: tone.{name} must be within -100..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        for v in [
+            &mut self.exposure,
+            &mut self.contrast,
+            &mut self.highlights,
+            &mut self.shadows,
+            &mut self.whites,
+            &mut self.blacks,
+        ] {
+            if v.abs() < 1e-4 {
+                *v = 0.0;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ColorEdit {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub vibrance: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub saturation: f64,
+}
+
+impl ColorEdit {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.vibrance) && is_zero_f64(&self.saturation)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [("vibrance", self.vibrance), ("saturation", self.saturation)] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: color.{name} must be within -100..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.vibrance.abs() < 1e-4 {
+            self.vibrance = 0.0;
+        }
+        if self.saturation.abs() < 1e-4 {
+            self.saturation = 0.0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DetailEdit {
+    /// `fast` (real-time guided/wavelet) or `ai` (optional Phase 3 ONNX plugin).
+    #[serde(default = "default_denoise_mode")]
+    pub denoise_mode: String,
+    /// Color / chroma noise reduction (`0.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub chroma: f64,
+    /// Luminance noise reduction (`0.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub luma: f64,
+    /// Detail preservation balance (`0.0..=100.0`, default `50.0`).
+    #[serde(default = "default_detail_level")]
+    pub detail: f64,
+    /// Output / micro-contrast sharpening (`0.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub sharpness: f64,
+    /// Edge mask threshold for sharpening (`0.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub sharpness_mask: f64,
+}
+
+impl Default for DetailEdit {
+    fn default() -> Self {
+        Self {
+            denoise_mode: default_denoise_mode(),
+            chroma: 0.0,
+            luma: 0.0,
+            detail: default_detail_level(),
+            sharpness: 0.0,
+            sharpness_mask: 0.0,
+        }
+    }
+}
+
+impl DetailEdit {
+    pub fn is_identity(&self) -> bool {
+        self.denoise_mode == "fast"
+            && is_zero_f64(&self.chroma)
+            && is_zero_f64(&self.luma)
+            && is_zero_f64(&self.sharpness)
+            && is_zero_f64(&self.sharpness_mask)
+            && (self.detail - 50.0).abs() < 1e-4
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.denoise_mode.as_str(), "fast" | "ai"),
+            "E_INVALID: detail.denoise_mode must be fast or ai"
+        );
+        for (name, val) in [
+            ("chroma", self.chroma),
+            ("luma", self.luma),
+            ("detail", self.detail),
+            ("sharpness", self.sharpness),
+            ("sharpness_mask", self.sharpness_mask),
+        ] {
+            ensure!(
+                val.is_finite() && (0.0..=100.0).contains(&val),
+                "E_INVALID: detail.{name} must be within 0..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        for v in [
+            &mut self.chroma,
+            &mut self.luma,
+            &mut self.sharpness,
+            &mut self.sharpness_mask,
+        ] {
+            if v.abs() < 1e-4 {
+                *v = 0.0;
+            }
+        }
+        if (self.detail - 50.0).abs() < 1e-4 {
+            self.detail = 50.0;
+        }
+        if self.chroma == 0.0 && self.luma == 0.0 {
+            self.denoise_mode = default_denoise_mode();
+            self.detail = 50.0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EditRecipe {
+    #[serde(default = "recipe_v1")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "GeometryEdit::is_identity")]
+    pub geometry: GeometryEdit,
+    #[serde(default, skip_serializing_if = "OpticsEdit::is_identity")]
+    pub optics: OpticsEdit,
+    #[serde(default, skip_serializing_if = "WhiteBalanceEdit::is_identity")]
+    pub wb: WhiteBalanceEdit,
+    #[serde(default, skip_serializing_if = "ToneEdit::is_identity")]
+    pub tone: ToneEdit,
+    #[serde(default, skip_serializing_if = "ColorEdit::is_identity")]
+    pub color: ColorEdit,
+    #[serde(default, skip_serializing_if = "DetailEdit::is_identity")]
+    pub detail: DetailEdit,
+}
+
+impl Default for EditRecipe {
+    fn default() -> Self {
+        Self {
+            version: EDIT_RECIPE_VERSION,
+            geometry: GeometryEdit::default(),
+            optics: OpticsEdit::default(),
+            wb: WhiteBalanceEdit::default(),
+            tone: ToneEdit::default(),
+            color: ColorEdit::default(),
+            detail: DetailEdit::default(),
+        }
+    }
+}
+
+impl EditRecipe {
+    pub fn from_crop(crop: Crop) -> Self {
+        Self {
+            geometry: GeometryEdit {
+                crop: Some(crop),
+                ..GeometryEdit::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.geometry.is_identity()
+            && self.optics.is_identity()
+            && self.wb.is_identity()
+            && self.tone.is_identity()
+            && self.color.is_identity()
+            && self.detail.is_identity()
+    }
+
+    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, color, detail) is active.
+    pub fn has_non_crop_edits(&self) -> bool {
+        self.geometry.has_non_crop_transform()
+            || !self.optics.is_identity()
+            || !self.wb.is_identity()
+            || !self.tone.is_identity()
+            || !self.color.is_identity()
+            || !self.detail.is_identity()
+    }
+
+    pub fn has_pixel_edits(&self) -> bool {
+        !self.optics.is_identity()
+            || !self.wb.is_identity()
+            || !self.tone.is_identity()
+            || !self.color.is_identity()
+            || !self.detail.is_identity()
+    }
+
+    pub fn canonicalize(&mut self) {
+        self.version = EDIT_RECIPE_VERSION;
+        self.geometry.canonicalize();
+        self.optics.canonicalize();
+        self.wb.canonicalize();
+        self.tone.canonicalize();
+        self.color.canonicalize();
+        self.detail.canonicalize();
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == EDIT_RECIPE_VERSION,
+            "E_INVALID: Unsupported EditRecipe version {}",
+            self.version
+        );
+        self.geometry.validate()?;
+        self.optics.validate()?;
+        self.wb.validate()?;
+        self.tone.validate()?;
+        self.color.validate()?;
+        self.detail.validate()?;
+        Ok(())
+    }
+
+    /// Returns `None` when canonicalized recipe equals identity (sparse catalog storage).
+    pub fn into_non_identity(mut self) -> Result<Option<Self>> {
+        self.canonicalize();
+        self.validate()?;
+        Ok((!self.is_identity()).then_some(self))
+    }
+
+    /// Idempotent RFC 7396-style JSON merge patch onto this recipe.
+    pub fn merge_patch(&mut self, patch: &Value) -> Result<()> {
+        ensure!(
+            patch.is_object(),
+            "E_INVALID: Edit recipe patch must be a JSON object"
+        );
+        let mut current = serde_json::to_value(&*self)?;
+        json_merge_patch(&mut current, patch);
+        let mut updated: EditRecipe =
+            serde_json::from_value(current).context("E_INVALID: Invalid edit recipe patch")?;
+        updated.canonicalize();
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
+    /// Applies selected top-level sections (`geometry`, `optics`, `wb`, `tone`, `color`, `detail`, or `all`).
+    pub fn apply_sections(&mut self, source: &EditRecipe, sections: &[String]) -> Result<()> {
+        for section in sections {
+            match section.as_str() {
+                "all" => *self = source.clone(),
+                "geometry" => self.geometry = source.geometry.clone(),
+                "optics" => self.optics = source.optics.clone(),
+                "wb" => self.wb = source.wb.clone(),
+                "tone" => self.tone = source.tone.clone(),
+                "color" => self.color = source.color.clone(),
+                "detail" => self.detail = source.detail.clone(),
+                other => bail!("E_INVALID: Unknown edit section {other}"),
+            }
+        }
+        self.canonicalize();
+        self.validate()
+    }
+
+    /// Resets selected sections back to identity.
+    pub fn reset_sections(&mut self, sections: &[String]) -> Result<()> {
+        let identity = EditRecipe::default();
+        self.apply_sections(&identity, sections)
+    }
+
+    /// Extracts only the named sections for presets or selective copy/paste.
+    pub fn extract_sections(&self, sections: &[String]) -> Result<EditRecipe> {
+        let mut out = EditRecipe::default();
+        out.apply_sections(self, sections)?;
+        Ok(out)
+    }
+
+    /// Deterministic 16-hex-char fingerprint for preview cache keys.
+    pub fn stable_hash(&self) -> String {
+        let mut clone = self.clone();
+        clone.canonicalize();
+        let bytes = serde_json::to_vec(&clone).unwrap_or_default();
+        let digest = Sha256::digest(bytes);
+        hex::encode(&digest[..8])
+    }
+}
+
+fn json_merge_patch(target: &mut Value, patch: &Value) {
+    match patch {
+        Value::Object(patch_map) => {
+            if !target.is_object() {
+                *target = Value::Object(serde_json::Map::new());
+            }
+            let target_map = target.as_object_mut().expect("object guaranteed above");
+            for (key, value) in patch_map {
+                if value.is_null() {
+                    target_map.remove(key);
+                } else {
+                    json_merge_patch(target_map.entry(key.clone()).or_insert(Value::Null), value);
+                }
+            }
+        }
+        other => {
+            *target = other.clone();
+        }
+    }
+}
+
+/// Computes the largest axis-aligned normalized crop rectangle (centered at `crop`'s
+/// center, or preserving aspect ratio when possible) whose four rotated corners all
+/// stay strictly inside `[0, 1] x [0, 1]` of an image with pixel aspect ratio
+/// `image_aspect = width / height` rotated by `angle_deg` (`-45..=45`).
+pub fn constrain_rotated_crop(crop: Crop, angle_deg: f64, image_aspect: f64) -> Crop {
+    let aspect = image_aspect.clamp(0.05, 20.0);
+    let rad = angle_deg.to_radians().abs();
+    if rad < 1e-6 {
+        return crop;
+    }
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+
+    // Work in centered metric coordinates where the full image spans [-aspect/2, aspect/2] x [-0.5, 0.5].
+    let max_cx = aspect * 0.5;
+    let max_cy = 0.5;
+    let mut cx = (crop.x + crop.width * 0.5 - 0.5) * aspect;
+    let mut cy = crop.y + crop.height * 0.5 - 0.5;
+    let half_w = (crop.width * 0.5) * aspect;
+    let half_h = crop.height * 0.5;
+
+    // A rectangle centered at (cx, cy) with half-extents (hw, hh) rotated by `rad`
+    // occupies bounding extents:
+    //   dx = hw * cos + hh * sin
+    //   dy = hw * sin + hh * cos
+    // All 4 corners stay inside the source image iff |cx| + dx <= max_cx and |cy| + dy <= max_cy.
+    let dx = half_w * cos_a + half_h * sin_a;
+    let dy = half_w * sin_a + half_h * cos_a;
+
+    // First try shifting center inward if the box already fits at full size.
+    let avail_x = max_cx - dx;
+    let avail_y = max_cy - dy;
+    let scale = if avail_x >= 0.0 && avail_y >= 0.0 {
+        cx = cx.clamp(-avail_x, avail_x);
+        cy = cy.clamp(-avail_y, avail_y);
+        1.0
+    } else {
+        // Uniformly shrink the crop box around a clamped center so aspect ratio is preserved.
+        let s = (max_cx / dx.max(1e-9)).min(max_cy / dy.max(1e-9)).min(1.0);
+        let new_dx = dx * s;
+        let new_dy = dy * s;
+        let lim_x = (max_cx - new_dx).max(0.0);
+        let lim_y = (max_cy - new_dy).max(0.0);
+        cx = cx.clamp(-lim_x, lim_x);
+        cy = cy.clamp(-lim_y, lim_y);
+        s
+    };
+
+    let out_w = ((half_w * 2.0 * scale) / aspect).clamp(0.005, 1.0);
+    let out_h = (half_h * 2.0 * scale).clamp(0.005, 1.0);
+    let out_x = ((cx / aspect) + 0.5 - out_w * 0.5).clamp(0.0, 1.0 - out_w);
+    let out_y = (cy + 0.5 - out_h * 0.5).clamp(0.0, 1.0 - out_h);
+    Crop {
+        x: out_x,
+        y: out_y,
+        width: out_w,
+        height: out_h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn identity_recipe_validates_and_collapses_to_none() {
+        let recipe = EditRecipe::default();
+        assert!(recipe.is_identity());
+        assert!(!recipe.has_non_crop_edits());
+        assert!(recipe.into_non_identity().unwrap().is_none());
+    }
+
+    #[test]
+    fn merge_patch_updates_and_validates_bounds() {
+        let mut recipe = EditRecipe::default();
+        recipe
+            .merge_patch(&json!({
+                "tone": { "exposure": 0.75, "highlights": -40 },
+                "wb": { "mode": "custom", "temp": 6200, "tint": 8 },
+                "geometry": { "angle": -2.5 }
+            }))
+            .unwrap();
+        assert!(!recipe.is_identity());
+        assert!(recipe.has_non_crop_edits());
+        assert_eq!(recipe.tone.exposure, 0.75);
+        assert_eq!(recipe.tone.highlights, -40.0);
+        assert_eq!(recipe.wb.temp, 6200.0);
+        assert_eq!(recipe.geometry.angle, -2.5);
+
+        // Out-of-range values must be rejected cleanly.
+        assert!(recipe
+            .merge_patch(&json!({ "tone": { "exposure": 9.0 } }))
+            .is_err());
+        assert!(recipe
+            .merge_patch(&json!({ "geometry": { "angle": 60.0 } }))
+            .is_err());
+    }
+
+    #[test]
+    fn selective_copy_and_reset_preserve_other_sections() {
+        let mut source = EditRecipe::default();
+        source.tone.exposure = 1.0;
+        source.color.vibrance = 25.0;
+        source.geometry.angle = 3.0;
+        let mut target = EditRecipe::default();
+        target.geometry.crop = Some(Crop {
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.8,
+        });
+        target
+            .apply_sections(&source, &["tone".into(), "color".into()])
+            .unwrap();
+        assert_eq!(target.tone.exposure, 1.0);
+        assert_eq!(target.color.vibrance, 25.0);
+        assert_eq!(target.geometry.angle, 0.0);
+        assert!(target.geometry.crop.is_some());
+
+        target.reset_sections(&["tone".into()]).unwrap();
+        assert_eq!(target.tone.exposure, 0.0);
+        assert_eq!(target.color.vibrance, 25.0);
+    }
+
+    #[test]
+    fn constrain_rotated_crop_keeps_all_four_corners_inside_image_bounds() {
+        let full = Crop {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        let aspect = 1.5; // 3:2 photo
+        for angle in [-15.0_f64, -5.0, 2.5, 10.0, 30.0] {
+            let constrained = constrain_rotated_crop(full, angle, aspect);
+            constrained.validate().unwrap();
+            let rad = angle.to_radians();
+            let cx = (constrained.x + constrained.width * 0.5 - 0.5) * aspect;
+            let cy = constrained.y + constrained.height * 0.5 - 0.5;
+            let hw = constrained.width * 0.5 * aspect;
+            let hh = constrained.height * 0.5;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let rx = cx + sx * hw * rad.cos() - sy * hh * rad.sin();
+                let ry = cy + sx * hw * rad.sin() + sy * hh * rad.cos();
+                assert!(
+                    rx.abs() <= aspect * 0.5 + 1e-6 && ry.abs() <= 0.5 + 1e-6,
+                    "corner ({rx}, {ry}) escaped bounds at angle {angle}"
+                );
+            }
+        }
+    }
+}

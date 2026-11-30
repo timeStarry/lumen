@@ -15,9 +15,9 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: `npx vite --host 127.0.0.1 --port ${port} --strictPort`,
+    command: `pnpm exec vite --host 127.0.0.1 --port ${port} --strictPort`,
     url,
-    timeout: 10_000,
+    timeout: 30_000,
     reuseExistingServer: false,
   },
 });

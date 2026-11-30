@@ -344,7 +344,7 @@ test('the viewer top bar has one entry per action', async ({ page }) => {
   await fixture(page, { fromFile: true });
   await page.goto('/?viewer=1');
   const bar = page.locator('.nl-viewer-bar');
-  for (const name of ['叠加信息（D）', '影像信息（I）', '裁剪（C）', '更多'])
+  for (const name of ['叠加信息（D）', '影像信息（I）', '编辑（E）', '裁剪（R）', '更多'])
     await expect(bar.getByRole('button', { name, exact: true })).toBeVisible();
   await expect(bar.getByRole('button', { name: '导出 JPEG' })).toHaveCount(0);
   await expect(bar.getByRole('button', { name: '重新读取原图' })).toHaveCount(0);

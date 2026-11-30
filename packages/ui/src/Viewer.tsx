@@ -28,6 +28,20 @@ import { previewUrl } from './preview-url';
 import AssetInspector from './AssetInspector';
 import CompareStage from './CompareStage';
 import { fitCropToAspect, resolveAspectRatio, type AspectPreset } from './crop-aspect';
+import EditPanel from './edit/EditPanel';
+import {
+  nextCropOverlay,
+  type CropOverlayKind,
+} from './edit/crop-geometry';
+import {
+  defaultRecipe,
+  isFullCrop,
+  normalizeRecipe,
+  recipesEqual,
+  serializeRecipeForApi,
+  type EditRecipe,
+} from './edit/recipe';
+import type { LiveHistogram, ThresholdMode } from './edit/webgl-engine';
 import PhotoView, { decodedThumbnail, rememberDecodedPreview } from './PhotoView';
 import VideoStage from './VideoStage';
 import { prefetchViewerImage, setViewerFramePoolLimit } from './viewer-frame-cache';
@@ -139,6 +153,20 @@ export default function Viewer(props: {
   const [notice, setNotice] = createSignal('');
   const [busy, setBusy] = createSignal('');
   const [info, setInfo] = createSignal(false);
+  const [editOpen, setEditOpen] = createSignal(false);
+  const [editRecipe, setEditRecipe] = createSignal<EditRecipe>(
+    normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
+  );
+  const [editSaving, setEditSaving] = createSignal(false);
+  const [liveHistogram, setLiveHistogram] = createSignal<LiveHistogram | null>(null);
+  const [cropOverlay, setCropOverlay] = createSignal<CropOverlayKind>('thirds');
+  const [straightenActive, setStraightenActive] = createSignal(false);
+  const [eyedropperActive, setEyedropperActive] = createSignal(false);
+  const [showBefore, setShowBefore] = createSignal(false);
+  const [splitBeforeAfter, setSplitBeforeAfter] = createSignal(false);
+  const [thresholdMode, setThresholdMode] = createSignal<ThresholdMode>('none');
+  let editSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingEditSave: { id: string; recipe: EditRecipe } | null = null;
   const [cropMode, setCropMode] = createSignal(false);
   const [crop, setCrop] = createSignal<Crop>({ ...(initialKnown?.crop || fullCrop) });
   const [controls, setControls] = createSignal(true);
@@ -349,8 +377,9 @@ export default function Viewer(props: {
   });
   const currentPreviewKey = createMemo(() => {
     const current = asset();
+    const wantBase = cropMode() || editOpen();
     return current?.id === id() && current
-      ? imageRequestKey(current, cropMode(), !cropMode() && preferRaw() && current.kind === 'raw')
+      ? imageRequestKey(current, wantBase, !wantBase && preferRaw() && current.kind === 'raw')
       : false;
   });
   createEffect(
@@ -455,11 +484,17 @@ export default function Viewer(props: {
     }
   }
   async function loadAsset(nextId: string) {
+    void flushEditSave();
     const token = ++request;
     setPreviewFailed(false);
     setError('');
     setNotice('');
     setCropMode(false);
+    setStraightenActive(false);
+    setEyedropperActive(false);
+    setShowBefore(false);
+    setThresholdMode('none');
+    setLiveHistogram(null);
     setCropPreset('free');
     setCropSwapped(false);
 
@@ -473,6 +508,7 @@ export default function Viewer(props: {
       const rev = revisions.get(nextId) ?? immediate.preview_revision;
       setAsset({ ...immediate, ...(rev !== undefined ? { preview_revision: rev } : {}) });
       setCrop({ ...(immediate.crop || fullCrop) });
+      setEditRecipe(normalizeRecipe(immediate.edit, immediate.crop));
       setLoading(false);
     } else {
       setLoading(true);
@@ -513,6 +549,7 @@ export default function Viewer(props: {
           };
         });
         setCrop({ ...(next.crop || fullCrop) });
+        setEditRecipe(normalizeRecipe(next.edit, next.crop));
         document.title = `${next.filename} — Lumen`;
         // Only a viewer window names itself; inside the library window the title stays.
         if (desktop && !props.onClose) await getCurrentWindow().setTitle(document.title);
@@ -888,10 +925,18 @@ export default function Viewer(props: {
         if (!fs) viewerEnteredFullscreen = false;
       }
     };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === '\\' || event.code === 'Backslash') {
+        setShowBefore(false);
+      }
+    };
+    const handleBlur = () => setShowBefore(false);
     syncFullscreen();
     window.addEventListener('storage', syncStorage);
     window.addEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
     window.addEventListener('keydown', keyboard);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
     window.addEventListener('resize', syncFullscreen);
     document.addEventListener('fullscreenchange', syncFullscreen);
     onCleanup(() => {
@@ -899,9 +944,12 @@ export default function Viewer(props: {
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);
+      void flushEditSave();
       window.removeEventListener('storage', syncStorage);
       window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
       window.removeEventListener('keydown', keyboard);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
       window.removeEventListener('resize', syncFullscreen);
       document.removeEventListener('fullscreenchange', syncFullscreen);
       request++;
@@ -1271,8 +1319,22 @@ export default function Viewer(props: {
   }
   async function escape() {
     cancelPulse();
+    if (eyedropperActive()) {
+      setEyedropperActive(false);
+      return;
+    }
+    if (straightenActive()) {
+      setStraightenActive(false);
+      return;
+    }
     if (cropMode()) {
       setCropMode(false);
+      await flushEditSave();
+      return;
+    }
+    if (editOpen()) {
+      await flushEditSave();
+      setEditOpen(false);
       return;
     }
     try {
@@ -1377,8 +1439,10 @@ export default function Viewer(props: {
       void undoLatest();
       return;
     }
+    const isRangeInput =
+      event.target instanceof HTMLInputElement && event.target.type === 'range';
     if (
-      isTextEntry(event.target) ||
+      (isTextEntry(event.target) && !isRangeInput) ||
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
@@ -1387,15 +1451,72 @@ export default function Viewer(props: {
       return;
     activity();
     const key = event.key.toLowerCase();
+    if (
+      isRangeInput &&
+      ['arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'home', 'end', 'pageup', 'pagedown'].includes(
+        key,
+      )
+    )
+      return;
+    if ((event.key === '\\' || event.code === 'Backslash') && editOpen()) {
+      event.preventDefault();
+      setShowBefore(true);
+      return;
+    }
+    if (key === 'enter' && cropMode()) {
+      event.preventDefault();
+      setCropMode(false);
+      setStraightenActive(false);
+      void flushEditSave();
+      return;
+    }
+    if (key === 'o' && !event.shiftKey && cropMode()) {
+      event.preventDefault();
+      setCropOverlay((prev) => nextCropOverlay(prev));
+      return;
+    }
+    if (key === 'x' && !event.shiftKey && cropMode()) {
+      event.preventDefault();
+      swapCropAspectOrientation();
+      return;
+    }
+    if (key === 'w' && !event.shiftKey && editOpen() && !event.repeat) {
+      event.preventDefault();
+      setEyedropperActive((prev) => !prev);
+      return;
+    }
     if (key === 'arrowright') {
       event.preventDefault();
       move(1);
     } else if (key === 'arrowleft') {
       event.preventDefault();
       move(-1);
-    } else if (key === 'i') setInfo((value) => !value);
-    else if (key === 'c' && !event.shiftKey) beginCrop();
-    else if (key === 'f' && event.shiftKey && !event.repeat) {
+    } else if (key === 'i' && !event.shiftKey) {
+      setInfo((value) => {
+        const next = !value;
+        if (next && editOpen()) {
+          void flushEditSave();
+          setEditOpen(false);
+          setCropMode(false);
+        }
+        return next;
+      });
+    } else if (key === 'e' && !event.shiftKey && !event.repeat) {
+      event.preventDefault();
+      toggleEditPanel();
+    } else if (key === 'r' && event.shiftKey && !cropMode() && !event.repeat) {
+      event.preventDefault();
+      toggleRawMode(true);
+    } else if (key === 'r' && !event.shiftKey && !event.repeat) {
+      event.preventDefault();
+      if (cropMode()) {
+        setCropMode(false);
+        setStraightenActive(false);
+        void flushEditSave();
+      } else {
+        beginCrop();
+      }
+    } else if (key === 'f' && event.shiftKey && !event.repeat) {
       event.preventDefault();
       toggleFocus();
     } else if (key === 'f' && !event.shiftKey) void fullscreen();
@@ -1414,9 +1535,6 @@ export default function Viewer(props: {
     } else if (key === 'j' && !event.shiftKey && !cropMode() && !event.repeat) {
       event.preventDefault();
       toggleClipping(true);
-    } else if (key === 'r' && !event.shiftKey && !cropMode() && !event.repeat) {
-      event.preventDefault();
-      toggleRawMode(true);
     } else if (
       key === 'm' &&
       !event.shiftKey &&
@@ -1482,10 +1600,12 @@ export default function Viewer(props: {
   }
   async function changed(
     updated: Asset,
-    change: 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'refresh',
+    change: 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'edit' | 'refresh',
   ) {
     const revision =
-      change === 'crop' ? Date.now() : updated.preview_revision || revisions.get(updated.id);
+      change === 'crop' || change === 'edit'
+        ? Date.now()
+        : updated.preview_revision || revisions.get(updated.id);
     updated = { ...updated, preview_revision: revision };
     if (revision) revisions.set(updated.id, revision);
     if (updated.id === id()) setAsset(updated);
@@ -1756,13 +1876,125 @@ export default function Viewer(props: {
     const ratio = resolveAspectRatio(preset, swapped, dims.width, dims.height);
     if (ratio) setCrop((prev) => fitCropToAspect(prev, ratio, dims.width, dims.height));
   }
-  function beginCrop() {
-    if (!asset() || asset()!.kind === 'video' || busy()) return;
-    setCrop({ ...(asset()!.crop || fullCrop) });
+  function toggleEditPanel() {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy()) return;
+    if (editOpen()) {
+      void flushEditSave();
+      setEditOpen(false);
+      setCropMode(false);
+      setStraightenActive(false);
+      setEyedropperActive(false);
+      setShowBefore(false);
+      setThresholdMode('none');
+      return;
+    }
+    if (mode() === 'cull') setMode('view');
+    setInfo(false);
+    setEditRecipe(normalizeRecipe(current.edit, current.crop));
+    setCrop({ ...(current.crop || fullCrop) });
+    setEditOpen(true);
+    activity();
+  }
+
+  function handleRecipeChange(next: EditRecipe) {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    const normalized = normalizeRecipe(next);
+    setEditRecipe(normalized);
+    setCrop({ ...(normalized.geometry.crop || fullCrop) });
+    if (normalized.geometry.aspect_preset) {
+      setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
+    }
+    scheduleEditSave(current.id, normalized);
+  }
+
+  function scheduleEditSave(assetId: string, recipe: EditRecipe) {
+    pendingEditSave = { id: assetId, recipe };
+    clearTimeout(editSaveTimer);
+    editSaveTimer = setTimeout(() => {
+      void flushEditSave();
+    }, 550);
+  }
+
+  async function flushEditSave() {
+    clearTimeout(editSaveTimer);
+    editSaveTimer = undefined;
+    const task = pendingEditSave;
+    if (!task) return;
+    pendingEditSave = null;
+    const current = asset();
+    if (current && current.id === task.id && recipesEqual(current.edit, task.recipe)) {
+      return;
+    }
+    setEditSaving(true);
+    try {
+      const payload = serializeRecipeForApi(task.recipe);
+      const updated = await execute<Asset>('edit.set', {
+        id: task.id,
+        recipe: payload,
+      });
+      await changed(updated, 'edit');
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  async function resetAllEdits() {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    clearTimeout(editSaveTimer);
+    pendingEditSave = null;
+    setEditRecipe(defaultRecipe());
+    setCrop({ ...fullCrop });
     setCropPreset('free');
     setCropSwapped(false);
+    setEditSaving(true);
+    try {
+      const updated = await execute<Asset>('edit.reset', { id: current.id });
+      await changed(updated, 'edit');
+      setNotice('已复位全部编辑参数。');
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  function swapCropAspectOrientation() {
+    const preset = (editRecipe().geometry.aspect_preset || cropPreset() || 'free') as AspectPreset;
+    const nextSwapped = !cropSwapped();
+    setCropSwapped(nextSwapped);
+    if (preset === 'free' || preset === '1:1') return;
+    const dims = cropFrameDims();
+    const ratio = resolveAspectRatio(preset, nextSwapped, dims.width, dims.height);
+    if (ratio) {
+      const fitted = fitCropToAspect(crop(), ratio, dims.width, dims.height);
+      setCrop(fitted);
+      handleRecipeChange({
+        ...editRecipe(),
+        geometry: {
+          ...editRecipe().geometry,
+          crop: isFullCrop(fitted) ? null : fitted,
+        },
+      });
+    }
+  }
+
+  function beginCrop() {
+    if (!asset() || asset()!.kind === 'video' || busy()) return;
+    const current = asset()!;
+    if (mode() === 'cull') setMode('view');
+    const rec = editOpen() ? editRecipe() : normalizeRecipe(current.edit, current.crop);
+    setEditRecipe(rec);
+    setCrop({ ...(rec.geometry.crop || fullCrop) });
+    setCropPreset((rec.geometry.aspect_preset as AspectPreset) || 'free');
+    setCropSwapped(false);
+    setInfo(false);
+    setEditOpen(true);
     setCropMode(true);
-    setInfo(true);
     activity();
   }
   async function saveCrop() {
@@ -2008,18 +2240,41 @@ export default function Viewer(props: {
             </span>
             <IconButton
               size="sm"
+              icon="adjustments-horizontal"
+              label={
+                asset()?.kind === 'video'
+                  ? '视频暂不支持调色编辑'
+                  : editOpen()
+                    ? '收起编辑面板（E）'
+                    : '编辑（E）'
+              }
+              shortcut={asset()?.kind === 'video' ? undefined : 'E'}
+              pressed={editOpen()}
+              disabled={!asset() || asset()?.kind === 'video' || !!busy() || mode() === 'cull'}
+              onClick={toggleEditPanel}
+            />
+            <IconButton
+              size="sm"
               icon="crop"
               label={
                 asset()?.kind === 'video'
                   ? '视频不支持裁剪'
                   : cropMode()
-                    ? '退出裁剪'
-                    : '裁剪（C）'
+                    ? '退出裁剪（R）'
+                    : '裁剪（R）'
               }
-              shortcut={asset()?.kind === 'video' ? undefined : 'C'}
+              shortcut={asset()?.kind === 'video' ? undefined : 'R'}
               pressed={cropMode()}
               disabled={!asset() || asset()?.kind === 'video' || !!busy() || mode() === 'cull'}
-              onClick={() => (cropMode() ? setCropMode(false) : beginCrop())}
+              onClick={() => {
+                if (cropMode()) {
+                  setCropMode(false);
+                  setStraightenActive(false);
+                  void flushEditSave();
+                } else {
+                  beginCrop();
+                }
+              }}
             />
             <IconButton
               size="sm"
@@ -2043,7 +2298,17 @@ export default function Viewer(props: {
               label="影像信息（I）"
               shortcut="I"
               pressed={info()}
-              onClick={() => setInfo((value) => !value)}
+              onClick={() =>
+                setInfo((value) => {
+                  const next = !value;
+                  if (next && editOpen()) {
+                    void flushEditSave();
+                    setEditOpen(false);
+                    setCropMode(false);
+                  }
+                  return next;
+                })
+              }
             />
             <Show when={!props.onClose}>
               <IconButton
@@ -2248,7 +2513,18 @@ export default function Viewer(props: {
                   asset={current()}
                   cropMode={cropMode()}
                   crop={crop()}
-                  setCrop={setCrop}
+                  setCrop={(nextCrop) => {
+                    setCrop(nextCrop);
+                    if (editOpen()) {
+                      handleRecipeChange({
+                        ...editRecipe(),
+                        geometry: {
+                          ...editRecipe().geometry,
+                          crop: isFullCrop(nextCrop) ? null : nextCrop,
+                        },
+                      });
+                    }
+                  }}
                   onPrevious={() => move(-1)}
                   onNext={() => move(1)}
                   hasPrevious={!busy() && !cropMode() && index() > 0}
@@ -2264,6 +2540,39 @@ export default function Viewer(props: {
                   clippingEnabled={clippingEnabled()}
                   onToggleClipping={() => toggleClipping(false)}
                   cropAspect={cropAspect()}
+                  editActive={editOpen()}
+                  editRecipe={editRecipe()}
+                  cropOverlay={cropOverlay()}
+                  straightenActive={straightenActive()}
+                  eyedropperActive={eyedropperActive()}
+                  showBefore={showBefore()}
+                  splitBeforeAfter={splitBeforeAfter()}
+                  thresholdMode={thresholdMode()}
+                  onChangeAngle={(angle, nextCrop) => {
+                    setCrop(nextCrop);
+                    handleRecipeChange({
+                      ...editRecipe(),
+                      geometry: {
+                        ...editRecipe().geometry,
+                        angle,
+                        crop: isFullCrop(nextCrop) ? null : nextCrop,
+                      },
+                    });
+                  }}
+                  onFinishStraighten={() => setStraightenActive(false)}
+                  onSampleWb={(temp, tint) => {
+                    setEyedropperActive(false);
+                    handleRecipeChange({
+                      ...editRecipe(),
+                      wb: {
+                        mode: 'custom',
+                        temp,
+                        tint,
+                      },
+                    });
+                    setNotice(`已采样中性灰白平衡：${temp} K / 色调 ${tint >= 0 ? `+${tint}` : tint}`);
+                  }}
+                  onLiveHistogram={setLiveHistogram}
                   onPreviewStateChange={(state) => {
                     if (current().id !== id() || state.key !== currentPreviewKey()) return;
                     setPreviewKey(state.key);
@@ -2367,6 +2676,54 @@ export default function Viewer(props: {
             container.focus({ preventScroll: true });
             void trash(targets);
           }}
+        />
+      </Show>
+      <Show when={editOpen() && asset() && asset()!.kind !== 'video'}>
+        <EditPanel
+          asset={asset()!}
+          recipe={editRecipe()}
+          histogram={liveHistogram()}
+          cropActive={cropMode()}
+          cropOverlay={cropOverlay()}
+          cropSwapped={cropSwapped()}
+          straightenActive={straightenActive()}
+          eyedropperActive={eyedropperActive()}
+          clippingWarning={clippingEnabled()}
+          splitBeforeAfter={splitBeforeAfter()}
+          saving={editSaving()}
+          variants={asset()!.variants}
+          onSwitchVariant={(variantId) => {
+            if (variantId !== asset()!.id) {
+              void flushEditSave();
+              setId(variantId);
+            }
+          }}
+          onChangeRecipe={handleRecipeChange}
+          onToggleCrop={() => {
+            if (cropMode()) {
+              setCropMode(false);
+              setStraightenActive(false);
+              void flushEditSave();
+            } else {
+              setCropMode(true);
+            }
+          }}
+          onCycleOverlay={() => setCropOverlay((prev) => nextCropOverlay(prev))}
+          onSwapAspect={swapCropAspectOrientation}
+          onToggleStraighten={() => setStraightenActive((v) => !v)}
+          onToggleEyedropper={() => setEyedropperActive((v) => !v)}
+          onToggleClipping={() => toggleClipping(false)}
+          onToggleSplit={() => setSplitBeforeAfter((v) => !v)}
+          onThresholdMode={setThresholdMode}
+          onResetAll={() => void resetAllEdits()}
+          onClose={() => {
+            void flushEditSave();
+            setEditOpen(false);
+            setCropMode(false);
+            setStraightenActive(false);
+            setEyedropperActive(false);
+          }}
+          onNotify={(msg) => setNotice(msg)}
         />
       </Show>
       <Show when={info() && asset()}>

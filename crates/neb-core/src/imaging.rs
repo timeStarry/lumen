@@ -13,7 +13,10 @@ use image::{
 };
 use serde_json::{json, Value};
 
-use crate::{Crop, PreviewImage, PreviewTier};
+use crate::{
+    pipeline::{self, AiProxyProfile, ImageAnalysis},
+    Crop, EditRecipe, PreviewImage, PreviewTier,
+};
 
 pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 120_000_000;
@@ -1067,6 +1070,306 @@ pub fn preview_with_options(
     encode_preview_tier_owned(frame, tier)
 }
 
+/// Preview entry point supporting full `EditRecipe`.
+/// When `edit` is `None`, identity, or axis-aligned crop only, delegates directly
+/// to `preview_with_options` so the v0.2.7 SMB zero-reencode passthrough path stays 100% untouched.
+pub fn preview_with_edit(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    tier: PreviewTier,
+    prefer_raw: bool,
+) -> Result<PreviewImage> {
+    let Some(recipe) = edit.filter(|r| !r.is_identity()) else {
+        return preview_with_options(path, None, tier, prefer_raw);
+    };
+    if !recipe.has_non_crop_edits() {
+        return preview_with_options(path, recipe.geometry.crop, tier, prefer_raw);
+    }
+    let ext = extension(path);
+    if kind(&ext) == Some("video") {
+        return video_preview(path, tier);
+    }
+    // Decode uncropped source at sufficient resolution so crops stay sharp after resampling.
+    let decode_cap = if let Some(crop) = recipe.geometry.crop {
+        let min_scale = crop.width.min(crop.height).max(0.2);
+        ((f64::from(tier.pixels()) / min_scale).ceil() as u32).clamp(tier.pixels(), 4096)
+    } else {
+        tier.pixels()
+    };
+    let mut frame = render_frame(
+        path,
+        None,
+        Some(decode_cap),
+        !prefer_raw && tier.prefers_embedded(),
+        prefer_raw,
+    )?;
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let rgb = frame.image.to_rgb8();
+    let edited = pipeline::apply_edit_recipe(&rgb, recipe, src_gamut, src_gamut);
+    frame.image = DynamicImage::ImageRgb8(edited);
+    if let Some(crop) = recipe.geometry.crop {
+        frame.coordinate_mapping.crop = crop;
+    }
+    encode_preview_tier_owned(frame, tier)
+}
+
+/// Applies an `EditRecipe` onto an already-rendered JPEG preview (e.g., remote cached base preview).
+pub fn render_edited_rgb_from_jpeg(
+    jpeg: &[u8],
+    edit: &EditRecipe,
+    to_srgb: bool,
+) -> Result<(RgbImage, Option<Vec<u8>>)> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG is unreadable")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
+    img.apply_orientation(orientation);
+    let src_gamut =
+        crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let dst_gamut = if to_srgb {
+        crate::icc::KnownGamut::Srgb
+    } else {
+        src_gamut
+    };
+    let edited = pipeline::apply_edit_recipe(&img.to_rgb8(), edit, src_gamut, dst_gamut);
+    let out_icc = if to_srgb {
+        Some(crate::icc::srgb_icc())
+    } else {
+        icc
+    };
+    Ok((edited, out_icc))
+}
+
+pub fn encode_srgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
+    let mut bytes = Cursor::new(Vec::new());
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality.clamp(30, 100));
+    encoder.set_icc_profile(crate::icc::srgb_icc())?;
+    encoder.encode_image(rgb)?;
+    Ok(bytes.into_inner())
+}
+
+/// Applies an `EditRecipe` onto an already-rendered JPEG preview and re-encodes preserving ICC.
+pub fn apply_edit_to_preview_jpeg(
+    jpeg: &[u8],
+    edit: &EditRecipe,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let (edited_rgb, out_icc) = render_edited_rgb_from_jpeg(jpeg, edit, false)?;
+    let mut bytes = Cursor::new(Vec::new());
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality.clamp(30, 100));
+    if let Some(icc) = out_icc {
+        encoder.set_icc_profile(icc)?;
+    }
+    encoder.encode_image(&edited_rgb)?;
+    Ok((bytes.into_inner(), edited_rgb.width(), edited_rgb.height()))
+}
+
+/// Renders an AI Vision Proxy from an already-fetched JPEG (for remote assets).
+pub fn render_ai_proxy_from_jpeg(
+    jpeg: &[u8],
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    compare_before: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+) -> Result<AiProxyRender> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG is unreadable")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
+    img.apply_orientation(orientation);
+    let src_gamut =
+        crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let full_rgb = img.to_rgb8();
+    finish_ai_proxy_from_rgb(
+        full_rgb,
+        src_gamut,
+        base_edit,
+        sandbox_edit,
+        profile,
+        compare_before,
+        metadata,
+        focus_center,
+    )
+}
+
+/// Renders a numbered sRGB contact sheet (up to 16 tiles) from preview JPEGs.
+pub fn render_contact_sheet_from_jpegs(
+    tiles: &[(usize, Vec<u8>)],
+    tile_size: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let mut decoded = Vec::with_capacity(tiles.len().min(16));
+    for (idx, jpeg) in tiles.iter().take(16) {
+        let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+        reader.limits(image_limits());
+        let mut decoder = reader
+            .into_decoder()
+            .context("E_DECODE: Tile JPEG is unreadable")?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let icc = decoder.icc_profile().ok().flatten();
+        let mut img =
+            DynamicImage::from_decoder(decoder).context("E_DECODE: Tile decode failed")?;
+        img.apply_orientation(orientation);
+        let src_gamut =
+            crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+        let mut rgb = img.to_rgb8();
+        if src_gamut != crate::icc::KnownGamut::Srgb {
+            crate::icc::convert_rgb_image(&mut rgb, src_gamut, crate::icc::KnownGamut::Srgb);
+        }
+        decoded.push((*idx, rgb));
+    }
+    let sheet = pipeline::render_contact_sheet(&decoded, tile_size);
+    let jpeg = encode_srgb_jpeg(&sheet, 80)?;
+    Ok((jpeg, sheet.width(), sheet.height()))
+}
+
+#[derive(Debug, Clone)]
+pub struct AiProxyRender {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub detail_crop_jpeg: Option<Vec<u8>>,
+    pub detail_crop_size: Option<(u32, u32)>,
+    pub analysis: ImageAnalysis,
+}
+
+/// Renders a token-efficient sRGB color-managed proxy for multimodal AI agents,
+/// supporting sandbox recipe evaluation (`--recipe`), Before/After comparison sprites,
+/// and 1:1 focus/center detail crops (`ai-detail`).
+pub fn render_ai_proxy(
+    path: &Path,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    compare_before: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+) -> Result<AiProxyRender> {
+    let decode_cap = match profile {
+        AiProxyProfile::AiDetail => None, // Need native pixels for 1:1 512px detail crop
+        AiProxyProfile::AiEdit => Some(2048),
+        AiProxyProfile::AiTriage => Some(1024),
+    };
+    let frame = render_frame(path, None, decode_cap, true, false)?;
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    finish_ai_proxy_from_rgb(
+        frame.image.to_rgb8(),
+        src_gamut,
+        base_edit,
+        sandbox_edit,
+        profile,
+        compare_before,
+        metadata,
+        focus_center,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ai_proxy_from_rgb(
+    full_rgb: RgbImage,
+    src_gamut: crate::icc::KnownGamut,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    compare_before: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+) -> Result<AiProxyRender> {
+    let effective = sandbox_edit.or(base_edit);
+    let after_full = if let Some(recipe) = effective.filter(|r| !r.is_identity()) {
+        pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+    } else if src_gamut != crate::icc::KnownGamut::Srgb {
+        let mut converted = full_rgb.clone();
+        crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+        converted
+    } else {
+        full_rgb.clone()
+    };
+
+    let analysis = pipeline::analyze_rgb_image(&after_full, metadata);
+
+    let (detail_crop_jpeg, detail_crop_size) = if profile == AiProxyProfile::AiDetail {
+        let w = after_full.width();
+        let h = after_full.height();
+        let crop_dim = 512_u32.min(w).min(h).max(1);
+        let (cx_norm, cy_norm) = focus_center.unwrap_or((0.5, 0.5));
+        let cx = (cx_norm.clamp(0.0, 1.0) * f64::from(w)).round() as u32;
+        let cy = (cy_norm.clamp(0.0, 1.0) * f64::from(h)).round() as u32;
+        let x0 = cx
+            .saturating_sub(crop_dim / 2)
+            .min(w.saturating_sub(crop_dim));
+        let y0 = cy
+            .saturating_sub(crop_dim / 2)
+            .min(h.saturating_sub(crop_dim));
+        let sub = image::imageops::crop_imm(&after_full, x0, y0, crop_dim, crop_dim).to_image();
+        let bytes = encode_srgb_jpeg(&sub, profile.jpeg_quality())?;
+        (Some(bytes), Some((sub.width(), sub.height())))
+    } else {
+        (None, None)
+    };
+
+    let main_rgb = if compare_before {
+        let before_srgb = if let Some(recipe) = base_edit.filter(|r| !r.is_identity()) {
+            pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+        } else if src_gamut != crate::icc::KnownGamut::Srgb {
+            let mut converted = full_rgb;
+            crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+            converted
+        } else {
+            full_rgb
+        };
+        pipeline::render_before_after_sprite(&before_srgb, &after_full, profile.max_edge())
+    } else {
+        DynamicImage::ImageRgb8(after_full)
+            .thumbnail(profile.max_edge(), profile.max_edge())
+            .to_rgb8()
+    };
+
+    let width = main_rgb.width();
+    let height = main_rgb.height();
+    let jpeg = encode_srgb_jpeg(&main_rgb, profile.jpeg_quality())?;
+    Ok(AiProxyRender {
+        jpeg,
+        width,
+        height,
+        detail_crop_jpeg,
+        detail_crop_size,
+        analysis,
+    })
+}
+
+pub fn analyze_image_file(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    metadata: &BTreeMap<String, String>,
+) -> Result<ImageAnalysis> {
+    let frame = render_frame(path, None, Some(1024), true, false)?;
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let rgb = frame.image.to_rgb8();
+    let processed = if let Some(recipe) = edit.filter(|r| !r.is_identity()) {
+        pipeline::apply_edit_recipe(&rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+    } else if src_gamut != crate::icc::KnownGamut::Srgb {
+        let mut converted = rgb;
+        crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+        converted
+    } else {
+        rgb
+    };
+    Ok(pipeline::analyze_rgb_image(&processed, metadata))
+}
+
 fn video_preview(path: &Path, tier: PreviewTier) -> Result<PreviewImage> {
     let info = crate::video::inspect_path(path)?;
     #[cfg(target_os = "macos")]
@@ -1158,6 +1461,20 @@ pub fn downsample_preview(higher: &PreviewImage, tier: PreviewTier) -> Result<Pr
 pub fn histogram(path: &Path, crop: Option<Crop>) -> Result<Value> {
     let (image, source) = render(path, crop, Some(2048))?;
     histogram_image(image, source)
+}
+
+pub fn histogram_with_edit(path: &Path, edit: Option<&EditRecipe>) -> Result<Value> {
+    let Some(recipe) = edit.filter(|r| !r.is_identity()) else {
+        return histogram(path, None);
+    };
+    if !recipe.has_non_crop_edits() {
+        return histogram(path, recipe.geometry.crop);
+    }
+    let frame = render_frame(path, None, Some(2048), true, false)?;
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let edited = pipeline::apply_edit_recipe(&frame.image.to_rgb8(), recipe, src_gamut, src_gamut);
+    histogram_image(DynamicImage::ImageRgb8(edited), frame.source)
 }
 
 /// Histogram of an already rendered preview JPEG, so a cached tier answers
@@ -1703,6 +2020,16 @@ pub fn export_with_options(
     destination: &Path,
     options: ExportOptions,
 ) -> Result<Value> {
+    let edit = crop.map(EditRecipe::from_crop);
+    export_with_edit(path, edit.as_ref(), destination, options)
+}
+
+pub fn export_with_edit(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    destination: &Path,
+    options: ExportOptions,
+) -> Result<Value> {
     ensure!(
         matches!(extension(destination).as_str(), "jpg" | "jpeg"),
         "E_INVALID: Export destination must end in .jpg or .jpeg"
@@ -1729,33 +2056,69 @@ pub fn export_with_options(
         parent.is_dir(),
         "E_NOT_FOUND: Export destination folder does not exist"
     );
-    let frame = render_frame(path, crop, None, false, false)?;
-    let resized = match options.max_edge {
-        Some(edge) if frame.image.width() > edge || frame.image.height() > edge => frame
-            .image
-            .resize(edge, edge, image::imageops::FilterType::Lanczos3),
-        _ => frame.image,
+    let has_non_crop = edit.is_some_and(EditRecipe::has_non_crop_edits);
+    let legacy_crop = if has_non_crop {
+        None
+    } else {
+        edit.and_then(|e| e.geometry.crop)
     };
-    let mut rgb = resized.to_rgb8();
-    let out_icc = match options.color_space {
-        ExportColorSpace::Preserve => frame.icc,
-        target => {
-            let target_gamut = match target {
-                ExportColorSpace::Srgb => crate::icc::KnownGamut::Srgb,
-                ExportColorSpace::DisplayP3 => crate::icc::KnownGamut::DisplayP3,
-                ExportColorSpace::AdobeRgb => crate::icc::KnownGamut::AdobeRgb,
-                ExportColorSpace::Preserve => unreachable!(),
-            };
-            if let Some(source_gamut) = crate::icc::detect_gamut(frame.icc.as_deref()) {
-                crate::icc::convert_rgb_image(&mut rgb, source_gamut, target_gamut);
+    let frame = render_frame(path, legacy_crop, None, false, false)?;
+    let (mut rgb, out_icc) = if let Some(recipe) = edit.filter(|r| r.has_non_crop_edits()) {
+        let source_gamut =
+            crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+        let (target_gamut, out_icc) = match options.color_space {
+            ExportColorSpace::Preserve => (source_gamut, frame.icc),
+            ExportColorSpace::Srgb => (crate::icc::KnownGamut::Srgb, Some(crate::icc::srgb_icc())),
+            ExportColorSpace::DisplayP3 => (
+                crate::icc::KnownGamut::DisplayP3,
+                Some(crate::icc::display_p3_icc()),
+            ),
+            ExportColorSpace::AdobeRgb => (
+                crate::icc::KnownGamut::AdobeRgb,
+                Some(crate::icc::adobe_rgb_1998_icc()),
+            ),
+        };
+        let edited =
+            pipeline::apply_edit_recipe(&frame.image.to_rgb8(), recipe, source_gamut, target_gamut);
+        let resized = match options.max_edge {
+            Some(edge) if edited.width() > edge || edited.height() > edge => {
+                DynamicImage::ImageRgb8(edited)
+                    .resize(edge, edge, image::imageops::FilterType::Lanczos3)
+                    .to_rgb8()
             }
-            Some(match target_gamut {
-                crate::icc::KnownGamut::Srgb => crate::icc::srgb_icc(),
-                crate::icc::KnownGamut::DisplayP3 => crate::icc::display_p3_icc(),
-                crate::icc::KnownGamut::AdobeRgb => crate::icc::adobe_rgb_1998_icc(),
-            })
-        }
+            _ => edited,
+        };
+        (resized, out_icc)
+    } else {
+        let resized = match options.max_edge {
+            Some(edge) if frame.image.width() > edge || frame.image.height() > edge => frame
+                .image
+                .resize(edge, edge, image::imageops::FilterType::Lanczos3),
+            _ => frame.image,
+        };
+        let mut rgb = resized.to_rgb8();
+        let out_icc = match options.color_space {
+            ExportColorSpace::Preserve => frame.icc,
+            target => {
+                let target_gamut = match target {
+                    ExportColorSpace::Srgb => crate::icc::KnownGamut::Srgb,
+                    ExportColorSpace::DisplayP3 => crate::icc::KnownGamut::DisplayP3,
+                    ExportColorSpace::AdobeRgb => crate::icc::KnownGamut::AdobeRgb,
+                    ExportColorSpace::Preserve => unreachable!(),
+                };
+                if let Some(source_gamut) = crate::icc::detect_gamut(frame.icc.as_deref()) {
+                    crate::icc::convert_rgb_image(&mut rgb, source_gamut, target_gamut);
+                }
+                Some(match target_gamut {
+                    crate::icc::KnownGamut::Srgb => crate::icc::srgb_icc(),
+                    crate::icc::KnownGamut::DisplayP3 => crate::icc::display_p3_icc(),
+                    crate::icc::KnownGamut::AdobeRgb => crate::icc::adobe_rgb_1998_icc(),
+                })
+            }
+        };
+        (rgb, out_icc)
     };
+    let _ = &mut rgb;
 
     let width = rgb.width();
     let height = rgb.height();

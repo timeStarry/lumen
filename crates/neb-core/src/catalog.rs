@@ -15,10 +15,11 @@ use uuid::Uuid;
 
 use crate::{
     capture_time::{self, CaptureStatus, CaptureTime},
-    imaging, Asset, Crop, Library, Location, PreviewImage, PreviewMemory, PreviewTier,
+    imaging, Asset, Crop, EditRecipe, Library, Location, PreviewImage, PreviewMemory, PreviewTier,
 };
 
 mod collections;
+mod edit;
 mod nikon_upgrade;
 mod query;
 mod scan;
@@ -38,7 +39,7 @@ pub struct Core {
 }
 
 const LEGACY_V8_ASSET_COLUMNS: &str = "id,library_id,path,filename,extension,kind,size,modified_at,width,height,rating,metadata_json,crop_json,availability,source_key,created_at,captured_at,captured_at_checked,flag,key";
-pub(super) const ASSET_COLUMNS: &str = "id,library_id,path,filename,extension,kind,size,modified_at,width,height,rating,metadata_json,crop_json,availability,source_key,created_at,captured_at,captured_at_checked,flag,key,color_label";
+pub(super) const ASSET_COLUMNS: &str = "id,library_id,path,filename,extension,kind,size,modified_at,width,height,rating,metadata_json,crop_json,availability,source_key,created_at,captured_at,captured_at_checked,flag,key,color_label,edit_json";
 const LIBRARY_COLUMNS: &str =
     "id,name,root,created_at,storage_id,source_prefix,hidden,pair_raw_jpeg,location_id";
 // Bump when inspection semantics change. This lives only in the private cache
@@ -59,7 +60,7 @@ impl Core {
         let migration = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = migration.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            (0..=14).contains(&version),
+            (0..=15).contains(&version),
             "E_SCHEMA: Catalog was created by a newer version of Nebulume"
         );
         // The preview branch used 9/10 for import options and search indexes;
@@ -122,6 +123,15 @@ impl Core {
                     && has_column(&migration, "collections", "id")?
                     && has_column(&migration, "keywords", "id")?,
                 "E_SCHEMA: Unrecognized catalog v14 schema; catalog unchanged"
+            );
+        }
+        if version >= 15 {
+            ensure!(
+                has_column(&migration, "assets", "edit_json")?
+                    && has_column(&migration, "edit_snapshots", "id")?
+                    && has_column(&migration, "edit_presets", "id")?
+                    && has_column(&migration, "edit_batches", "id")?,
+                "E_SCHEMA: Unrecognized catalog v15 schema; catalog unchanged"
             );
         }
         if version == 0 {
@@ -481,6 +491,64 @@ impl Core {
                  PRAGMA user_version=14;",
             )?;
         }
+        if version < 15 {
+            if !has_column(&migration, "assets", "edit_json")? {
+                migration.execute_batch("ALTER TABLE assets ADD COLUMN edit_json TEXT;")?;
+            }
+            // Backfill legacy crop_json records into sparse EditRecipe v1 JSON.
+            let crops: Vec<(String, String)> = {
+                let mut stmt = migration.prepare(
+                    "SELECT id, crop_json FROM assets WHERE crop_json IS NOT NULL AND edit_json IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            {
+                let mut upd = migration.prepare("UPDATE assets SET edit_json=?1 WHERE id=?2")?;
+                for (asset_id, crop_raw) in crops {
+                    if let Ok(crop) = serde_json::from_str::<Crop>(&crop_raw) {
+                        if let Ok(Some(recipe)) = EditRecipe::from_crop(crop).into_non_identity() {
+                            if let Ok(encoded) = serde_json::to_string(&recipe) {
+                                upd.execute(params![encoded, asset_id])?;
+                            }
+                        }
+                    }
+                }
+            }
+            migration.execute_batch(
+                "CREATE TABLE IF NOT EXISTS edit_snapshots(
+                     id TEXT PRIMARY KEY NOT NULL,
+                     asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     source TEXT NOT NULL DEFAULT 'user' CHECK(source IN ('user','auto','ai')),
+                     edit_json TEXT,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS edit_snapshots_asset ON edit_snapshots(asset_id, created_at DESC);
+                 CREATE TABLE IF NOT EXISTS edit_presets(
+                     id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL,
+                     category TEXT NOT NULL DEFAULT '自定义',
+                     edit_json TEXT NOT NULL,
+                     sections_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS edit_presets_category ON edit_presets(category, name);
+                 CREATE TABLE IF NOT EXISTS edit_batches(
+                     id TEXT PRIMARY KEY NOT NULL,
+                     label TEXT NOT NULL,
+                     source TEXT NOT NULL DEFAULT 'user' CHECK(source IN ('user','auto','ai')),
+                     items_json TEXT NOT NULL,
+                     undone INTEGER NOT NULL DEFAULT 0 CHECK(undone IN (0,1)),
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS edit_batches_created ON edit_batches(created_at DESC);
+                 PRAGMA user_version=15;",
+            )?;
+        }
         migration.execute_batch(
             "CREATE TABLE IF NOT EXISTS app_settings(
                 key TEXT PRIMARY KEY NOT NULL,
@@ -714,28 +782,11 @@ impl Core {
                     crop: Crop,
                 }
                 let args: CropArgs = parse(params)?;
-                args.crop.validate()?;
-                let current = self.asset(&args.id)?;
-                ensure!(
-                    current.kind != "video",
-                    "E_UNSUPPORTED: 视频暂不支持画面裁剪"
-                );
-                let changed = self.db()?.execute(
-                    "UPDATE assets SET crop_json=?1 WHERE id=?2",
-                    params![serde_json::to_string(&args.crop)?, args.id],
-                )?;
-                ensure!(changed == 1, "E_NOT_FOUND: Asset does not exist");
-                self.sync_xmp_if_enabled(std::slice::from_ref(&args.id));
-                Ok(serde_json::to_value(self.asset(&args.id)?)?)
+                self.set_asset_crop_synced(&args.id, Some(args.crop))
             }
             "asset.reset_crop" => {
                 let id = id(&params)?;
-                let changed = self
-                    .db()?
-                    .execute("UPDATE assets SET crop_json=NULL WHERE id=?1", [&id])?;
-                ensure!(changed == 1, "E_NOT_FOUND: Asset does not exist");
-                self.sync_xmp_if_enabled(std::slice::from_ref(&id));
-                Ok(serde_json::to_value(self.asset(&id)?)?)
+                self.set_asset_crop_synced(&id, None)
             }
             "asset.preview" => {
                 #[derive(Deserialize)]
@@ -761,7 +812,8 @@ impl Core {
                     "E_UNSUPPORTED: 视频暂不支持静态直方图"
                 );
                 let path = self.checked_asset_path(&asset)?;
-                imaging::histogram(&path, asset.crop)
+                let effective = asset.effective_edit();
+                imaging::histogram_with_edit(&path, effective.as_ref())
             }
             "asset.focus" => {
                 let asset = self.asset(&id(&params)?)?;
@@ -785,9 +837,10 @@ impl Core {
                     "E_UNSUPPORTED: 视频不支持图片预设冲印导出，请使用“导出原片”"
                 );
                 let path = self.checked_asset_path(&asset)?;
-                imaging::export_with_options(
+                let effective = asset.effective_edit();
+                imaging::export_with_edit(
                     &path,
-                    asset.crop,
+                    effective.as_ref(),
                     Path::new(&args.destination),
                     imaging::ExportOptions {
                         max_edge: args.max_edge,
@@ -818,10 +871,15 @@ impl Core {
             }
             "asset.xmp.write" => self.write_xmp_sidecars(parse(params)?),
             "asset.xmp.read" => self.read_xmp_sidecars(parse(params)?),
-            other => match self.dispatch_collection_or_keyword(other, params)? {
-                Some(value) => Ok(value),
-                None => bail!("E_NOT_FOUND: Unknown core command {command}"),
-            },
+            other => {
+                if let Some(value) = self.dispatch_edit(other, params.clone())? {
+                    return Ok(value);
+                }
+                match self.dispatch_collection_or_keyword(other, params)? {
+                    Some(value) => Ok(value),
+                    None => bail!("E_NOT_FOUND: Unknown core command {command}"),
+                }
+            }
         }
     }
 
@@ -2299,8 +2357,17 @@ impl Core {
                 }
             }
         }
-        let crop = if uncropped { None } else { asset.crop };
-        let image = Arc::new(imaging::preview_with_options(path, crop, tier, prefer_raw)?);
+        let effective = if uncropped {
+            None
+        } else {
+            asset.effective_edit()
+        };
+        let image = Arc::new(imaging::preview_with_edit(
+            path,
+            effective.as_ref(),
+            tier,
+            prefer_raw,
+        )?);
         self.previews.put(key, Arc::clone(&image));
         Ok(image)
     }
@@ -2315,13 +2382,22 @@ impl Core {
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
         let crop = if uncropped { None } else { asset.crop };
-        Ok(format!(
+        let base = format!(
             "{}:{}:{}:{}",
             asset.id,
             stamp,
             info.len(),
             serde_json::to_string(&crop)?
-        ))
+        );
+        if uncropped {
+            return Ok(base);
+        }
+        if let Some(edit) = asset.effective_edit() {
+            if edit.has_non_crop_edits() {
+                return Ok(format!("{base}:e={}", edit.stable_hash()));
+            }
+        }
+        Ok(base)
     }
 }
 
@@ -2570,6 +2646,19 @@ pub(super) fn asset_row(row: &Row<'_>) -> rusqlite::Result<Asset> {
             })
         })
         .transpose()?;
+    let edit_raw: Option<String> = row.get(21)?;
+    let edit: Option<EditRecipe> = edit_raw
+        .map(|value| {
+            serde_json::from_str(&value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    21,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()?;
+    let has_edits = crop.is_some() || edit.as_ref().is_some_and(|e| !e.is_identity());
     Ok(Asset {
         id: row.get(0)?,
         library_id: row.get(1)?,
@@ -2584,6 +2673,9 @@ pub(super) fn asset_row(row: &Row<'_>) -> rusqlite::Result<Asset> {
         rating: row.get(10)?,
         metadata: json_column(row, 11)?,
         crop,
+        edit,
+        has_edits,
+        external_xmp_advanced: false,
         availability: row.get(13)?,
         source_key: row.get(14)?,
         created_at: row.get(15)?,

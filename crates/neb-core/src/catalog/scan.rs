@@ -106,6 +106,7 @@ struct PreparedLocalUpsert {
     initial_flag: Option<String>,
     initial_color_label: Option<String>,
     initial_crop_json: Option<String>,
+    initial_edit_json: Option<String>,
     initial_keywords: Vec<String>,
 }
 
@@ -795,7 +796,7 @@ impl Core {
             if !upserts.is_empty() {
                 let mut upsert_stmt = tx.prepare_cached(LOCAL_UPSERT_SQL)?;
                 let mut sidecar_stmt = tx.prepare_cached(
-                    "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json) WHERE id=?5",
+                    "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json),edit_json=COALESCE(?5,edit_json) WHERE id=?6",
                 )?;
                 for item in upserts.drain(..) {
                     upsert_stmt.execute(params![
@@ -824,12 +825,14 @@ impl Core {
                             || item.initial_flag.is_some()
                             || item.initial_color_label.is_some()
                             || item.initial_crop_json.is_some()
+                            || item.initial_edit_json.is_some()
                         {
                             sidecar_stmt.execute(params![
                                 item.initial_rating,
                                 item.initial_flag,
                                 item.initial_color_label,
                                 item.initial_crop_json,
+                                item.initial_edit_json,
                                 item.id,
                             ])?;
                         }
@@ -1017,18 +1020,26 @@ impl Core {
         )?;
         if is_new {
             if let Ok(Some(sidecar)) = crate::xmp::read_sidecar_for_image(&path) {
-                let crop_json = sidecar
-                    .crop
-                    .and_then(|c| c)
-                    .and_then(|c| serde_json::to_string(&c).ok());
+                let crop_val = sidecar
+                    .edit
+                    .as_ref()
+                    .and_then(|e| e.geometry.crop)
+                    .or_else(|| sidecar.crop.and_then(|c| c));
+                let crop_json = crop_val.and_then(|c| serde_json::to_string(&c).ok());
+                let edit_json = sidecar
+                    .edit
+                    .as_ref()
+                    .filter(|e| !e.is_identity())
+                    .and_then(|e| serde_json::to_string(e).ok());
                 if sidecar.rating.is_some()
                     || sidecar.flag.is_some()
                     || sidecar.color_label.is_some()
                     || crop_json.is_some()
+                    || edit_json.is_some()
                 {
                     self.db()?.execute(
-                        "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json) WHERE id=?5",
-                        params![sidecar.rating, sidecar.flag, sidecar.color_label, crop_json, id],
+                        "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json),edit_json=COALESCE(?5,edit_json) WHERE id=?6",
+                        params![sidecar.rating, sidecar.flag, sidecar.color_label, crop_json, edit_json, id],
                     )?;
                 }
                 if !sidecar.keywords.is_empty() {
@@ -1079,27 +1090,43 @@ fn prepare_discovered_upsert(
         .map(|known| known.id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let inspected = inspect_file_metadata(&item.path, item.size)?;
-    let (initial_rating, initial_flag, initial_color_label, initial_crop_json, initial_keywords) =
-        if is_new && has_xmp_sidecar(xmp_keys, &item.path) {
-            match crate::xmp::read_sidecar_for_image(&item.path)
-                .ok()
-                .flatten()
-            {
-                Some(sidecar) => (
+    let (
+        initial_rating,
+        initial_flag,
+        initial_color_label,
+        initial_crop_json,
+        initial_edit_json,
+        initial_keywords,
+    ) = if is_new && has_xmp_sidecar(xmp_keys, &item.path) {
+        match crate::xmp::read_sidecar_for_image(&item.path)
+            .ok()
+            .flatten()
+        {
+            Some(sidecar) => {
+                let crop_val = sidecar
+                    .edit
+                    .as_ref()
+                    .and_then(|e| e.geometry.crop)
+                    .or_else(|| sidecar.crop.and_then(|c| c));
+                let edit_json = sidecar
+                    .edit
+                    .as_ref()
+                    .filter(|e| !e.is_identity())
+                    .and_then(|e| serde_json::to_string(e).ok());
+                (
                     sidecar.rating,
                     sidecar.flag,
                     sidecar.color_label,
-                    sidecar
-                        .crop
-                        .and_then(|c| c)
-                        .and_then(|c| serde_json::to_string(&c).ok()),
+                    crop_val.and_then(|c| serde_json::to_string(&c).ok()),
+                    edit_json,
                     sidecar.keywords,
-                ),
-                None => (None, None, None, None, Vec::new()),
+                )
             }
-        } else {
-            (None, None, None, None, Vec::new())
-        };
+            None => (None, None, None, None, None, Vec::new()),
+        }
+    } else {
+        (None, None, None, None, None, Vec::new())
+    };
     let filename = item
         .path
         .file_name()
@@ -1127,6 +1154,7 @@ fn prepare_discovered_upsert(
         initial_flag,
         initial_color_label,
         initial_crop_json,
+        initial_edit_json,
         initial_keywords,
     })
 }

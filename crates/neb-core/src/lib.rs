@@ -7,6 +7,7 @@ pub mod cache;
 pub mod capture_time;
 mod catalog;
 mod cr3;
+pub mod edit;
 mod embedded_preview;
 mod focus_points;
 mod icc;
@@ -19,6 +20,7 @@ mod macos_imageio;
 mod macos_video;
 mod model;
 mod nikon_raw;
+pub mod pipeline;
 pub mod preview;
 pub mod recycle;
 mod remote_exif;
@@ -27,15 +29,25 @@ pub mod xmp;
 
 pub use cache::{CacheLease, CacheManager, Reservation};
 pub use catalog::{compute_xmp_update, Core, PendingXmpUpdate};
+pub use edit::{
+    constrain_rotated_crop, ColorEdit, DetailEdit, EditRecipe, GeometryEdit, OpticsEdit, ToneEdit,
+    WhiteBalanceEdit, EDIT_RECIPE_VERSION,
+};
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};
 pub use imaging::{
-    downsample_preview, export_original_file, export_original_from_reader, fallback_video_slate,
-    histogram_from_jpeg, remote_preview, remote_preview_bundle, stream_preview_from_bytes,
-    ExportColorSpace, ExportOptions,
+    analyze_image_file, apply_edit_to_preview_jpeg, downsample_preview, encode_srgb_jpeg,
+    export_original_file, export_original_from_reader, export_with_edit, fallback_video_slate,
+    histogram_from_jpeg, preview_with_edit, remote_preview, remote_preview_bundle, render_ai_proxy,
+    render_ai_proxy_from_jpeg, render_contact_sheet_from_jpegs, render_edited_rgb_from_jpeg,
+    stream_preview_from_bytes, AiProxyRender, ExportColorSpace, ExportOptions,
 };
 pub use ingest_records::{Card, CardIdentity, ImportBatch, ImportPreset};
-pub use model::{Asset, Collection, Crop, Library, Location, ScanProgress, ScanReport};
+pub use model::{
+    Asset, Collection, Crop, EditBatchSummary, EditPreset, EditSnapshot, Library, Location,
+    ScanProgress, ScanReport,
+};
+pub use pipeline::{AiProxyProfile, ImageAnalysis};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
 
 pub fn image_kind(extension: &str) -> Option<&'static str> {
@@ -87,7 +99,20 @@ pub fn capabilities() -> serde_json::Value {
             "mode": "explicit recorded area coordinates, normalized to oriented full image",
             "limitations": "JPEG/classic TIFF only; selected area does not confirm achieved focus. Other vendors/versions and point-grid-only records are unsupported. No inferred positions or private MakerNote fields are returned."
         },
-        "editing": ["normalized_non_destructive_crop", "reset_crop", "jpeg_export_no_overwrite", "xmp_sidecar_sync"],
+        "editing": [
+            "normalized_non_destructive_crop",
+            "straighten_and_rotate",
+            "linear_tone_and_wb",
+            "oklab_color",
+            "wavelet_denoise_and_sharpen",
+            "optics_correction",
+            "edit_snapshots",
+            "edit_presets",
+            "atomic_edit_batch_undo",
+            "reset_crop",
+            "jpeg_export_no_overwrite",
+            "xmp_sidecar_sync"
+        ],
         "export": {
             "formats": ["jpeg"],
             "color_spaces": ["preserve", "srgb", "display_p3", "adobe_rgb"],

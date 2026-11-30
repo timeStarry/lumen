@@ -59,6 +59,10 @@ export function formatDurationSeconds(seconds: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+import type { EditRecipe } from './edit/recipe';
+
+export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind'>;
+
 export interface Asset {
   id: string;
   library_id: string;
@@ -84,13 +88,19 @@ export interface Asset {
   keywords?: string[];
   metadata: Record<string, string>;
   crop?: Crop | null;
+  /** Non-destructive editing recipe (v15). Omitted/null when unedited. */
+  edit?: EditRecipe | null;
+  /** Fast indicator for grid badges and filters. */
+  has_edits?: boolean;
+  /** True when the sidecar `.xmp` contains external advanced `crs:*` tags preserved read-only. */
+  external_xmp_advanced?: boolean;
   availability: string;
   source_key?: string | null;
   cache_pinned?: boolean;
   cache_update_available?: boolean;
   /** Client-side refresh token; never persisted to the catalog. */
   preview_revision?: number;
-  variants?: Pick<Asset, 'id' | 'filename' | 'extension' | 'kind'>[];
+  variants?: PairVariant[];
 }
 export type Flag = 'none' | 'pick' | 'reject';
 export type FlagFilter = 'any' | 'pick' | 'none' | 'reject' | 'not_reject';
@@ -526,13 +536,14 @@ export function cropFromPoints(
   };
 }
 export function imageRequestKey(
-  asset: Pick<Asset, 'id' | 'crop' | 'preview_revision'>,
+  asset: Pick<Asset, 'id' | 'crop' | 'edit' | 'preview_revision'>,
   uncropped = false,
   preferRaw = false,
 ): string {
   return JSON.stringify({
     id: asset.id,
     crop: uncropped ? null : asset.crop || null,
+    ...(uncropped || !asset.edit ? {} : { edit: asset.edit }),
     uncropped,
     revision: asset.preview_revision || 0,
     ...(preferRaw ? { preferRaw: true } : {}),
