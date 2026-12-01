@@ -233,6 +233,21 @@
   padding-top: var(--nl-s-1);
 }
 
+.edit-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-3);
+  padding: var(--nl-s-1) 0;
+}
+
+.edit-field-label {
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-2);
+  white-space: nowrap;
+  flex: none;
+}
+
 .edit-lens-profile-meta {
   font-size: var(--nl-t-11);
   color: var(--nl-text-2);
@@ -574,26 +589,28 @@
   flex: none;
 }
 
-.edit-footer-grid,
+.edit-footer-tools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--nl-s-2);
+}
+
 .edit-footer-primary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--nl-s-1);
-}
-
-.edit-footer-primary {
-  padding-top: var(--nl-s-1);
+  padding-top: var(--nl-s-2);
   border-top: 1px solid var(--nl-line);
 }
 
-.edit-footer-grid .nl-btn,
+.edit-footer-tools .nl-btn,
 .edit-footer-primary .nl-btn {
   width: 100%;
   padding-inline: var(--nl-s-2);
   font-size: var(--nl-t-12);
 }
 
-.edit-footer-grid .nl-btn.is-active {
+.edit-footer-tools .nl-btn.is-active {
   background: var(--nl-pressed);
   box-shadow: inset 0 0 0 1px var(--nl-ring);
 }

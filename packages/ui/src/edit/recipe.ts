@@ -1,4 +1,5 @@
 import type { Crop } from '../model';
+import { constrainRotatedCrop } from './crop-geometry';
 
 export const EDIT_RECIPE_VERSION = 1 as const;
 
@@ -562,6 +563,7 @@ export function wbFromSampledRgb(r8: number, g8: number, b8: number): { temp: nu
 
 /** Shared in-app recipe clipboard (works across Viewer & BatchDock without needing system clipboard permissions). */
 const CLIPBOARD_KEY = 'lumen.edit.clipboard.v1';
+export const RECIPE_CLIPBOARD_EVENT = 'lumen:recipe-clipboard-changed';
 
 export interface RecipeClipboardPayload {
   recipe: EditRecipe;
@@ -569,11 +571,45 @@ export interface RecipeClipboardPayload {
   sourceFilename?: string;
 }
 
+export function activeRecipeSections(raw: EditRecipe): EditSection[] {
+  const r = normalizeRecipe(raw);
+  const out: EditSection[] = [];
+  if (r.geometry.crop || Math.abs(r.geometry.angle) > 0.01 || r.geometry.rotate_90 !== 0 || r.geometry.flip_h || r.geometry.flip_v)
+    out.push('geometry');
+  if (r.wb.mode !== 'as_shot' || Math.abs(r.wb.temp - 5500) > 1 || Math.abs(r.wb.tint) > 0.5)
+    out.push('wb');
+  if (
+    Math.abs(r.tone.exposure) > 0.005 ||
+    Math.abs(r.tone.contrast) > 0.5 ||
+    Math.abs(r.tone.highlights) > 0.5 ||
+    Math.abs(r.tone.shadows) > 0.5 ||
+    Math.abs(r.tone.whites) > 0.5 ||
+    Math.abs(r.tone.blacks) > 0.5
+  )
+    out.push('tone');
+  if (!isCurveIdentity(r.curve)) out.push('curve');
+  if (Math.abs(r.color.vibrance) > 0.5 || Math.abs(r.color.saturation) > 0.5) out.push('color');
+  if (r.detail.chroma > 0.5 || r.detail.luma > 0.5 || r.detail.sharpness > 0.5) out.push('detail');
+  if (r.optics.enabled && (r.optics.tca_enabled || Math.abs(r.optics.distortion) > 0.5 || Math.abs(r.optics.vignetting) > 0.5))
+    out.push('optics');
+  return out;
+}
+
 export function writeRecipeClipboard(payload: RecipeClipboardPayload): void {
   try {
     localStorage.setItem(CLIPBOARD_KEY, JSON.stringify(payload));
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(RECIPE_CLIPBOARD_EVENT));
   } catch {
     /* ignore storage quota errors */
+  }
+}
+
+export function clearRecipeClipboard(): void {
+  try {
+    localStorage.removeItem(CLIPBOARD_KEY);
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(RECIPE_CLIPBOARD_EVENT));
+  } catch {
+    /* ignore */
   }
 }
 
@@ -654,13 +690,24 @@ export function blendRecipes(
   baseRaw: Partial<EditRecipe> | EditRecipe | null | undefined,
   targetRaw: Partial<EditRecipe> | EditRecipe | null | undefined,
   factor: number,
+  imageAspect = 1.5,
 ): EditRecipe {
   const base = normalizeRecipe(baseRaw);
   const target = normalizeRecipe(targetRaw);
   const t = Math.max(0, Math.min(1, factor));
   const lerp = (a: number, b: number) => a + (b - a) * t;
   const angle = Math.round(lerp(base.geometry.angle, target.geometry.angle) * 10) / 10;
-  const crop = t >= 0.05 ? target.geometry.crop : base.geometry.crop;
+  let crop = t >= 0.05 ? target.geometry.crop : base.geometry.crop;
+  if (Math.abs(angle) > 0.01) {
+    const rot = target.geometry.rotate_90 ?? base.geometry.rotate_90 ?? 0;
+    const safeAspect = rot === 90 || rot === 270 ? 1 / Math.max(0.05, imageAspect) : Math.max(0.05, imageAspect);
+    const constrained = constrainRotatedCrop(
+      crop ?? { x: 0, y: 0, width: 1, height: 1 },
+      angle,
+      safeAspect,
+    );
+    crop = isFullCrop(constrained) ? null : constrained;
+  }
   const temp = Math.round(lerp(base.wb.temp, target.wb.temp) / 10) * 10;
   const tint = Math.round(lerp(base.wb.tint, target.wb.tint));
   return normalizeRecipe({

@@ -243,18 +243,28 @@
 
 .edit-split-handle {
   position: absolute;
+  background: var(--nl-v-ring);
+  z-index: 7;
+}
+
+.edit-split-handle.is-vertical {
   top: 0;
   bottom: 0;
   width: 2px;
-  background: var(--nl-v-ring);
   cursor: ew-resize;
-  z-index: 7;
   transform: translateX(-1px);
+}
+
+.edit-split-handle.is-horizontal {
+  left: 0;
+  right: 0;
+  height: 2px;
+  cursor: ns-resize;
+  transform: translateY(-1px);
 }
 
 .edit-split-badge {
   position: absolute;
-  top: var(--nl-s-3);
   padding: 2px var(--nl-s-2);
   border-radius: var(--nl-r-xs);
   background: var(--nl-v-overlay);
@@ -264,10 +274,74 @@
   pointer-events: none;
 }
 
-.edit-split-badge.left {
+.edit-split-handle.is-vertical .edit-split-badge {
+  top: var(--nl-s-3);
+}
+
+.edit-split-handle.is-vertical .edit-split-badge.first {
   right: var(--nl-s-2);
 }
 
-.edit-split-badge.right {
+.edit-split-handle.is-vertical .edit-split-badge.second {
   left: var(--nl-s-2);
+}
+
+.edit-split-handle.is-horizontal .edit-split-badge {
+  left: var(--nl-s-3);
+}
+
+.edit-split-handle.is-horizontal .edit-split-badge.first {
+  bottom: var(--nl-s-2);
+}
+
+.edit-split-handle.is-horizontal .edit-split-badge.second {
+  top: var(--nl-s-2);
+}
+
+.edit-split-bar {
+  position: absolute;
+  top: calc(var(--nl-h-lg) + var(--nl-s-2));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--nl-r-pill);
+  border: 1px solid var(--nl-v-line);
+  background: var(--nl-v-overlay);
+  color: var(--nl-v-text);
+}
+
+.edit-split-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+  height: 24px;
+  padding: 0 var(--nl-s-2);
+  border: 0;
+  border-radius: var(--nl-r-pill);
+  background: transparent;
+  color: var(--nl-v-text-2);
+  font: inherit;
+  font-size: var(--nl-t-11);
+  cursor: pointer;
+}
+
+.edit-split-bar-btn:hover {
+  color: var(--nl-v-text);
+  background: var(--nl-v-hover);
+}
+
+.edit-split-bar-btn.active {
+  color: var(--nl-v-text);
+  background: var(--nl-v-pressed);
+}
+
+.edit-split-bar-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--nl-v-line);
+  margin: 0 2px;
 }

@@ -9,8 +9,12 @@ export interface RenderParams {
   cropPreviewMode: boolean;
   /** True while holding `\` for instant Before comparison. */
   showOriginal: boolean;
-  /** Optional split position (`0..1`) for side-by-side Before | After wipe. Null disables split. */
+  /** Optional split position (`0..1`) for Before | After wipe. Null disables split. */
   splitPosition: number | null;
+  /** Split divider orientation: vertical (left/right) or horizontal (top/bottom). */
+  splitAxis?: 'vertical' | 'horizontal';
+  /** Swaps which side shows Before vs After. */
+  splitSwap?: boolean;
   /** `J` clipping zebra highlight/shadow warning overlay. */
   clippingWarning: boolean;
   /** `Alt`-drag threshold mask for Whites / Blacks sliders. */
@@ -54,6 +58,8 @@ uniform vec2 uFlip;        // flipH, flipV
 uniform int uCropPreview;
 uniform int uShowOriginal;
 uniform float uSplitX;     // < 0 disables split
+uniform int uSplitAxis;    // 0 vertical (X), 1 horizontal (Y)
+uniform int uSplitSwap;    // 0 normal, 1 swapped
 uniform int uClipping;
 uniform int uThreshold;    // 0 none, 1 whites, 2 blacks
 
@@ -150,9 +156,13 @@ vec2 mapToSourceUv(vec2 uv) {
   else if (uRotate90 == 270) s = vec2(1.0 - p.y, p.x);
 
   if (abs(uDistortion) > 0.0001) {
+    float k1 = uDistortion * 0.22;
     vec2 dc = s - 0.5;
+    if (k1 > 0.0) {
+      dc /= (1.0 + 2.0 * k1);
+    }
     float r2 = dot(dc, dc);
-    s = 0.5 + dc * (1.0 + uDistortion * 0.22 * r2 * 4.0);
+    s = 0.5 + dc * (1.0 + k1 * r2 * 4.0);
   }
   return s;
 }
@@ -170,11 +180,13 @@ vec3 sampleLinear(vec2 uv) {
 }
 
 void main() {
-  bool isBefore = (uShowOriginal == 1) || (uSplitX >= 0.0 && vUv.x < uSplitX);
+  float splitCoord = (uSplitAxis == 1) ? vUv.y : vUv.x;
+  bool inFirstSide = (uSplitX >= 0.0) && (splitCoord < uSplitX);
+  bool isBefore = (uShowOriginal == 1) || (uSplitX >= 0.0 && (uSplitSwap == 1 ? !inFirstSide : inFirstSide));
   if (isBefore) {
     vec2 uv0 = vUv;
     vec3 orig = texture(uTex, uv0).rgb;
-    if (uSplitX >= 0.0 && abs(vUv.x - uSplitX) < 0.0018) {
+    if (uSplitX >= 0.0 && abs(splitCoord - uSplitX) < 0.0018) {
       fragColor = vec4(1.0, 1.0, 1.0, 0.9);
       return;
     }
@@ -183,10 +195,11 @@ void main() {
   }
 
   vec2 suv = mapToSourceUv(vUv);
-  if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+  if (suv.x < -0.001 || suv.x > 1.001 || suv.y < -0.001 || suv.y > 1.001) {
     fragColor = vec4(0.106, 0.106, 0.106, 1.0);
     return;
   }
+  suv = clamp(suv, vec2(0.0), vec2(1.0));
 
   vec3 c = sampleLinear(suv);
   vec2 texel = 1.0 / max(uTexSize, vec2(1.0));
@@ -407,7 +420,7 @@ export class EditWebglEngine {
       this.vao = gl.createVertexArray();
       const names = [
         'uTex', 'uTexSize', 'uCrop', 'uAngleRad', 'uRotate90', 'uFlip',
-        'uCropPreview', 'uShowOriginal', 'uSplitX', 'uClipping', 'uThreshold',
+        'uCropPreview', 'uShowOriginal', 'uSplitX', 'uSplitAxis', 'uSplitSwap', 'uClipping', 'uThreshold',
         'uDistortion', 'uVignetting', 'uTca', 'uWbGain', 'uExposure',
         'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks',
         'uVibrance', 'uSaturation', 'uChromaNr', 'uLumaNr', 'uSharpness', 'uSharpMask',
@@ -538,6 +551,8 @@ export class EditWebglEngine {
     gl.uniform1i(this.uniforms.uCropPreview, params.cropPreviewMode ? 1 : 0);
     gl.uniform1i(this.uniforms.uShowOriginal, params.showOriginal ? 1 : 0);
     gl.uniform1f(this.uniforms.uSplitX, params.splitPosition ?? -1);
+    gl.uniform1i(this.uniforms.uSplitAxis, params.splitAxis === 'horizontal' ? 1 : 0);
+    gl.uniform1i(this.uniforms.uSplitSwap, params.splitSwap ? 1 : 0);
     gl.uniform1i(this.uniforms.uClipping, params.clippingWarning ? 1 : 0);
     gl.uniform1i(
       this.uniforms.uThreshold,

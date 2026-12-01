@@ -1,19 +1,28 @@
-import { For, Show, createEffect, createMemo, createSignal, on } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { execute } from '../api';
 import Icon from '../Icon';
 import { errorMessage, type Asset } from '../model';
 import { decodedThumbnail, type PhotoViewportState } from '../PhotoView';
 import { previewCrossOrigin, previewUrl } from '../preview-url';
-import { Button, IconButton, TextInput } from '../ui';
+import { Button, Checkbox, IconButton, TextInput } from '../ui';
 import {
   DEFAULT_SYNC_SECTIONS,
+  EDIT_SECTION_LABELS,
+  RECIPE_CLIPBOARD_EVENT,
+  activeRecipeSections,
   applySections,
+  clearRecipeClipboard,
   extractSections,
+  isIdentityRecipe,
   normalizeRecipe,
+  readRecipeClipboard,
+  writeRecipeClipboard,
   type EditHistoryEntry,
   type EditPreset,
   type EditRecipe,
+  type EditSection,
   type EditSnapshot,
+  type RecipeClipboardPayload,
 } from './recipe';
 import './EditLeftRail.css';
 
@@ -43,6 +52,12 @@ export default function EditLeftRail(props: {
   onCollapse: () => void;
 }) {
   const [historyOpen, setHistoryOpen] = createSignal(true);
+  const [clipboardOpen, setClipboardOpen] = createSignal(true);
+  const [clipboardSelective, setClipboardSelective] = createSignal(false);
+  const [clipboard, setClipboard] = createSignal<RecipeClipboardPayload | null>(
+    readRecipeClipboard(),
+  );
+  const [pasteSections, setPasteSections] = createSignal<EditSection[]>([...DEFAULT_SYNC_SECTIONS]);
   const [presetsOpen, setPresetsOpen] = createSignal(false);
   const [snapshotsOpen, setSnapshotsOpen] = createSignal(false);
   const [thumbSrc, setThumbSrc] = createSignal<string>('');
@@ -52,6 +67,54 @@ export default function EditLeftRail(props: {
   const [newSnapshotName, setNewSnapshotName] = createSignal('');
   let navFrame!: HTMLDivElement;
   let historyListEl!: HTMLDivElement;
+
+  onMount(() => {
+    const syncClip = () => setClipboard(readRecipeClipboard());
+    window.addEventListener(RECIPE_CLIPBOARD_EVENT, syncClip);
+    window.addEventListener('storage', syncClip);
+    onCleanup(() => {
+      window.removeEventListener(RECIPE_CLIPBOARD_EVENT, syncClip);
+      window.removeEventListener('storage', syncClip);
+    });
+  });
+
+  const copiedSummary = createMemo(() => {
+    const clip = clipboard();
+    if (!clip) return [];
+    const active = activeRecipeSections(clip.recipe);
+    const list = active.length ? active : clip.sections;
+    return list.map((s) => EDIT_SECTION_LABELS[s] || s);
+  });
+
+  const canCopy = createMemo(() => !isIdentityRecipe(props.recipe));
+
+  function copyCurrentRecipe() {
+    const active = activeRecipeSections(props.recipe);
+    const sections = active.length ? active : [...DEFAULT_SYNC_SECTIONS];
+    const payload: RecipeClipboardPayload = {
+      recipe: props.recipe,
+      sections,
+      sourceFilename: props.asset.filename,
+    };
+    writeRecipeClipboard(payload);
+    setClipboard(payload);
+    setPasteSections([...sections]);
+    props.onNotify?.(`已复制「${props.asset.filename}」的调色参数`);
+  }
+
+  function pasteSavedRecipe() {
+    const clip = clipboard();
+    if (!clip) return;
+    const secs = clipboardSelective() ? pasteSections() : clip.sections;
+    if (!secs.length) return;
+    const merged = applySections(props.recipe, clip.recipe, secs);
+    props.onApplyRecipe(merged, {
+      commit: true,
+      label: '粘贴调色参数',
+      detail: clip.sourceFilename || `${secs.length} 项`,
+    });
+    props.onNotify?.('已粘贴调色参数');
+  }
 
   createEffect(
     on(
@@ -330,6 +393,110 @@ export default function EditLeftRail(props: {
                   </button>
                 )}
               </For>
+            </div>
+          </Show>
+        </section>
+
+        {/* Copy / Paste Recipe Clipboard */}
+        <section class="edit-left-section" aria-label="参数复制与粘贴" data-testid="edit-clipboard-section">
+          <button
+            type="button"
+            class="edit-left-section-head"
+            aria-expanded={clipboardOpen()}
+            onClick={() => setClipboardOpen((v) => !v)}
+          >
+            <Icon name={clipboardOpen() ? 'chevron-down' : 'chevron-right'} size={14} />
+            <Icon name="clipboard" size={14} />
+            <span class="edit-left-section-title">复制 / 粘贴</span>
+            <Show when={clipboard()}>
+              <span class="edit-left-count">{copiedSummary().length} 项</span>
+            </Show>
+          </button>
+          <Show when={clipboardOpen()}>
+            <div class="edit-left-section-body">
+              <div class="edit-clip-actions">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="copy"
+                  disabled={!canCopy()}
+                  title={canCopy() ? '复制当前照片的调色参数' : '当前尚未调整参数，无法复制'}
+                  onClick={copyCurrentRecipe}
+                >
+                  复制
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="clipboard"
+                  disabled={!clipboard() || (clipboardSelective() && !pasteSections().length)}
+                  title={clipboard() ? '将已复制的调色参数应用到当前照片' : '尚未复制任何参数'}
+                  onClick={pasteSavedRecipe}
+                >
+                  粘贴
+                </Button>
+              </div>
+              <Show
+                when={clipboard()}
+                fallback={<p class="edit-left-empty">尚未复制参数</p>}
+              >
+                {(clip) => (
+                  <div class="edit-clip-card">
+                    <div class="edit-clip-meta">
+                      <span class="edit-clip-source" title={clip().sourceFilename}>
+                        来自 {clip().sourceFilename || '已复制配方'}
+                      </span>
+                      <button
+                        type="button"
+                        class="edit-left-item-del"
+                        aria-label="清空已复制参数"
+                        title="清空剪贴板"
+                        onClick={() => {
+                          clearRecipeClipboard();
+                          setClipboard(null);
+                          setClipboardSelective(false);
+                        }}
+                      >
+                        <Icon name="close" size={12} />
+                      </button>
+                    </div>
+                    <div class="edit-clip-tags">
+                      <For each={copiedSummary()}>
+                        {(tag) => <span class="edit-clip-tag">{tag}</span>}
+                      </For>
+                    </div>
+                    <button
+                      type="button"
+                      class="edit-clip-toggle-select"
+                      aria-expanded={clipboardSelective()}
+                      onClick={() => setClipboardSelective((v) => !v)}
+                    >
+                      <span>{clipboardSelective() ? '收起模块勾选' : '选择粘贴模块…'}</span>
+                      <Icon name={clipboardSelective() ? 'chevron-up' : 'chevron-down'} size={12} />
+                    </button>
+                    <Show when={clipboardSelective()}>
+                      <div class="edit-clip-checks">
+                        <For each={Object.keys(EDIT_SECTION_LABELS) as EditSection[]}>
+                          {(sec) => (
+                            <Checkbox
+                              checked={pasteSections().includes(sec)}
+                              onChange={(checked) =>
+                                setPasteSections((prev) =>
+                                  checked
+                                    ? [...new Set([...prev, sec])]
+                                    : prev.filter((s) => s !== sec),
+                                )
+                              }
+                            >
+                              {EDIT_SECTION_LABELS[sec]}
+                            </Checkbox>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </Show>
             </div>
           </Show>
         </section>

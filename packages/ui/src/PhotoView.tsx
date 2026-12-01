@@ -443,6 +443,8 @@ export default function PhotoView(props: {
   const [engineRev, setEngineRev] = createSignal(0);
   let histTimer: ReturnType<typeof setTimeout> | undefined;
   const [splitPos, setSplitPos] = createSignal(0.5);
+  const [splitAxis, setSplitAxis] = createSignal<'vertical' | 'horizontal'>('vertical');
+  const [splitSwap, setSplitSwap] = createSignal(false);
   const [size, setSize] = createSignal({ width: 1, height: 1 });
   const [zoom, setZoom] = createSignal(1);
   const [pan, setPan] = createSignal({ x: 0, y: 0 });
@@ -873,6 +875,8 @@ export default function PhotoView(props: {
     const cropPrev = props.cropMode;
     const showOrig = Boolean(props.showBefore);
     const split = props.splitBeforeAfter && !props.cropMode ? splitPos() : null;
+    const axis = splitAxis();
+    const swap = splitSwap();
     const clip = Boolean(props.clippingEnabled);
     const thresh = props.thresholdMode ?? 'none';
     if (!active || !img || !canvas || !engine) return;
@@ -882,6 +886,8 @@ export default function PhotoView(props: {
         cropPreviewMode: cropPrev,
         showOriginal: showOrig,
         splitPosition: split,
+        splitAxis: axis,
+        splitSwap: swap,
         clippingWarning: clip,
         thresholdMode: thresh,
       },
@@ -1068,11 +1074,15 @@ export default function PhotoView(props: {
     event.preventDefault();
     event.stopPropagation();
     const rect = wrap.getBoundingClientRect();
-    const update = (clientX: number) => {
-      const next = Math.max(0.02, Math.min(0.98, (clientX - rect.left) / Math.max(1, rect.width)));
+    const axis = splitAxis();
+    const update = (e: PointerEvent) => {
+      const next =
+        axis === 'horizontal'
+          ? Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / Math.max(1, rect.height)))
+          : Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / Math.max(1, rect.width)));
       setSplitPos(next);
     };
-    const onMove = (e: PointerEvent) => update(e.clientX);
+    const onMove = (e: PointerEvent) => update(e);
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
@@ -1168,14 +1178,22 @@ export default function PhotoView(props: {
             />
             <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode}>
               <div
-                class="edit-split-handle"
-                style={{ left: `${splitPos() * 100}%` }}
+                class={`edit-split-handle ${splitAxis() === 'horizontal' ? 'is-horizontal' : 'is-vertical'}`}
+                style={
+                  splitAxis() === 'horizontal'
+                    ? { top: `${splitPos() * 100}%` }
+                    : { left: `${splitPos() * 100}%` }
+                }
                 data-testid="edit-split-handle"
-                title="拖动对比原图与编辑效果"
+                title="拖动分割线对比（双击切换横/竖分割）"
                 onPointerDown={beginSplitDrag}
+                onDblClick={(e) => {
+                  e.stopPropagation();
+                  setSplitAxis((a) => (a === 'vertical' ? 'horizontal' : 'vertical'));
+                }}
               >
-                <span class="edit-split-badge left">原图</span>
-                <span class="edit-split-badge right">编辑后</span>
+                <span class="edit-split-badge first">{splitSwap() ? '编辑后' : '原图'}</span>
+                <span class="edit-split-badge second">{splitSwap() ? '原图' : '编辑后'}</span>
               </div>
             </Show>
             <Show when={props.showBefore && useWebglCanvas()}>
@@ -1237,6 +1255,46 @@ export default function PhotoView(props: {
           <div class="viewer-message" role="status" aria-live="polite">
             <span class="spinner" />
             正在解析影像…
+          </div>
+        </Show>
+        <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode}>
+          <div
+            class="edit-split-bar"
+            role="toolbar"
+            aria-label="前后对比设置"
+            data-testid="edit-split-bar"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              class="edit-split-bar-btn"
+              classList={{ active: splitAxis() === 'vertical' }}
+              aria-pressed={splitAxis() === 'vertical'}
+              onClick={() => setSplitAxis('vertical')}
+            >
+              竖分
+            </button>
+            <button
+              type="button"
+              class="edit-split-bar-btn"
+              classList={{ active: splitAxis() === 'horizontal' }}
+              aria-pressed={splitAxis() === 'horizontal'}
+              onClick={() => setSplitAxis('horizontal')}
+            >
+              横分
+            </button>
+            <span class="edit-split-bar-sep" aria-hidden="true" />
+            <button
+              type="button"
+              class="edit-split-bar-btn"
+              classList={{ active: splitSwap() }}
+              aria-pressed={splitSwap()}
+              title="交换两侧原图与编辑后画面"
+              onClick={() => setSplitSwap((v) => !v)}
+            >
+              <Icon name="arrows-sort" size={12} />
+              <span>交换</span>
+            </button>
           </div>
         </Show>
         <Show when={!props.cropMode}>

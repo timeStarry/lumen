@@ -122,22 +122,39 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
   await page.mouse.click(canvasBox.x + canvasBox.width * 0.25, canvasBox.y + canvasBox.height * 0.5);
   await expect(panel.getByRole('button', { name: '吸管（W）' })).toHaveAttribute('aria-pressed', 'false');
 
-  // Create Snapshot, reset all, then restore Snapshot
-  await panel.getByRole('button', { name: '快照' }).click();
-  await panel.getByPlaceholder('快照名称（留空使用时间）').fill('暖色初版');
-  await panel.getByRole('button', { name: '新建快照' }).click();
-  await expect(panel.getByRole('button', { name: '暖色初版', exact: true })).toBeVisible();
-  await panel.getByRole('button', { name: '关闭', exact: true }).click();
+  // Left Rail hosts Snapshots & Copy/Paste (right footer stays decluttered)
+  const leftRail = viewer.getByTestId('edit-left-rail');
+  await expect(leftRail).toBeVisible();
+  const clipSection = leftRail.getByTestId('edit-clipboard-section');
+  await expect(clipSection.getByRole('button', { name: '粘贴', exact: true })).toBeDisabled();
 
-  await panel.getByRole('button', { name: '复位', exact: true }).click();
+  // Create Snapshot in Left Rail, reset all, then restore Snapshot
+  await leftRail.getByRole('button', { name: /快照/ }).click();
+  await leftRail.getByPlaceholder('快照名称…').fill('暖色初版');
+  await leftRail.getByRole('button', { name: '新建', exact: true }).click();
+  await expect(leftRail.getByRole('button', { name: '暖色初版', exact: true })).toBeVisible();
+
+  await panel.getByRole('button', { name: '全部复位', exact: true }).click();
   await expect(panel).toContainText('+0.00 EV');
 
-  await panel.getByRole('button', { name: '快照' }).click();
-  await panel.getByRole('button', { name: '暖色初版', exact: true }).click();
+  await leftRail.getByRole('button', { name: '暖色初版', exact: true }).click();
   await expect(panel).toContainText('+1.20 EV');
 
-  // Copy recipe, save via "完成", and return to Grid for BatchDock batch paste + atomic batch undo
-  await panel.getByRole('button', { name: '复制' }).click();
+  // Split Compare supports vertical/horizontal orientation and swapping before/after sides
+  await panel.getByRole('button', { name: '前后对比' }).click();
+  const splitBar = viewer.getByTestId('edit-split-bar');
+  await expect(splitBar).toBeVisible();
+  await splitBar.getByRole('button', { name: '横分' }).click();
+  await expect(viewer.getByTestId('edit-split-handle')).toHaveClass(/is-horizontal/);
+  await splitBar.getByRole('button', { name: '交换' }).click();
+  await expect(viewer.getByTestId('edit-split-handle').locator('.first')).toHaveText('编辑后');
+  await panel.getByRole('button', { name: '前后对比' }).click();
+  await expect(splitBar).toHaveCount(0);
+
+  // Copy recipe in Left Rail (shows copied filename + unlocks Paste), save via "完成", return to Grid for BatchDock paste
+  await clipSection.getByRole('button', { name: '复制', exact: true }).click();
+  await expect(clipSection).toContainText('来自 alpha.png');
+  await expect(clipSection.getByRole('button', { name: '粘贴', exact: true })).toBeEnabled();
   await panel.getByRole('button', { name: '完成' }).click();
   await page.keyboard.press('Escape');
   await expect(viewer).not.toBeVisible();
@@ -218,7 +235,7 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
   await strengthSlider.dispatchEvent('input');
   await expect(autoBar).toContainText('0%');
   await expect(contrastSlider).toHaveValue('0');
-  await expect(panel.getByRole('button', { name: '复位', exact: true })).toBeDisabled();
+  await expect(panel.getByRole('button', { name: '全部复位', exact: true })).toBeDisabled();
 
   // Shift+double-click Contrast slider -> solves only Contrast
   await contrastSlider.dblclick({ modifiers: ['Shift'] });
@@ -227,7 +244,7 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
     .toBeGreaterThan(0);
 
   // Reset alpha.png, finish & save clean state, return to Grid, select both photos, and run BatchDock "一键优化" + atomic undo
-  await panel.getByRole('button', { name: '复位', exact: true }).click();
+  await panel.getByRole('button', { name: '全部复位', exact: true }).click();
   await panel.getByRole('button', { name: '完成' }).click();
   await page.keyboard.press('Escape');
   await expect(viewer).not.toBeVisible();

@@ -457,3 +457,70 @@ fn tone_curve_lut_monotonic_and_xmp_roundtrip() {
     assert!((back.curve.rgb[0][1] - 0.06).abs() < 0.01);
     assert_eq!(back.curve.blue.len(), 2);
 }
+
+#[test]
+fn rotation_plus_positive_distortion_never_clips_corners_to_black() {
+    let mut img = RgbImage::new(240, 160);
+    for px in img.pixels_mut() {
+        *px = Rgb([180, 190, 210]);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let photos = tmp.path().join("photos");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&photos).unwrap();
+    img.save(photos.join("sky.png")).unwrap();
+
+    let core = Core::open(&data).unwrap();
+    let lib = core
+        .dispatch(
+            "library.add",
+            json!({"name": "Geom", "root": photos.to_string_lossy()}),
+        )
+        .unwrap();
+    let lib_id = lib["id"].as_str().unwrap();
+    core.dispatch("library.scan", json!({"library_id": lib_id}))
+        .unwrap();
+    let list = core
+        .dispatch("asset.list", json!({"library_id": lib_id, "limit": 10}))
+        .unwrap();
+    let id = list["items"][0]["id"].as_str().unwrap();
+
+    let constrained = neb_core::constrain_rotated_crop(
+        neb_core::Crop {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        },
+        3.5,
+        1.5,
+    );
+    core.dispatch(
+        "edit.set",
+        json!({
+            "id": id,
+            "recipe": {
+                "version": 1,
+                "geometry": { "angle": 3.5, "crop": constrained },
+                "optics": { "enabled": true, "distortion": 28.0, "vignetting": 0.0, "tca_enabled": false }
+            }
+        }),
+    )
+    .unwrap();
+
+    let out_path = tmp.path().join("export.jpg");
+    core.dispatch(
+        "asset.export",
+        json!({ "id": id, "destination": out_path.to_string_lossy(), "quality": 95 }),
+    )
+    .unwrap();
+    let exported = image::open(&out_path).unwrap().to_rgb8();
+    let (ew, eh) = exported.dimensions();
+    for (cx, cy) in [(0, 0), (ew - 1, 0), (0, eh - 1), (ew - 1, eh - 1)] {
+        let p = exported.get_pixel(cx, cy);
+        assert!(
+            p[0] > 160 && p[1] > 170 && p[2] > 190,
+            "corner ({cx},{cy}) must stay bright sky, not clipped black/gray: {p:?}"
+        );
+    }
+}

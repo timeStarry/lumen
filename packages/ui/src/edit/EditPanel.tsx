@@ -10,7 +10,6 @@ import {
   ParameterSlider,
   Segmented,
   Select,
-  TextInput,
   Toggle,
 } from '../ui';
 import {
@@ -22,26 +21,19 @@ import {
   type CropOverlayKind,
 } from './crop-geometry';
 import {
-  DEFAULT_SYNC_SECTIONS,
-  EDIT_SECTION_LABELS,
   WB_PRESETS,
   applySections,
   blendRecipes,
   defaultRecipe,
-  extractSections,
   isCurveIdentity,
   isIdentityRecipe,
   normalizeRecipe,
-  readRecipeClipboard,
-  writeRecipeClipboard,
   type AspectPresetKey,
   type AutoEditResult,
   type AutoStyle,
   type CurveEdit,
-  type EditPreset,
   type EditRecipe,
   type EditSection,
-  type EditSnapshot,
   type OpticalAnalysisSummary,
   type WbMode,
 } from './recipe';
@@ -182,14 +174,6 @@ export default function EditPanel(props: {
   } | null>(null);
   const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
 
-  const [popover, setPopover] = createSignal<'none' | 'presets' | 'snapshots' | 'paste'>('none');
-  const [presets, setPresets] = createSignal<EditPreset[]>([]);
-  const [snapshots, setSnapshots] = createSignal<EditSnapshot[]>([]);
-  const [newPresetName, setNewPresetName] = createSignal('');
-  const [newSnapshotName, setNewSnapshotName] = createSignal('');
-  const [pasteSections, setPasteSections] = createSignal<EditSection[]>([...DEFAULT_SYNC_SECTIONS]);
-  const [hasClipboard, setHasClipboard] = createSignal(Boolean(readRecipeClipboard()));
-
   // Auto-expand Crop & Straighten section whenever crop mode becomes active (via R or toggle).
   createEffect(() => {
     if (props.cropActive) setCropOpen(true);
@@ -270,7 +254,6 @@ export default function EditPanel(props: {
     autoPreSnapshots.clear();
     setOpticalInfo(null);
     setVariantMenuOpen(false);
-    if (popover() === 'snapshots') void loadSnapshots();
   });
 
   type AutoChipKey = 'all' | 'level' | 'wb' | 'tone_color' | 'denoise' | 'optics';
@@ -405,7 +388,7 @@ export default function EditPanel(props: {
       }
       setActiveAutoKeys(nextKeys);
       const styleLabel = AUTO_STYLE_OPTIONS.find((s) => s.value === style)?.label ?? style;
-      const blended = blendRecipes(baseRecipe, target100, effectiveStrength / 100);
+      const blended = blendRecipes(baseRecipe, target100, effectiveStrength / 100, imageAspect());
       props.onChangeRecipe(blended, {
         commit: true,
         label: chipKey === 'all' ? `一键优化（${styleLabel}）` : `自动${autoKeyLabel(chipKey)}`,
@@ -443,10 +426,13 @@ export default function EditPanel(props: {
       if (nextStrength === 0 && activeAutoKeys().size > 0) {
         setActiveAutoKeys(new Set<string>());
       }
-      props.onChangeRecipe(blendRecipes(state.base, state.target100, nextStrength / 100), {
-        label: '自动强度',
-        detail: `${Math.round(nextStrength)}%`,
-      });
+      props.onChangeRecipe(
+        blendRecipes(state.base, state.target100, nextStrength / 100, imageAspect()),
+        {
+          label: '自动强度',
+          detail: `${Math.round(nextStrength)}%`,
+        },
+      );
     }
   }
 
@@ -501,37 +487,6 @@ export default function EditPanel(props: {
     } finally {
       setAutoBusy(false);
     }
-  }
-
-  async function loadPresets() {
-    try {
-      const list = await execute<EditPreset[]>('edit.preset.list', {});
-      setPresets(list.map((p) => ({ ...p, recipe: normalizeRecipe(p.recipe) })));
-    } catch {
-      setPresets([]);
-    }
-  }
-
-  async function loadSnapshots() {
-    try {
-      const list = await execute<EditSnapshot[]>('edit.snapshot.list', {
-        asset_id: props.asset.id,
-      });
-      setSnapshots(list);
-    } catch {
-      setSnapshots([]);
-    }
-  }
-
-  function openPopover(kind: 'presets' | 'snapshots' | 'paste') {
-    if (popover() === kind) {
-      setPopover('none');
-      return;
-    }
-    setPopover(kind);
-    if (kind === 'presets') void loadPresets();
-    if (kind === 'snapshots') void loadSnapshots();
-    if (kind === 'paste') setHasClipboard(Boolean(readRecipeClipboard()));
   }
 
   function updateRecipe(mutator: (draft: EditRecipe) => void, commit = false) {
@@ -629,97 +584,6 @@ export default function EditPanel(props: {
         draft.wb.tint = preset.tint;
       }
     });
-  }
-
-  function copyRecipe() {
-    writeRecipeClipboard({
-      recipe: props.recipe,
-      sections: DEFAULT_SYNC_SECTIONS,
-      sourceFilename: props.asset.filename,
-    });
-    setHasClipboard(true);
-    props.onNotify?.('已复制调色参数（可在单张或批量工具栏粘贴）');
-  }
-
-  function pasteRecipe(sections: EditSection[]) {
-    const clip = readRecipeClipboard();
-    if (!clip) {
-      props.onNotify?.('剪贴板中暂无已复制的调色参数');
-      return;
-    }
-    const merged = applySections(props.recipe, clip.recipe, sections);
-    props.onChangeRecipe(merged);
-    setPopover('none');
-    props.onNotify?.('已粘贴调色参数');
-  }
-
-  async function savePreset() {
-    const name = newPresetName().trim();
-    if (!name) return;
-    try {
-      await execute('edit.preset.save', {
-        name,
-        category: '自定义',
-        recipe: extractSections(props.recipe, DEFAULT_SYNC_SECTIONS),
-        sections: DEFAULT_SYNC_SECTIONS,
-      });
-      setNewPresetName('');
-      await loadPresets();
-      props.onNotify?.(`已保存预设「${name}」`);
-    } catch (err) {
-      const detail = errorMessage(err);
-      (props.onError ?? props.onNotify)?.(detail ? `保存预设失败：${detail}` : '保存预设失败');
-    }
-  }
-
-  async function deletePreset(id: string) {
-    try {
-      await execute('edit.preset.delete', { id });
-      await loadPresets();
-    } catch {
-      /* ignore */
-    }
-  }
-
-  async function createSnapshot() {
-    const name =
-      newSnapshotName().trim() ||
-      `快照 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
-    try {
-      await props.onEnsureSaved?.();
-      await execute('edit.snapshot.create', {
-        asset_id: props.asset.id,
-        name,
-        source: 'user',
-      });
-      setNewSnapshotName('');
-      await loadSnapshots();
-      props.onNotify?.(`已保存快照「${name}」`);
-    } catch (err) {
-      const detail = errorMessage(err);
-      (props.onError ?? props.onNotify)?.(detail ? `保存快照失败：${detail}` : '保存快照失败');
-    }
-  }
-
-  async function restoreSnapshot(snap: EditSnapshot) {
-    try {
-      const updated = await execute<Asset>('edit.snapshot.restore', { id: snap.id });
-      props.onChangeRecipe(normalizeRecipe(updated.edit, updated.crop));
-      setPopover('none');
-      props.onNotify?.(`已恢复快照「${snap.name}」`);
-    } catch (err) {
-      const detail = errorMessage(err);
-      (props.onError ?? props.onNotify)?.(detail ? `恢复快照失败：${detail}` : '恢复快照失败');
-    }
-  }
-
-  async function deleteSnapshot(id: string) {
-    try {
-      await execute('edit.snapshot.delete', { id });
-      await loadSnapshots();
-    } catch {
-      /* ignore */
-    }
   }
 
   const dirty = createMemo(() => !isIdentityRecipe(props.recipe));
@@ -1497,151 +1361,9 @@ export default function EditPanel(props: {
         </EditAccordion>
       </div>
 
-      {/* Popovers for Presets / Snapshots / Selective Paste */}
-      <Show when={popover() !== 'none'}>
-        <div class="edit-popover" role="dialog" aria-label="编辑辅助面板">
-          <Show when={popover() === 'presets'}>
-            <div class="edit-popover-head">
-              <span>调色预设</span>
-              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>
-                关闭
-              </button>
-            </div>
-            <div class="edit-popover-form">
-              <TextInput
-                size="sm"
-                wrapClass="edit-popover-input"
-                placeholder="输入新预设名称…"
-                value={newPresetName()}
-                onInput={(e) => setNewPresetName(e.currentTarget.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void savePreset()}
-              />
-              <Button size="sm" variant="primary" onClick={() => void savePreset()}>
-                保存当前
-              </Button>
-            </div>
-            <div class="edit-popover-list">
-              <Show when={presets().length > 0} fallback={<p class="edit-empty">暂无已保存预设</p>}>
-                <For each={presets()}>
-                  {(preset) => (
-                    <div class="edit-list-item">
-                      <button
-                        type="button"
-                        class="edit-list-main"
-                        onClick={() => {
-                          props.onChangeRecipe(
-                            applySections(props.recipe, preset.recipe, preset.sections),
-                          );
-                          setPopover('none');
-                          props.onNotify?.(`已应用预设「${preset.name}」`);
-                        }}
-                      >
-                        {preset.name}
-                      </button>
-                      <button
-                        type="button"
-                        class="edit-link-btn"
-                        aria-label={`删除预设 ${preset.name}`}
-                        onClick={() => void deletePreset(preset.id)}
-                      >
-                        删除
-                      </button>
-                    </div>
-                  )}
-                </For>
-              </Show>
-            </div>
-          </Show>
-
-          <Show when={popover() === 'snapshots'}>
-            <div class="edit-popover-head">
-              <span>编辑快照</span>
-              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>
-                关闭
-              </button>
-            </div>
-            <div class="edit-popover-form">
-              <TextInput
-                size="sm"
-                wrapClass="edit-popover-input"
-                placeholder="快照名称（留空使用时间）"
-                value={newSnapshotName()}
-                onInput={(e) => setNewSnapshotName(e.currentTarget.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void createSnapshot()}
-              />
-              <Button size="sm" variant="primary" onClick={() => void createSnapshot()}>
-                新建快照
-              </Button>
-            </div>
-            <div class="edit-popover-list">
-              <Show
-                when={snapshots().length > 0}
-                fallback={<p class="edit-empty">暂无版本快照</p>}
-              >
-                <For each={snapshots()}>
-                  {(snap) => (
-                    <div class="edit-list-item">
-                      <button
-                        type="button"
-                        class="edit-list-main"
-                        onClick={() => void restoreSnapshot(snap)}
-                      >
-                        {snap.name}
-                      </button>
-                      <button
-                        type="button"
-                        class="edit-link-btn"
-                        aria-label={`删除快照 ${snap.name}`}
-                        onClick={() => void deleteSnapshot(snap.id)}
-                      >
-                        删除
-                      </button>
-                    </div>
-                  )}
-                </For>
-              </Show>
-            </div>
-          </Show>
-
-          <Show when={popover() === 'paste'}>
-            <div class="edit-popover-head">
-              <span>选择性粘贴参数</span>
-              <button type="button" class="edit-link-btn" onClick={() => setPopover('none')}>
-                关闭
-              </button>
-            </div>
-            <div class="edit-section-checks">
-              <For each={Object.keys(EDIT_SECTION_LABELS) as EditSection[]}>
-                {(sec) => (
-                  <Checkbox
-                    checked={pasteSections().includes(sec)}
-                    onChange={(checked) =>
-                      setPasteSections((prev) =>
-                        checked ? [...new Set([...prev, sec])] : prev.filter((s) => s !== sec),
-                      )
-                    }
-                  >
-                    {EDIT_SECTION_LABELS[sec]}
-                  </Checkbox>
-                )}
-              </For>
-            </div>
-            <Button
-              size="sm"
-              variant="primary"
-              class="edit-full-btn"
-              disabled={!hasClipboard() || !pasteSections().length}
-              onClick={() => pasteRecipe(pasteSections())}
-            >
-              确认粘贴所选模块
-            </Button>
-          </Show>
-        </div>
-      </Show>
-
-      {/* Bottom Sticky Footer */}
+      {/* Bottom Sticky Footer (Streamlined: Presets, Snapshots & Copy/Paste live in Left Rail) */}
       <footer class="edit-panel-footer">
-        <div class="edit-footer-grid">
+        <div class="edit-footer-tools">
           <Button
             size="sm"
             variant="secondary"
@@ -1651,39 +1373,7 @@ export default function EditPanel(props: {
             title="分屏前后对比（按住 \ 快速看原图）"
             onClick={props.onToggleSplit}
           >
-            对比
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            icon="bookmarks"
-            class={popover() === 'presets' ? 'is-active' : undefined}
-            onClick={() => openPopover('presets')}
-          >
-            预设
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            icon="bookmark"
-            class={popover() === 'snapshots' ? 'is-active' : undefined}
-            onClick={() => openPopover('snapshots')}
-          >
-            快照
-          </Button>
-        </div>
-        <div class="edit-footer-grid">
-          <Button size="sm" variant="secondary" icon="copy" onClick={copyRecipe}>
-            复制
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            icon="clipboard"
-            class={popover() === 'paste' ? 'is-active' : undefined}
-            onClick={() => openPopover('paste')}
-          >
-            粘贴…
+            前后对比
           </Button>
           <Button
             size="sm"
@@ -1697,7 +1387,7 @@ export default function EditPanel(props: {
               props.onResetAll();
             }}
           >
-            复位
+            全部复位
           </Button>
         </div>
         <div class="edit-footer-primary">

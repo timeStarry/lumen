@@ -704,9 +704,17 @@ fn resample_optics_and_geometry(
                 _ => (rx, ry),
             };
 
-            // Radial distortion & vignetting in source normalized coordinates
-            let dcx = sx - 0.5;
-            let dcy = sy - 0.5;
+            // Radial distortion & vignetting in source normalized coordinates.
+            // When k1 > 0 (barrel correction pulls corners outward), pre-scale inward by
+            // `1 / (1 + 2 * k1)` so all 4 frame corners remain strictly inside `[0, 1] x [0, 1]`
+            // with zero black cut corners (Lightroom Constrain Crop parity).
+            let mut dcx = sx - 0.5;
+            let mut dcy = sy - 0.5;
+            if k1 > 1e-6 {
+                let safe_in = 1.0 / (1.0 + 2.0 * k1);
+                dcx *= safe_in;
+                dcy *= safe_in;
+            }
             let r2 = dcx * dcx + dcy * dcy;
             if k1.abs() > 1e-6 {
                 let scale = 1.0 + k1 * r2 * 4.0;
