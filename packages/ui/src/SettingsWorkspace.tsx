@@ -1,5 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import {
+  chooseDirectory,
   desktop,
   execute,
   readPregenerate,
@@ -8,8 +9,19 @@ import {
   watchLibraries,
   writeWatchLibraries,
 } from './api';
+import {
+  EDIT_PREFS_CHANGED_EVENT,
+  PAIR_EDIT_TARGET_OPTIONS,
+  SAVE_DESTINATION_MODE_OPTIONS,
+  readEditSavePreferences,
+  writeEditSavePreferences,
+  type EditSavePreferences,
+  type PairEditTarget,
+  type SaveDestinationMode,
+} from './edit-preferences';
 import type { XmpPolicy } from './model';
 import {
+  Button,
   DataTable,
   Group,
   Kbd,
@@ -19,6 +31,7 @@ import {
   Select,
   SinglePage,
   Switch,
+  TextInput,
 } from './ui';
 import {
   AUTO_ADVANCE_OPTIONS,
@@ -231,6 +244,110 @@ function CullingSettings() {
     </Group>
   );
 }
+
+function EditAndExportSettings() {
+  const [prefs, setPrefs] = createSignal<EditSavePreferences>(readEditSavePreferences());
+  onMount(() => {
+    const sync = () => setPrefs(readEditSavePreferences());
+    window.addEventListener('storage', sync);
+    window.addEventListener(EDIT_PREFS_CHANGED_EVENT, sync);
+    onCleanup(() => {
+      window.removeEventListener('storage', sync);
+      window.removeEventListener(EDIT_PREFS_CHANGED_EVENT, sync);
+    });
+  });
+  function update(patch: Partial<EditSavePreferences>) {
+    setPrefs(writeEditSavePreferences(patch));
+  }
+  async function pickFixedDir() {
+    const chosen = await chooseDirectory('选择作品默认导出文件夹');
+    if (chosen) update({ fixedDirectory: chosen });
+  }
+  return (
+    <Group title="编辑与另存作品">
+      <ListRow
+        title="配对 RAW + JPG 编辑目标"
+        labelFor="edit-pair-target"
+        description="开启同目录 RAW + JPG 合并显示时，按 E 进入编辑的默认源文件。两份文件的非破坏配方彼此独立，也可随时在编辑面板顶栏徽标中切换。"
+        control={
+          <Select
+            id="edit-pair-target"
+            size="sm"
+            value={prefs().pairTarget}
+            onChange={(value) => update({ pairTarget: value as PairEditTarget })}
+            options={PAIR_EDIT_TARGET_OPTIONS}
+          />
+        }
+      />
+      <ListRow
+        title="作品默认另存位置"
+        labelFor="edit-save-mode"
+        description="点击「另存作品」或按 Ctrl+Shift+E 导出成片时的默认保存目录（自动防重名，绝不覆盖原片）。"
+        control={
+          <Select
+            id="edit-save-mode"
+            size="sm"
+            value={prefs().saveMode}
+            onChange={(value) => update({ saveMode: value as SaveDestinationMode })}
+            options={SAVE_DESTINATION_MODE_OPTIONS}
+          />
+        }
+      />
+      <Show when={prefs().saveMode === 'subfolder'}>
+        <ListRow
+          title="导出子文件夹名称"
+          labelFor="edit-save-subfolder"
+          description="首次另存时将在原片所在目录下自动创建此子文件夹，保持原片目录整洁。"
+          control={
+            <TextInput
+              id="edit-save-subfolder"
+              size="sm"
+              aria-label="导出子文件夹名称"
+              value={prefs().subfolderName}
+              onInput={(e) => update({ subfolderName: e.currentTarget.value })}
+              placeholder="Lumen 导出"
+            />
+          }
+        />
+      </Show>
+      <Show when={prefs().saveMode === 'fixed'}>
+        <ListRow
+          title="固定导出文件夹"
+          labelFor="edit-save-fixed-dir"
+          description={prefs().fixedDirectory || '尚未指定固定目录，另存时将自动提示选择。'}
+          control={
+            <>
+              <TextInput
+                id="edit-save-fixed-dir"
+                size="sm"
+                aria-label="固定导出文件夹"
+                value={prefs().fixedDirectory}
+                onInput={(e) => update({ fixedDirectory: e.currentTarget.value })}
+                placeholder="例如 D:\Photos\Exports"
+              />
+              <Show when={desktop}>
+                <Button size="sm" variant="secondary" onClick={() => void pickFixedDir()}>
+                  浏览…
+                </Button>
+              </Show>
+            </>
+          }
+        />
+      </Show>
+      <ListRow
+        title="另存作品前每次询问"
+        description="开启时点击「另存作品」会打开导出弹窗并预填默认目录；关闭后点击「另存作品」将按上次导出预设直接静默出片，绝不覆盖原片。"
+        control={
+          <Switch
+            label="另存作品前每次询问"
+            checked={prefs().askBeforeSave}
+            onChange={(value) => update({ askBeforeSave: value })}
+          />
+        }
+      />
+    </Group>
+  );
+}
 const SETTINGS_SECTIONS = [
   { id: 'settings-appearance', label: '外观与浏览' },
   { id: 'settings-cache', label: '缓存与离线' },
@@ -319,6 +436,7 @@ export default function Settings(props: {
               />
             </Group>
             <CullingSettings />
+            <EditAndExportSettings />
           </div>
         </Show>
         <Show when={current() === 'settings-cache'}>

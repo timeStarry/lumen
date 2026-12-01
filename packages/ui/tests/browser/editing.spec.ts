@@ -288,3 +288,66 @@ test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe
 
   expect(errors).toEqual([]);
 });
+
+test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Save-As policy, and Finish closure', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  await loadTwoSamplePhotos(page);
+  await page.getByRole('button', { name: 'alpha.png，0 星' }).dblclick();
+  const viewer = page.getByRole('dialog', { name: '沉浸影像查看器' });
+  await expect(viewer).toBeVisible();
+
+  await page.keyboard.press('e');
+  const panel = viewer.getByTestId('edit-panel');
+  await expect(panel).toBeVisible();
+
+  // Undo, Redo, and Discard Session start disabled on a fresh session
+  const undoBtn = panel.getByRole('button', { name: '撤销上一步编辑' });
+  const redoBtn = panel.getByRole('button', { name: '重做编辑' });
+  const discardBtn = panel.getByRole('button', { name: '放弃修改' });
+  await expect(undoBtn).toBeDisabled();
+  await expect(redoBtn).toBeDisabled();
+  await expect(discardBtn).toBeDisabled();
+
+  // Expand Tone Curve accordion and apply "胶片抬黑" preset
+  await panel.getByRole('button', { name: /色调曲线/ }).click();
+  const curveEditor = panel.getByTestId('tone-curve-editor');
+  await expect(curveEditor).toBeVisible();
+  await curveEditor.getByRole('button', { name: '胶片抬黑' }).click();
+
+  // Verify Undo & Discard immediately enable
+  await expect(undoBtn).toBeEnabled();
+  await expect(discardBtn).toBeEnabled();
+
+  // Ctrl+Z undoes curve step, Ctrl+Shift+Z redoes it
+  await page.keyboard.press('Control+z');
+  await expect(redoBtn).toBeEnabled();
+  await expect(discardBtn).toBeDisabled();
+  await page.keyboard.press('Control+Shift+z');
+  await expect(discardBtn).toBeEnabled();
+
+  // "另存作品" opens ExportDialog by default (askBeforeSave: true), user enables silent next time and confirms
+  await panel.getByRole('button', { name: '另存作品' }).click();
+  const exportDialog = page.getByRole('dialog', { name: '导出 JPEG 交付件' });
+  await expect(exportDialog).toBeVisible();
+  await exportDialog.getByLabel('下次另存作品直接静默输出到默认位置，不再每次弹窗询问').check();
+  await exportDialog.getByRole('button', { name: '导出 JPEG' }).click();
+  await expect(exportDialog).toHaveCount(0);
+
+  // Subsequent "另存作品" exports silently with ZERO dialog!
+  await panel.getByRole('button', { name: '另存作品' }).click();
+  await expect(page.getByRole('dialog', { name: '导出 JPEG 交付件' })).toHaveCount(0);
+
+  // "放弃修改" cleanly reverts session edits back to baseline
+  await discardBtn.click();
+  await expect(discardBtn).toBeDisabled();
+
+  // "完成" closes EditPanel cleanly
+  await panel.getByRole('button', { name: '完成' }).click();
+  await expect(panel).toHaveCount(0);
+
+  expect(errors).toEqual([]);
+});

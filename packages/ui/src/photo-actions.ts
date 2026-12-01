@@ -165,6 +165,7 @@ export async function exportUnique(
   recipe: ExportRecipe = DEFAULT_EXPORT_RECIPE,
   seq = 1,
   capturedAt?: string,
+  createParentDir = false,
 ) {
   const clean = clampExportRecipe(recipe);
   const separator = directory.includes('\\') && !directory.includes('/') ? '\\' : '/';
@@ -179,6 +180,7 @@ export async function exportUnique(
         quality: clean.quality,
         color_space: clean.colorSpace,
         ...(clean.maxEdge ? { max_edge: clean.maxEdge } : {}),
+        ...(createParentDir ? { create_parent_dir: true } : {}),
       });
     } catch (e) {
       // Export never overwrites: a taken name is reported as E_EXISTS, so try the next one.
@@ -195,8 +197,10 @@ export async function exportPhotos(
   known: Map<string, Pick<Asset, 'filename'> & { captured_at?: string }>,
   progress: (done: number, total: number) => void,
   recipe: ExportRecipe = DEFAULT_EXPORT_RECIPE,
+  createParentDir = false,
 ) {
   const failures: string[] = [];
+  const paths: string[] = [];
   let exported = 0;
   for (const [index, id] of ids.entries()) {
     progress(index + 1, ids.length);
@@ -209,13 +213,22 @@ export async function exportPhotos(
         filename = loaded.filename;
         capturedAt = loaded.captured_at;
       }
-      await exportUnique(id, directory, filename, recipe, index + 1, capturedAt);
+      const res = await exportUnique(
+        id,
+        directory,
+        filename,
+        recipe,
+        index + 1,
+        capturedAt,
+        createParentDir,
+      );
+      if (res?.path) paths.push(res.path);
       exported++;
     } catch (e) {
       failures.push(`${filename ?? id}：${errorMessage(e)}`);
     }
   }
-  return { exported, failures };
+  return { exported, failures, paths };
 }
 
 export function exportSummary(

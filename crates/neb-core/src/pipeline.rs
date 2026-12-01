@@ -368,6 +368,42 @@ pub(crate) fn apply_edit_recipe(
         });
     }
 
+    // 5b. Tone Curve (Fritsch-Carlson 256-entry LUT in perceptual gamma 2.2 domain: master RGB -> per-channel R/G/B)
+    if !recipe.curve.is_identity() {
+        let rgb_lut = crate::edit::build_curve_lut(&recipe.curve.rgb);
+        let red_lut = crate::edit::build_curve_lut(&recipe.curve.red);
+        let green_lut = crate::edit::build_curve_lut(&recipe.curve.green);
+        let blue_lut = crate::edit::build_curve_lut(&recipe.curve.blue);
+        #[inline]
+        fn sample_lut(lut: &[f32; 256], v: f32) -> f32 {
+            let scaled = v.clamp(0.0, 1.0) * 255.0;
+            let idx = (scaled.floor() as usize).min(255);
+            let next = (idx + 1).min(255);
+            let frac = scaled - idx as f32;
+            lut[idx] + (lut[next] - lut[idx]) * frac
+        }
+        let inv_gamma = 1.0_f32 / 2.2_f32;
+        par_rows_mut(&mut work, width * 3, |_, row| {
+            for px in row.as_chunks_mut::<3>().0 {
+                let pr = sample_lut(
+                    &red_lut,
+                    sample_lut(&rgb_lut, px[0].max(0.0).powf(inv_gamma)),
+                );
+                let pg = sample_lut(
+                    &green_lut,
+                    sample_lut(&rgb_lut, px[1].max(0.0).powf(inv_gamma)),
+                );
+                let pb = sample_lut(
+                    &blue_lut,
+                    sample_lut(&rgb_lut, px[2].max(0.0).powf(inv_gamma)),
+                );
+                px[0] = pr.powf(2.2);
+                px[1] = pg.powf(2.2);
+                px[2] = pb.powf(2.2);
+            }
+        });
+    }
+
     // 6. OKLab Vibrance (skin-protected) + Saturation
     let vibrance = (recipe.color.vibrance / 100.0) as f32;
     let saturation = (recipe.color.saturation / 100.0) as f32;

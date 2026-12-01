@@ -1,6 +1,10 @@
 import { Show, createMemo, createSignal } from 'solid-js';
 import { chooseDirectory, desktop } from './api';
 import {
+  readEditSavePreferences,
+  writeEditSavePreferences,
+} from './edit-preferences';
+import {
   BUILTIN_EXPORT_PRESETS,
   clampExportRecipe,
   describeRecipe,
@@ -16,7 +20,7 @@ import {
   type ExportPreset,
   type ExportRecipe,
 } from './export-presets';
-import { Button, Dialog, Field, Segmented, Select, Slider, TextInput } from './ui';
+import { Button, Checkbox, Dialog, Field, Segmented, Select, Slider, TextInput } from './ui';
 import './ExportDialog.css';
 
 const EDGE_CHOICES = ['full', '4096', '3840', '2048', 'custom'] as const;
@@ -31,16 +35,22 @@ function edgeChoiceFor(maxEdge: number | null): EdgeChoice {
 export default function ExportDialog(props: {
   count: number;
   sample?: { filename: string; captured_at?: string };
+  suggestedDirectory?: string;
+  createParentDir?: boolean;
   busy?: boolean;
   onClose: () => void;
-  onConfirm: (recipe: ExportRecipe, directory: string) => void;
+  onConfirm: (recipe: ExportRecipe, directory: string, createParentDir?: boolean) => void;
 }) {
   const initial = readLastExportState();
+  const initialPrefs = readEditSavePreferences();
   const [userPresets, setUserPresets] = createSignal<ExportPreset[]>(readUserExportPresets());
   const allPresets = createMemo(() => [...BUILTIN_EXPORT_PRESETS, ...userPresets()]);
   const [presetId, setPresetId] = createSignal(initial.presetId);
   const [recipe, setRecipe] = createSignal<ExportRecipe>(initial.recipe);
-  const [directory, setDirectory] = createSignal(initial.directory);
+  const [directory, setDirectory] = createSignal(
+    props.suggestedDirectory?.trim() || initial.directory,
+  );
+  const [silentNextTime, setSilentNextTime] = createSignal(!initialPrefs.askBeforeSave);
   const [edgeMode, setEdgeMode] = createSignal<EdgeChoice>(edgeChoiceFor(initial.recipe.maxEdge));
   const [customEdge, setCustomEdge] = createSignal(String(initial.recipe.maxEdge || 3000));
   const [savingPreset, setSavingPreset] = createSignal(false);
@@ -93,12 +103,23 @@ export default function ExportDialog(props: {
     event.preventDefault();
     if (!canConfirm()) return;
     const clean = clampExportRecipe(recipe());
+    const dir = directory().trim();
     writeLastExportState({
       presetId: presetId(),
       recipe: clean,
-      directory: directory().trim(),
+      directory: dir,
     });
-    props.onConfirm(clean, directory().trim());
+    if (silentNextTime() !== !initialPrefs.askBeforeSave) {
+      writeEditSavePreferences({
+        askBeforeSave: !silentNextTime(),
+        ...(silentNextTime() && initialPrefs.saveMode === 'fixed' && dir ? { fixedDirectory: dir } : {}),
+      });
+    }
+    const autoCreate =
+      Boolean(props.createParentDir) &&
+      Boolean(props.suggestedDirectory) &&
+      dir === props.suggestedDirectory?.trim();
+    props.onConfirm(clean, dir, autoCreate);
   }
 
   return (
@@ -295,6 +316,10 @@ export default function ExportDialog(props: {
           <span>输出文件名预览</span>
           <code>{exampleExportName(recipe(), props.sample)}</code>
         </div>
+
+        <Checkbox checked={silentNextTime()} onChange={setSilentNextTime}>
+          下次另存作品直接静默输出到默认位置，不再每次弹窗询问
+        </Checkbox>
       </form>
     </Dialog>
   );

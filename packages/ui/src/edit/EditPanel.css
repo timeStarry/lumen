@@ -57,15 +57,65 @@
   background: var(--nl-text-2);
 }
 
-.edit-variant-bar {
+.edit-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.edit-format-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0 var(--nl-s-1);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-raised);
+  color: var(--nl-text-2);
+  font: inherit;
+  font-size: var(--nl-t-11);
+  cursor: pointer;
+}
+
+.edit-format-pill:hover {
+  background: var(--nl-pressed);
+  color: var(--nl-text);
+}
+
+.edit-save-state {
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-3);
+  white-space: nowrap;
+}
+
+.edit-save-state.is-saving {
+  color: var(--nl-info);
+}
+
+.edit-variant-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-1);
+  padding: var(--nl-s-2) var(--nl-s-4);
+  border-bottom: 1px solid var(--nl-line);
+  background: var(--nl-canvas);
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-2);
+}
+
+.edit-variant-drawer-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--nl-s-2);
-  padding: var(--nl-s-2) var(--nl-s-4);
-  border-bottom: 1px solid var(--nl-line);
-  font-size: var(--nl-t-12);
-  color: var(--nl-text-2);
+}
+
+.edit-variant-drawer-note {
+  margin: 0;
+  color: var(--nl-text-3);
+  line-height: 1.45;
 }
 
 .edit-xmp-notice {
@@ -369,7 +419,7 @@
   position: absolute;
   left: var(--nl-s-3);
   right: var(--nl-s-3);
-  bottom: 84px;
+  bottom: 120px;
   background: var(--nl-canvas);
   border: 1px solid var(--nl-line-strong);
   border-radius: var(--nl-r-md);
@@ -449,20 +499,27 @@
 .edit-panel-footer {
   display: flex;
   flex-direction: column;
-  gap: var(--nl-s-2);
-  padding: var(--nl-s-3) var(--nl-s-4);
+  gap: var(--nl-s-1);
+  padding: var(--nl-s-2) var(--nl-s-4) var(--nl-s-3);
   border-top: 1px solid var(--nl-line);
   background: var(--nl-side);
   flex: none;
 }
 
-.edit-footer-grid {
+.edit-footer-grid,
+.edit-footer-primary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--nl-s-1);
 }
 
-.edit-footer-grid .nl-btn {
+.edit-footer-primary {
+  padding-top: var(--nl-s-1);
+  border-top: 1px solid var(--nl-line);
+}
+
+.edit-footer-grid .nl-btn,
+.edit-footer-primary .nl-btn {
   width: 100%;
   padding-inline: var(--nl-s-2);
   font-size: var(--nl-t-12);

@@ -23,7 +23,8 @@ import {
 } from './api';
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
-import type { ExportRecipe } from './export-presets';
+import { readLastExportState, type ExportRecipe } from './export-presets';
+import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
 import { previewCrossOrigin, previewUrl } from './preview-url';
 import AssetInspector from './AssetInspector';
 import CompareStage from './CompareStage';
@@ -150,13 +151,47 @@ export default function Viewer(props: {
   const [previousFrame, setPreviousFrame] = createSignal<string>();
   const [loading, setLoading] = createSignal(!initialKnown);
   const [error, setError] = createSignal('');
-  const [notice, setNotice] = createSignal('');
+  const [notice, setNoticeRaw] = createSignal('');
+  const [noticeAction, setNoticeAction] = createSignal<{ label: string; onClick: () => void } | null>(
+    null,
+  );
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let noticePaused = false;
+  function clearNotice() {
+    clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    setNoticeRaw('');
+    setNoticeAction(null);
+  }
+  function scheduleNoticeDismiss() {
+    clearTimeout(noticeTimer);
+    if (!notice() || noticePaused) return;
+    noticeTimer = setTimeout(() => {
+      setNoticeRaw('');
+      setNoticeAction(null);
+    }, 3600);
+  }
+  function setNotice(msg: string, action?: { label: string; onClick: () => void }) {
+    clearTimeout(noticeTimer);
+    setNoticeRaw(msg);
+    setNoticeAction(action ?? null);
+    if (msg) scheduleNoticeDismiss();
+  }
   const [busy, setBusy] = createSignal('');
   const [info, setInfo] = createSignal(false);
   const [editOpen, setEditOpen] = createSignal(false);
   const [editRecipe, setEditRecipe] = createSignal<EditRecipe>(
     normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
   );
+  const [editUndoStack, setEditUndoStack] = createSignal<EditRecipe[]>([]);
+  const [editRedoStack, setEditRedoStack] = createSignal<EditRecipe[]>([]);
+  const [editSessionBaseline, setEditSessionBaseline] = createSignal<EditRecipe>(
+    normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
+  );
+  const editSessionDirty = createMemo(
+    () => !recipesEqual(editRecipe(), editSessionBaseline()),
+  );
+  let lastEditBurstAt = 0;
   const [editSaving, setEditSaving] = createSignal(false);
   const [liveHistogram, setLiveHistogram] = createSignal<LiveHistogram | null>(null);
   const [cropOverlay, setCropOverlay] = createSignal<CropOverlayKind>('thirds');
@@ -248,6 +283,10 @@ export default function Viewer(props: {
   const [outside, setOutside] = createSignal(false);
   const [menu, setMenu] = createSignal<ContextMenuState>();
   const [exportTargets, setExportTargets] = createSignal<string[] | null>(null);
+  const [exportSuggestion, setExportSuggestion] = createSignal<{
+    directory?: string;
+    createParentDir?: boolean;
+  }>({});
   const [originalExportPlan, setOriginalExportPlan] = createSignal<OriginalExportPlan | null>(null);
   // Culling & instant navigation: known photos for the strip, counts, and zero-jump switching.
   const [items, setItems] = createSignal<Record<string, Asset>>(initialMap);
@@ -549,7 +588,12 @@ export default function Viewer(props: {
           };
         });
         setCrop({ ...(next.crop || fullCrop) });
-        setEditRecipe(normalizeRecipe(next.edit, next.crop));
+        const normalizedLoaded = normalizeRecipe(next.edit, next.crop);
+        setEditRecipe(normalizedLoaded);
+        setEditSessionBaseline(normalizedLoaded);
+        setEditUndoStack([]);
+        setEditRedoStack([]);
+        lastEditBurstAt = 0;
         document.title = `${next.filename} — Lumen`;
         // Only a viewer window names itself; inside the library window the title stays.
         if (desktop && !props.onClose) await getCurrentWindow().setTitle(document.title);
@@ -944,6 +988,7 @@ export default function Viewer(props: {
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);
+      clearTimeout(noticeTimer);
       void flushEditSave();
       window.removeEventListener('storage', syncStorage);
       window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
@@ -1367,8 +1412,24 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      if (asset() && asset()!.kind !== 'video' && !cropMode() && !busy())
-        setExportTargets([asset()!.id]);
+      if (asset() && asset()!.kind !== 'video' && !cropMode() && !busy()) {
+        if (editOpen()) void saveEditedWork();
+        else {
+          setExportSuggestion({});
+          setExportTargets([asset()!.id]);
+        }
+      }
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 's' &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      void flushEditSave().then(() => setNotice('无损编辑配方已保存'));
       return;
     }
     if (editingOverlay()) {
@@ -1430,13 +1491,28 @@ export default function Viewer(props: {
     }
     if (
       (event.ctrlKey || event.metaKey) &&
+      ((event.shiftKey && event.key.toLowerCase() === 'z') ||
+        (!event.shiftKey && event.key.toLowerCase() === 'y')) &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      redoEditStep();
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
       !event.shiftKey &&
       event.key.toLowerCase() === 'z' &&
       !isTextEntry(event.target) &&
       !cropMode()
     ) {
       event.preventDefault();
-      void undoLatest();
+      if (editOpen()) {
+        undoEditStep();
+      } else {
+        void undoLatest();
+      }
       return;
     }
     const isRangeInput =
@@ -1876,37 +1952,137 @@ export default function Viewer(props: {
     const ratio = resolveAspectRatio(preset, swapped, dims.width, dims.height);
     if (ratio) setCrop((prev) => fitCropToAspect(prev, ratio, dims.width, dims.height));
   }
+  function closeEditPanel() {
+    void flushEditSave();
+    setEditOpen(false);
+    setCropMode(false);
+    setStraightenActive(false);
+    setEyedropperActive(false);
+    setShowBefore(false);
+    setThresholdMode('none');
+  }
+
   function toggleEditPanel() {
     const current = asset();
     if (!current || current.kind === 'video' || busy()) return;
     if (editOpen()) {
-      void flushEditSave();
-      setEditOpen(false);
-      setCropMode(false);
-      setStraightenActive(false);
-      setEyedropperActive(false);
-      setShowBefore(false);
-      setThresholdMode('none');
+      closeEditPanel();
       return;
     }
     if (mode() === 'cull') setMode('view');
     setInfo(false);
-    setEditRecipe(normalizeRecipe(current.edit, current.crop));
+    // Respect user's paired RAW + JPG edit target preference cleanly without silent mid-edit surprises
+    const prefs = readEditSavePreferences();
+    if (
+      prefs.pairTarget === 'prefer_raw' &&
+      current.kind !== 'raw' &&
+      Array.isArray(current.variants) &&
+      current.variants.length === 2
+    ) {
+      const rawVariant = current.variants.find((v) => v.kind === 'raw' && v.id !== current.id);
+      if (rawVariant) {
+        setEditOpen(true);
+        setId(rawVariant.id);
+        setNotice(`已切换至 ${rawVariant.extension.toUpperCase()} 原片进行无损编辑`);
+        activity();
+        return;
+      }
+    }
+    const base = normalizeRecipe(current.edit, current.crop);
+    setEditRecipe(base);
+    setEditSessionBaseline(base);
+    setEditUndoStack([]);
+    setEditRedoStack([]);
+    lastEditBurstAt = 0;
     setCrop({ ...(current.crop || fullCrop) });
     setEditOpen(true);
     activity();
   }
 
-  function handleRecipeChange(next: EditRecipe) {
+  function handleRecipeChange(next: EditRecipe, opts?: { commit?: boolean }) {
     const current = asset();
     if (!current || current.kind === 'video') return;
+    const prev = editRecipe();
     const normalized = normalizeRecipe(next);
+    if (!recipesEqual(prev, normalized)) {
+      const now = Date.now();
+      const shouldPush = Boolean(opts?.commit) || now - lastEditBurstAt > 550;
+      if (shouldPush) {
+        setEditUndoStack((stack) => [...stack.slice(-79), prev]);
+        setEditRedoStack([]);
+      }
+      lastEditBurstAt = opts?.commit ? 0 : now;
+    }
     setEditRecipe(normalized);
     setCrop({ ...(normalized.geometry.crop || fullCrop) });
     if (normalized.geometry.aspect_preset) {
       setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
     }
     scheduleEditSave(current.id, normalized);
+  }
+
+  function undoEditStep() {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    const stack = editUndoStack();
+    if (!stack.length) {
+      setNotice('已回到最早的编辑步骤');
+      return;
+    }
+    const prev = stack[stack.length - 1]!;
+    setEditUndoStack(stack.slice(0, -1));
+    setEditRedoStack((redo) => [...redo.slice(-79), editRecipe()]);
+    lastEditBurstAt = 0;
+    setEditRecipe(prev);
+    setCrop({ ...(prev.geometry.crop || fullCrop) });
+    scheduleEditSave(current.id, prev);
+  }
+
+  function redoEditStep() {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    const stack = editRedoStack();
+    if (!stack.length) return;
+    const next = stack[stack.length - 1]!;
+    setEditRedoStack(stack.slice(0, -1));
+    setEditUndoStack((undo) => [...undo.slice(-79), editRecipe()]);
+    lastEditBurstAt = 0;
+    setEditRecipe(next);
+    setCrop({ ...(next.geometry.crop || fullCrop) });
+    scheduleEditSave(current.id, next);
+  }
+
+  async function discardEditSession() {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    const baseline = editSessionBaseline();
+    if (recipesEqual(editRecipe(), baseline)) return;
+    setEditUndoStack((undo) => [...undo.slice(-79), editRecipe()]);
+    setEditRedoStack([]);
+    lastEditBurstAt = 0;
+    setEditRecipe(baseline);
+    setCrop({ ...(baseline.geometry.crop || fullCrop) });
+    pendingEditSave = { id: current.id, recipe: baseline };
+    await flushEditSave();
+    setNotice('已放弃本次编辑更改，还原至打开前状态');
+  }
+
+  async function saveEditedWork() {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy()) return;
+    await flushEditSave();
+    const prefs = readEditSavePreferences();
+    const resolved = resolveSaveDestination(current, prefs, desktop);
+    if (!prefs.askBeforeSave && !resolved.needsPrompt) {
+      const last = readLastExportState();
+      await exportWithPreset([current.id], last.recipe, resolved.directory, resolved.createParentDir);
+      return;
+    }
+    setExportSuggestion({
+      directory: resolved.directory || undefined,
+      createParentDir: resolved.createParentDir,
+    });
+    setExportTargets([current.id]);
   }
 
   function scheduleEditSave(assetId: string, recipe: EditRecipe) {
@@ -2066,21 +2242,40 @@ export default function Viewer(props: {
     if (!target) return;
     await requestViewerOriginalExport([target.id]);
   }
-  async function exportWithPreset(targets: string[], recipe: ExportRecipe, directory: string) {
-    await action(`正在按预设导出 ${targets.length} 张…`, async () => {
+  async function exportWithPreset(
+    targets: string[],
+    recipe: ExportRecipe,
+    directory: string,
+    createParentDir = false,
+  ) {
+    await action(`正在另存作品 ${targets.length} 张…`, async () => {
       const known = new Map<string, Asset>(Object.entries(items()));
       if (asset()) known.set(asset()!.id, asset()!);
       const result = await exportPhotos(
         targets,
         directory,
         known,
-        (done, count) => setBusy(`正在导出 ${done} / ${count}…`),
+        (done, count) => setBusy(`正在另存 ${done} / ${count}…`),
         recipe,
+        createParentDir,
       );
       setExportTargets(null);
+      setExportSuggestion({});
       const summary = exportSummary(result, directory, desktop);
-      if (summary.error) setError(summary.error);
-      else setNotice(summary.notice!);
+      if (summary.error) {
+        setError(summary.error);
+      } else {
+        const firstPath = result.paths[0];
+        setNotice(
+          summary.notice!,
+          desktop && firstPath
+            ? {
+                label: '打开文件夹',
+                onClick: () => void revealInFolder(firstPath).catch(() => undefined),
+              }
+            : undefined,
+        );
+      }
     });
   }
   async function syncViewerXmp(mode: 'write' | 'read') {
@@ -2327,10 +2522,35 @@ export default function Viewer(props: {
           </div>
         </Show>
         <Show when={notice()}>
-          <div class="viewer-alert success" role="status">
+          <div
+            class="viewer-alert success"
+            role="status"
+            onMouseEnter={() => {
+              noticePaused = true;
+              clearTimeout(noticeTimer);
+            }}
+            onMouseLeave={() => {
+              noticePaused = false;
+              scheduleNoticeDismiss();
+            }}
+          >
             <Icon name="check" />
             <span>{notice()}</span>
-            <button class="icon-button" aria-label="关闭完成提示" onClick={() => setNotice('')}>
+            <Show when={noticeAction()}>
+              {(act) => (
+                <button
+                  type="button"
+                  class="button small viewer-alert-action"
+                  onClick={() => {
+                    act().onClick();
+                    clearNotice();
+                  }}
+                >
+                  {act().label}
+                </button>
+              )}
+            </Show>
+            <button class="icon-button" aria-label="关闭完成提示" onClick={clearNotice}>
               <Icon name="close" size={15} />
             </button>
           </div>
@@ -2675,6 +2895,9 @@ export default function Viewer(props: {
           clippingWarning={clippingEnabled()}
           splitBeforeAfter={splitBeforeAfter()}
           saving={editSaving()}
+          canUndo={editUndoStack().length > 0}
+          canRedo={editRedoStack().length > 0}
+          sessionDirty={editSessionDirty()}
           variants={asset()!.variants}
           onSwitchVariant={(variantId) => {
             if (variantId !== asset()!.id) {
@@ -2683,6 +2906,11 @@ export default function Viewer(props: {
             }
           }}
           onChangeRecipe={handleRecipeChange}
+          onUndo={undoEditStep}
+          onRedo={redoEditStep}
+          onDiscardSession={() => void discardEditSession()}
+          onSaveWork={() => void saveEditedWork()}
+          onFinish={closeEditPanel}
           onToggleCrop={() => {
             if (cropMode()) {
               setCropMode(false);
@@ -2767,12 +2995,17 @@ export default function Viewer(props: {
           <ExportDialog
             count={targets().length}
             sample={asset()}
+            suggestedDirectory={exportSuggestion().directory}
+            createParentDir={exportSuggestion().createParentDir}
             busy={!!busy()}
             onClose={() => {
               setExportTargets(null);
+              setExportSuggestion({});
               container.focus({ preventScroll: true });
             }}
-            onConfirm={(recipe, dir) => void exportWithPreset(targets(), recipe, dir)}
+            onConfirm={(recipe, dir, createParentDir) =>
+              void exportWithPreset(targets(), recipe, dir, createParentDir)
+            }
           />
         )}
       </Show>

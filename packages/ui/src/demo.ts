@@ -920,6 +920,7 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
             optics: { ...cur.optics, ...(p.optics || {}) },
             wb: { ...cur.wb, ...(p.wb || {}) },
             tone: { ...cur.tone, ...(p.tone || {}) },
+            curve: { ...cur.curve, ...(p.curve || {}) },
             color: { ...cur.color, ...(p.color || {}) },
             detail: { ...cur.detail, ...(p.detail || {}) },
           } as EditRecipe;

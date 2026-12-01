@@ -430,6 +430,193 @@ impl DetailEdit {
     }
 }
 
+pub const MAX_CURVE_POINTS: usize = 16;
+
+fn is_identity_curve_points(pts: &[[f64; 2]]) -> bool {
+    if pts.is_empty() {
+        return true;
+    }
+    if pts.len() == 2 {
+        return pts[0][0].abs() < 1e-4
+            && pts[0][1].abs() < 1e-4
+            && (pts[1][0] - 1.0).abs() < 1e-4
+            && (pts[1][1] - 1.0).abs() < 1e-4;
+    }
+    false
+}
+
+fn canonicalize_curve_channel(pts: &mut Vec<[f64; 2]>) {
+    if pts.is_empty() {
+        return;
+    }
+    for p in pts.iter_mut() {
+        p[0] = if p[0].is_finite() {
+            (p[0].clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+        p[1] = if p[1].is_finite() {
+            (p[1].clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+    }
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    // Deduplicate points with nearly identical X coordinates (keep latest Y).
+    let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(pts.len().min(MAX_CURVE_POINTS));
+    for p in pts.iter().copied() {
+        if let Some(last) = dedup.last_mut() {
+            if (p[0] - last[0]).abs() < 1e-3 {
+                last[1] = p[1];
+                continue;
+            }
+        }
+        if dedup.len() < MAX_CURVE_POINTS {
+            dedup.push(p);
+        }
+    }
+    if dedup.len() < 2 || is_identity_curve_points(&dedup) {
+        pts.clear();
+    } else {
+        *pts = dedup;
+    }
+}
+
+fn validate_curve_channel(name: &str, pts: &[[f64; 2]]) -> Result<()> {
+    if pts.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        pts.len() >= 2 && pts.len() <= MAX_CURVE_POINTS,
+        "E_INVALID: curve.{name} must have between 2 and {MAX_CURVE_POINTS} points"
+    );
+    let mut prev_x = -1.0_f64;
+    for p in pts {
+        ensure!(
+            p[0].is_finite() && p[1].is_finite(),
+            "E_INVALID: curve.{name} point must be finite"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]),
+            "E_INVALID: curve.{name} coordinates must be within 0..=1"
+        );
+        ensure!(
+            p[0] > prev_x,
+            "E_INVALID: curve.{name} x coordinates must be strictly increasing"
+        );
+        prev_x = p[0];
+    }
+    Ok(())
+}
+
+/// Evaluates a Fritsch-Carlson monotone cubic Hermite spline into a 256-entry `[0.0, 1.0]` LUT.
+/// Guarantees zero overshoot / ringing while matching darkroom curve intuition.
+pub fn build_curve_lut(pts: &[[f64; 2]]) -> [f32; 256] {
+    let mut lut = [0.0_f32; 256];
+    if pts.len() < 2 || is_identity_curve_points(pts) {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = (i as f32) / 255.0;
+        }
+        return lut;
+    }
+    let n = pts.len();
+    let mut h = vec![0.0_f64; n - 1];
+    let mut delta = vec![0.0_f64; n - 1];
+    for k in 0..n - 1 {
+        h[k] = (pts[k + 1][0] - pts[k][0]).max(1e-6);
+        delta[k] = (pts[k + 1][1] - pts[k][1]) / h[k];
+    }
+    let mut m = vec![0.0_f64; n];
+    m[0] = delta[0];
+    m[n - 1] = delta[n - 2];
+    for k in 1..n - 1 {
+        if delta[k - 1] * delta[k] <= 0.0 {
+            m[k] = 0.0;
+        } else {
+            m[k] = 0.5 * (delta[k - 1] + delta[k]);
+        }
+    }
+    for k in 0..n - 1 {
+        if delta[k].abs() < 1e-6 {
+            m[k] = 0.0;
+            m[k + 1] = 0.0;
+        } else {
+            let a = m[k] / delta[k];
+            let b = m[k + 1] / delta[k];
+            let r2 = a * a + b * b;
+            if r2 > 9.0 {
+                let tau = 3.0 / r2.sqrt();
+                m[k] = tau * a * delta[k];
+                m[k + 1] = tau * b * delta[k];
+            }
+        }
+    }
+
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let x = (i as f64) / 255.0;
+        let y = if x <= pts[0][0] {
+            pts[0][1]
+        } else if x >= pts[n - 1][0] {
+            pts[n - 1][1]
+        } else {
+            let mut seg = 0usize;
+            while seg + 1 < n - 1 && x > pts[seg + 1][0] {
+                seg += 1;
+            }
+            let t = ((x - pts[seg][0]) / h[seg]).clamp(0.0, 1.0);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            h00 * pts[seg][1]
+                + h10 * h[seg] * m[seg]
+                + h01 * pts[seg + 1][1]
+                + h11 * h[seg] * m[seg + 1]
+        };
+        *slot = y.clamp(0.0, 1.0) as f32;
+    }
+    lut
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CurveEdit {
+    /// Master RGB tone curve points (`[[x, y], ...]` in `0..=1`); empty means linear identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rgb: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub green: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blue: Vec<[f64; 2]>,
+}
+
+impl CurveEdit {
+    pub fn is_identity(&self) -> bool {
+        is_identity_curve_points(&self.rgb)
+            && is_identity_curve_points(&self.red)
+            && is_identity_curve_points(&self.green)
+            && is_identity_curve_points(&self.blue)
+    }
+
+    pub fn canonicalize(&mut self) {
+        canonicalize_curve_channel(&mut self.rgb);
+        canonicalize_curve_channel(&mut self.red);
+        canonicalize_curve_channel(&mut self.green);
+        canonicalize_curve_channel(&mut self.blue);
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_curve_channel("rgb", &self.rgb)?;
+        validate_curve_channel("red", &self.red)?;
+        validate_curve_channel("green", &self.green)?;
+        validate_curve_channel("blue", &self.blue)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EditRecipe {
     #[serde(default = "recipe_v1")]
@@ -442,6 +629,8 @@ pub struct EditRecipe {
     pub wb: WhiteBalanceEdit,
     #[serde(default, skip_serializing_if = "ToneEdit::is_identity")]
     pub tone: ToneEdit,
+    #[serde(default, skip_serializing_if = "CurveEdit::is_identity")]
+    pub curve: CurveEdit,
     #[serde(default, skip_serializing_if = "ColorEdit::is_identity")]
     pub color: ColorEdit,
     #[serde(default, skip_serializing_if = "DetailEdit::is_identity")]
@@ -456,6 +645,7 @@ impl Default for EditRecipe {
             optics: OpticsEdit::default(),
             wb: WhiteBalanceEdit::default(),
             tone: ToneEdit::default(),
+            curve: CurveEdit::default(),
             color: ColorEdit::default(),
             detail: DetailEdit::default(),
         }
@@ -478,16 +668,18 @@ impl EditRecipe {
             && self.optics.is_identity()
             && self.wb.is_identity()
             && self.tone.is_identity()
+            && self.curve.is_identity()
             && self.color.is_identity()
             && self.detail.is_identity()
     }
 
-    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, color, detail) is active.
+    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, curve, color, detail) is active.
     pub fn has_non_crop_edits(&self) -> bool {
         self.geometry.has_non_crop_transform()
             || !self.optics.is_identity()
             || !self.wb.is_identity()
             || !self.tone.is_identity()
+            || !self.curve.is_identity()
             || !self.color.is_identity()
             || !self.detail.is_identity()
     }
@@ -496,6 +688,7 @@ impl EditRecipe {
         !self.optics.is_identity()
             || !self.wb.is_identity()
             || !self.tone.is_identity()
+            || !self.curve.is_identity()
             || !self.color.is_identity()
             || !self.detail.is_identity()
     }
@@ -506,6 +699,7 @@ impl EditRecipe {
         self.optics.canonicalize();
         self.wb.canonicalize();
         self.tone.canonicalize();
+        self.curve.canonicalize();
         self.color.canonicalize();
         self.detail.canonicalize();
     }
@@ -520,6 +714,7 @@ impl EditRecipe {
         self.optics.validate()?;
         self.wb.validate()?;
         self.tone.validate()?;
+        self.curve.validate()?;
         self.color.validate()?;
         self.detail.validate()?;
         Ok(())
@@ -548,7 +743,7 @@ impl EditRecipe {
         Ok(())
     }
 
-    /// Applies selected top-level sections (`geometry`, `optics`, `wb`, `tone`, `color`, `detail`, or `all`).
+    /// Applies selected top-level sections (`geometry`, `optics`, `wb`, `tone`, `curve`, `color`, `detail`, or `all`).
     pub fn apply_sections(&mut self, source: &EditRecipe, sections: &[String]) -> Result<()> {
         for section in sections {
             match section.as_str() {
@@ -557,6 +752,7 @@ impl EditRecipe {
                 "optics" => self.optics = source.optics.clone(),
                 "wb" => self.wb = source.wb.clone(),
                 "tone" => self.tone = source.tone.clone(),
+                "curve" => self.curve = source.curve.clone(),
                 "color" => self.color = source.color.clone(),
                 "detail" => self.detail = source.detail.clone(),
                 other => bail!("E_INVALID: Unknown edit section {other}"),

@@ -41,8 +41,8 @@ pub use auto_edit::{
 pub use cache::{CacheLease, CacheManager, Reservation};
 pub use catalog::{compute_xmp_update, Core, PendingXmpUpdate};
 pub use edit::{
-    constrain_rotated_crop, ColorEdit, DetailEdit, EditRecipe, GeometryEdit, OpticsEdit, ToneEdit,
-    WhiteBalanceEdit, EDIT_RECIPE_VERSION,
+    build_curve_lut, constrain_rotated_crop, ColorEdit, CurveEdit, DetailEdit, EditRecipe,
+    GeometryEdit, OpticsEdit, ToneEdit, WhiteBalanceEdit, EDIT_RECIPE_VERSION,
 };
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};

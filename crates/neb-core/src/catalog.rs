@@ -829,6 +829,8 @@ impl Core {
                     quality: Option<u8>,
                     #[serde(default)]
                     color_space: imaging::ExportColorSpace,
+                    #[serde(default)]
+                    create_parent_dir: bool,
                 }
                 let args: Export = parse(params)?;
                 let asset = self.asset(&args.id)?;
@@ -846,6 +848,7 @@ impl Core {
                         max_edge: args.max_edge,
                         quality: args.quality.unwrap_or(95),
                         color_space: args.color_space,
+                        create_parent_dir: args.create_parent_dir,
                     },
                 )
             }

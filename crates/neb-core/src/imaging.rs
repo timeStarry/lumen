@@ -2047,6 +2047,7 @@ pub struct ExportOptions {
     pub max_edge: Option<u32>,
     pub quality: u8,
     pub color_space: ExportColorSpace,
+    pub create_parent_dir: bool,
 }
 
 impl Default for ExportOptions {
@@ -2055,6 +2056,7 @@ impl Default for ExportOptions {
             max_edge: None,
             quality: 95,
             color_space: ExportColorSpace::Preserve,
+            create_parent_dir: false,
         }
     }
 }
@@ -2102,6 +2104,9 @@ pub fn export_with_edit(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    if options.create_parent_dir && !parent.exists() && parent.parent().is_some_and(Path::is_dir) {
+        std::fs::create_dir(parent).context("E_IO: Cannot create export subfolder")?;
+    }
     ensure!(
         parent.is_dir(),
         "E_NOT_FOUND: Export destination folder does not exist"

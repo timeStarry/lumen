@@ -420,6 +420,10 @@
 .viewer-alert .icon-button {
   color: var(--nl-v-text-2);
 }
+.viewer-alert-action {
+  flex: none;
+  margin-left: var(--nl-s-1);
+}
 .immersive-viewer .asset-inspector {
   z-index: 9;
   width: var(--nl-aside-width);

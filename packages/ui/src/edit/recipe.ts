@@ -13,7 +13,17 @@ export type WbMode =
   | 'tungsten'
   | 'fluorescent'
   | 'flash';
-export type EditSection = 'geometry' | 'optics' | 'wb' | 'tone' | 'color' | 'detail';
+export type EditSection = 'geometry' | 'optics' | 'wb' | 'tone' | 'curve' | 'color' | 'detail';
+
+export type CurvePoint = [number, number];
+export type CurveChannel = 'rgb' | 'red' | 'green' | 'blue';
+
+export interface CurveEdit {
+  rgb: CurvePoint[];
+  red: CurvePoint[];
+  green: CurvePoint[];
+  blue: CurvePoint[];
+}
 
 export interface GeometryEdit {
   crop?: Crop | null;
@@ -67,6 +77,7 @@ export interface EditRecipe {
   optics: OpticsEdit;
   wb: WhiteBalanceEdit;
   tone: ToneEdit;
+  curve: CurveEdit;
   color: ColorEdit;
   detail: DetailEdit;
 }
@@ -115,11 +126,157 @@ export const EDIT_SECTION_LABELS: Record<EditSection, string> = {
   optics: '镜头光学',
   wb: '白平衡',
   tone: '光影色调',
+  curve: '色调曲线',
   color: '色彩',
   detail: '降噪与锐化',
 };
 
-export const DEFAULT_SYNC_SECTIONS: EditSection[] = ['wb', 'tone', 'color', 'detail'];
+export const DEFAULT_SYNC_SECTIONS: EditSection[] = ['wb', 'tone', 'curve', 'color', 'detail'];
+
+export interface CurvePreset {
+  key: string;
+  label: string;
+  points: CurvePoint[];
+}
+
+export const CURVE_PRESETS: readonly CurvePreset[] = [
+  { key: 'linear', label: '线性', points: [] },
+  {
+    key: 'soft_s',
+    label: '柔和 S',
+    points: [
+      [0, 0],
+      [0.25, 0.22],
+      [0.75, 0.78],
+      [1, 1],
+    ],
+  },
+  {
+    key: 'matte',
+    label: '胶片抬黑',
+    points: [
+      [0, 0.06],
+      [0.22, 0.2],
+      [0.76, 0.8],
+      [1, 0.96],
+    ],
+  },
+  {
+    key: 'punch',
+    label: '高反差',
+    points: [
+      [0, 0],
+      [0.24, 0.17],
+      [0.76, 0.84],
+      [1, 1],
+    ],
+  },
+];
+
+export function isCurveChannelIdentity(pts?: CurvePoint[] | null): boolean {
+  if (!pts || pts.length === 0) return true;
+  if (pts.length === 2) {
+    return (
+      Math.abs(pts[0][0]) < 1e-4 &&
+      Math.abs(pts[0][1]) < 1e-4 &&
+      Math.abs(pts[1][0] - 1) < 1e-4 &&
+      Math.abs(pts[1][1] - 1) < 1e-4
+    );
+  }
+  return false;
+}
+
+export function canonicalizeCurvePoints(raw?: CurvePoint[] | null): CurvePoint[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const cleaned: CurvePoint[] = raw
+    .filter((p) => Array.isArray(p) && p.length >= 2)
+    .map((p) => [
+      Math.round(clampNum(p[0], 0, 1, 0) * 10_000) / 10_000,
+      Math.round(clampNum(p[1], 0, 1, 0) * 10_000) / 10_000,
+    ]);
+  cleaned.sort((a, b) => a[0] - b[0]);
+  const dedup: CurvePoint[] = [];
+  for (const pt of cleaned) {
+    const prev = dedup[dedup.length - 1];
+    if (prev && Math.abs(pt[0] - prev[0]) < 1e-3) {
+      prev[1] = pt[1];
+      continue;
+    }
+    if (dedup.length < 16) dedup.push(pt);
+  }
+  if (dedup.length < 2 || isCurveChannelIdentity(dedup)) return [];
+  return dedup;
+}
+
+/** Fritsch-Carlson monotone cubic Hermite spline -> 256-entry [0..1] LUT (mirrors Rust `build_curve_lut`). */
+export function buildCurveLut(pts?: CurvePoint[] | null): Float32Array {
+  const lut = new Float32Array(256);
+  const clean = canonicalizeCurvePoints(pts);
+  if (clean.length < 2) {
+    for (let i = 0; i < 256; i++) lut[i] = i / 255;
+    return lut;
+  }
+  const n = clean.length;
+  const h = new Float64Array(n - 1);
+  const delta = new Float64Array(n - 1);
+  for (let k = 0; k < n - 1; k++) {
+    h[k] = Math.max(1e-6, clean[k + 1][0] - clean[k][0]);
+    delta[k] = (clean[k + 1][1] - clean[k][1]) / h[k];
+  }
+  const m = new Float64Array(n);
+  m[0] = delta[0];
+  m[n - 1] = delta[n - 2];
+  for (let k = 1; k < n - 1; k++) {
+    m[k] = delta[k - 1] * delta[k] <= 0 ? 0 : 0.5 * (delta[k - 1] + delta[k]);
+  }
+  for (let k = 0; k < n - 1; k++) {
+    if (Math.abs(delta[k]) < 1e-6) {
+      m[k] = 0;
+      m[k + 1] = 0;
+    } else {
+      const a = m[k] / delta[k];
+      const b = m[k + 1] / delta[k];
+      const r2 = a * a + b * b;
+      if (r2 > 9) {
+        const tau = 3 / Math.sqrt(r2);
+        m[k] = tau * a * delta[k];
+        m[k + 1] = tau * b * delta[k];
+      }
+    }
+  }
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255;
+    let y: number;
+    if (x <= clean[0][0]) {
+      y = clean[0][1];
+    } else if (x >= clean[n - 1][0]) {
+      y = clean[n - 1][1];
+    } else {
+      let seg = 0;
+      while (seg + 1 < n - 1 && x > clean[seg + 1][0]) seg++;
+      const t = Math.max(0, Math.min(1, (x - clean[seg][0]) / h[seg]));
+      const t2 = t * t;
+      const t3 = t2 * t;
+      y =
+        (2 * t3 - 3 * t2 + 1) * clean[seg][1] +
+        (t3 - 2 * t2 + t) * h[seg] * m[seg] +
+        (-2 * t3 + 3 * t2) * clean[seg + 1][1] +
+        (t3 - t2) * h[seg] * m[seg + 1];
+    }
+    lut[i] = Math.max(0, Math.min(1, y));
+  }
+  return lut;
+}
+
+export function isCurveIdentity(c?: CurveEdit | null): boolean {
+  if (!c) return true;
+  return (
+    isCurveChannelIdentity(c.rgb) &&
+    isCurveChannelIdentity(c.red) &&
+    isCurveChannelIdentity(c.green) &&
+    isCurveChannelIdentity(c.blue)
+  );
+}
 
 export function defaultRecipe(): EditRecipe {
   return {
@@ -151,6 +308,12 @@ export function defaultRecipe(): EditRecipe {
       shadows: 0,
       whites: 0,
       blacks: 0,
+    },
+    curve: {
+      rgb: [],
+      red: [],
+      green: [],
+      blue: [],
     },
     color: {
       vibrance: 0,
@@ -216,6 +379,12 @@ export function normalizeRecipe(
       shadows: clampNum(raw.tone?.shadows, -100, 100, 0),
       whites: clampNum(raw.tone?.whites, -100, 100, 0),
       blacks: clampNum(raw.tone?.blacks, -100, 100, 0),
+    },
+    curve: {
+      rgb: canonicalizeCurvePoints(raw.curve?.rgb),
+      red: canonicalizeCurvePoints(raw.curve?.red),
+      green: canonicalizeCurvePoints(raw.curve?.green),
+      blue: canonicalizeCurvePoints(raw.curve?.blue),
     },
     color: {
       vibrance: clampNum(raw.color?.vibrance, -100, 100, 0),
@@ -288,6 +457,7 @@ export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
     isOpticsIdentity(r.optics) &&
     isWbIdentity(r.wb) &&
     isToneIdentity(r.tone) &&
+    isCurveIdentity(r.curve) &&
     isColorIdentity(r.color) &&
     isDetailIdentity(r.detail)
   );
@@ -304,6 +474,7 @@ export function hasNonCropEdits(recipe?: Partial<EditRecipe> | null): boolean {
     !isOpticsIdentity(r.optics) ||
     !isWbIdentity(r.wb) ||
     !isToneIdentity(r.tone) ||
+    !isCurveIdentity(r.curve) ||
     !isColorIdentity(r.color) ||
     !isDetailIdentity(r.detail)
   );
@@ -320,7 +491,14 @@ export function extractSections(
     else if (s === 'optics') out.optics = { ...src.optics };
     else if (s === 'wb') out.wb = { ...src.wb };
     else if (s === 'tone') out.tone = { ...src.tone };
-    else if (s === 'color') out.color = { ...src.color };
+    else if (s === 'curve') {
+      out.curve = {
+        rgb: src.curve.rgb.map((p) => [p[0], p[1]]),
+        red: src.curve.red.map((p) => [p[0], p[1]]),
+        green: src.curve.green.map((p) => [p[0], p[1]]),
+        blue: src.curve.blue.map((p) => [p[0], p[1]]),
+      };
+    } else if (s === 'color') out.color = { ...src.color };
     else if (s === 'detail') out.detail = { ...src.detail };
   }
   return out;
@@ -338,7 +516,14 @@ export function applySections(
     else if (s === 'optics') next.optics = { ...src.optics };
     else if (s === 'wb') next.wb = { ...src.wb };
     else if (s === 'tone') next.tone = { ...src.tone };
-    else if (s === 'color') next.color = { ...src.color };
+    else if (s === 'curve') {
+      next.curve = {
+        rgb: src.curve.rgb.map((p) => [p[0], p[1]]),
+        red: src.curve.red.map((p) => [p[0], p[1]]),
+        green: src.curve.green.map((p) => [p[0], p[1]]),
+        blue: src.curve.blue.map((p) => [p[0], p[1]]),
+      };
+    } else if (s === 'color') next.color = { ...src.color };
     else if (s === 'detail') next.detail = { ...src.detail };
   }
   return normalizeRecipe(next);
@@ -506,6 +691,7 @@ export function blendRecipes(
       whites: Math.round(lerp(base.tone.whites, target.tone.whites)),
       blacks: Math.round(lerp(base.tone.blacks, target.tone.blacks)),
     },
+    curve: t >= 0.05 ? target.curve : base.curve,
     color: {
       vibrance: Math.round(lerp(base.color.vibrance, target.color.vibrance)),
       saturation: Math.round(lerp(base.color.saturation, target.color.saturation)),

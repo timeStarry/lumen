@@ -29,6 +29,7 @@ import {
   blendRecipes,
   defaultRecipe,
   extractSections,
+  isCurveIdentity,
   isIdentityRecipe,
   normalizeRecipe,
   readRecipeClipboard,
@@ -36,6 +37,7 @@ import {
   type AspectPresetKey,
   type AutoEditResult,
   type AutoStyle,
+  type CurveEdit,
   type EditPreset,
   type EditRecipe,
   type EditSection,
@@ -43,6 +45,7 @@ import {
   type OpticalAnalysisSummary,
   type WbMode,
 } from './recipe';
+import ToneCurveEditor from './ToneCurveEditor';
 import type { LiveHistogram, ThresholdMode } from './webgl-engine';
 import './EditPanel.css';
 
@@ -126,9 +129,17 @@ export default function EditPanel(props: {
   clippingWarning: boolean;
   splitBeforeAfter: boolean;
   saving?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  sessionDirty?: boolean;
   variants?: PairVariant[];
   onSwitchVariant?: (variantId: string) => void;
-  onChangeRecipe: (next: EditRecipe) => void;
+  onChangeRecipe: (next: EditRecipe, opts?: { commit?: boolean }) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onDiscardSession?: () => void;
+  onSaveWork?: () => void;
+  onFinish?: () => void;
   onToggleCrop: () => void;
   onCycleOverlay: () => void;
   onSwapAspect: () => void;
@@ -145,9 +156,11 @@ export default function EditPanel(props: {
   const [cropOpen, setCropOpen] = createSignal(false);
   const [wbOpen, setWbOpen] = createSignal(true);
   const [toneOpen, setToneOpen] = createSignal(true);
+  const [curveOpen, setCurveOpen] = createSignal(false);
   const [colorOpen, setColorOpen] = createSignal(true);
   const [detailOpen, setDetailOpen] = createSignal(false);
   const [opticsOpen, setOpticsOpen] = createSignal(false);
+  const [variantMenuOpen, setVariantMenuOpen] = createSignal(false);
 
   // Milestone 2: Intelligent auto-editing state (60fps strength blending between base & solved target)
   const [autoBusy, setAutoBusy] = createSignal(false);
@@ -232,6 +245,7 @@ export default function EditPanel(props: {
     const c = props.recipe.color;
     return Math.abs(c.vibrance) > 0.5 || Math.abs(c.saturation) > 0.5;
   });
+  const curveDirty = createMemo(() => !isCurveIdentity(props.recipe.curve));
   const detailDirty = createMemo(() => {
     const d = props.recipe.detail;
     return d.chroma > 0.5 || d.luma > 0.5 || d.sharpness > 0.5;
@@ -245,6 +259,7 @@ export default function EditPanel(props: {
     props.asset.id;
     setAutoBlendState(null);
     setOpticalInfo(null);
+    setVariantMenuOpen(false);
     if (popover() === 'snapshots') void loadSnapshots();
   });
 
@@ -287,7 +302,7 @@ export default function EditPanel(props: {
         target100,
       });
       const blended = blendRecipes(baseRecipe, target100, effectiveStrength / 100);
-      props.onChangeRecipe(blended);
+      props.onChangeRecipe(blended, { commit: true });
       if (res.applied_actions.includes('denoise')) setDetailOpen(true);
       if (res.applied_actions.includes('optics')) setOpticsOpen(true);
       const summaryMap: Record<string, string> = {
@@ -361,7 +376,7 @@ export default function EditPanel(props: {
       } else {
         next = solved;
       }
-      props.onChangeRecipe(next);
+      props.onChangeRecipe(next, { commit: true });
       props.onNotify?.(`已自动优化「${label}」`);
     } catch (err) {
       const detail = errorMessage(err);
@@ -404,7 +419,7 @@ export default function EditPanel(props: {
     if (kind === 'paste') setHasClipboard(Boolean(readRecipeClipboard()));
   }
 
-  function updateRecipe(mutator: (draft: EditRecipe) => void) {
+  function updateRecipe(mutator: (draft: EditRecipe) => void, commit = false) {
     const next: EditRecipe = {
       version: 1,
       geometry: {
@@ -414,11 +429,17 @@ export default function EditPanel(props: {
       optics: { ...props.recipe.optics },
       wb: { ...props.recipe.wb },
       tone: { ...props.recipe.tone },
+      curve: {
+        rgb: props.recipe.curve.rgb.map((p) => [p[0], p[1]]),
+        red: props.recipe.curve.red.map((p) => [p[0], p[1]]),
+        green: props.recipe.curve.green.map((p) => [p[0], p[1]]),
+        blue: props.recipe.curve.blue.map((p) => [p[0], p[1]]),
+      },
       color: { ...props.recipe.color },
       detail: { ...props.recipe.detail },
     };
     mutator(next);
-    props.onChangeRecipe(next);
+    props.onChangeRecipe(next, { commit });
   }
 
   function selectAspectPreset(preset: AspectPresetKey) {
@@ -563,32 +584,80 @@ export default function EditPanel(props: {
         <div class="edit-panel-title-wrap">
           <Icon name="adjustments-horizontal" size={16} />
           <h2 class="edit-panel-title">编辑</h2>
-          <Badge>{props.asset.extension.toUpperCase()}</Badge>
-          <Show when={props.saving}>
-            <span class="edit-saving-dot" aria-label="正在保存" />
+          <Show
+            when={variantOptions().length === 2}
+            fallback={<Badge>{props.asset.extension.toUpperCase()}</Badge>}
+          >
+            <button
+              type="button"
+              class="edit-format-pill"
+              aria-expanded={variantMenuOpen()}
+              aria-label={`当前编辑 ${props.asset.extension.toUpperCase()}，点击切换配对源文件`}
+              title="点击切换配对的 RAW / JPG 源文件（各自独立保存无损配方）"
+              onClick={() => setVariantMenuOpen((v) => !v)}
+            >
+              <span>{props.asset.extension.toUpperCase()}</span>
+              <Icon name="chevron-down" size={11} />
+            </button>
+          </Show>
+          <Show
+            when={props.saving}
+            fallback={
+              <Show when={dirty()}>
+                <span class="edit-save-state">已自动保存</span>
+              </Show>
+            }
+          >
+            <span class="edit-save-state is-saving">保存中…</span>
           </Show>
         </div>
-        <IconButton
-          size="sm"
-          icon="close"
-          tipAlign="end"
-          label="关闭编辑面板"
-          shortcut="E"
-          onClick={props.onClose}
-        />
+        <div class="edit-header-actions">
+          <IconButton
+            size="sm"
+            icon="arrow-left"
+            label="撤销上一步编辑"
+            shortcut="Ctrl+Z"
+            disabled={!props.canUndo}
+            onClick={() => props.onUndo?.()}
+          />
+          <IconButton
+            size="sm"
+            icon="arrow-right"
+            label="重做编辑"
+            shortcut="Ctrl+Shift+Z"
+            disabled={!props.canRedo}
+            onClick={() => props.onRedo?.()}
+          />
+          <IconButton
+            size="sm"
+            icon="close"
+            tipAlign="end"
+            label="关闭编辑面板"
+            shortcut="E"
+            onClick={props.onClose}
+          />
+        </div>
       </header>
 
-      <Show when={variantOptions().length === 2}>
-        <div class="edit-variant-bar">
-          <span class="edit-variant-label">编辑目标</span>
-          <Segmented
-            size="sm"
-            role="radiogroup"
-            label="切换编辑源文件"
-            value={props.asset.id}
-            options={variantOptions()}
-            onChange={(id) => props.onSwitchVariant?.(id)}
-          />
+      <Show when={variantOptions().length === 2 && variantMenuOpen()}>
+        <div class="edit-variant-drawer" role="region" aria-label="切换配对编辑源文件">
+          <div class="edit-variant-drawer-top">
+            <span>配对源文件（各自独立保存配方）</span>
+            <Segmented
+              size="sm"
+              role="radiogroup"
+              label="切换编辑源文件"
+              value={props.asset.id}
+              options={variantOptions()}
+              onChange={(nextId) => {
+                setVariantMenuOpen(false);
+                props.onSwitchVariant?.(nextId);
+              }}
+            />
+          </div>
+          <p class="edit-variant-drawer-note">
+            RAW 保留更高宽容度，JPG 为机身直出成片；可在「设置 → 外观与浏览」配置默认编辑目标。
+          </p>
         </div>
       </Show>
 
@@ -1010,6 +1079,29 @@ export default function EditPanel(props: {
           />
         </EditAccordion>
 
+        {/* Tone Curve */}
+        <EditAccordion
+          title="色调曲线"
+          open={curveOpen()}
+          dirty={curveDirty()}
+          onToggle={() => setCurveOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.curve = { ...defaultRecipe().curve };
+            }, true)
+          }
+        >
+          <ToneCurveEditor
+            curve={props.recipe.curve}
+            histogram={props.histogram}
+            onChange={(nextCurve: CurveEdit, commit?: boolean) =>
+              updateRecipe((d) => {
+                d.curve = nextCurve;
+              }, Boolean(commit))
+            }
+          />
+        </EditAccordion>
+
         {/* Color */}
         <EditAccordion
           title="色彩"
@@ -1401,6 +1493,34 @@ export default function EditPanel(props: {
           </Button>
           <Button size="sm" variant="danger" disabled={!dirty()} onClick={props.onResetAll}>
             全部复位
+          </Button>
+        </div>
+        <div class="edit-footer-primary">
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={!props.sessionDirty}
+            title="放弃本次进入编辑以来的全部修改，还原至进入编辑前的状态"
+            onClick={() => props.onDiscardSession?.()}
+          >
+            放弃修改
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon="export"
+            title="将当前修图成片另存为新 JPEG（Ctrl+Shift+E，绝不覆盖原片）"
+            onClick={() => props.onSaveWork?.()}
+          >
+            另存作品
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            title="确认保存无损配方并退出编辑工作台（E / Esc）"
+            onClick={() => (props.onFinish ? props.onFinish() : props.onClose())}
+          >
+            完成
           </Button>
         </div>
       </footer>

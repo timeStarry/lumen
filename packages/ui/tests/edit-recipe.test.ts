@@ -2,15 +2,21 @@ import { describe, expect, it } from 'vitest';
 import {
   applySections,
   blendRecipes,
+  buildCurveLut,
   defaultRecipe,
   extractSections,
   hasNonCropEdits,
+  isCurveIdentity,
   isIdentityRecipe,
   normalizeRecipe,
   resetSections,
   serializeRecipeForApi,
   wbFromSampledRgb,
 } from '../src/edit/recipe';
+import {
+  DEFAULT_EDIT_SAVE_PREFS,
+  resolveSaveDestination,
+} from '../src/edit-preferences';
 import { computeWbLinearGains } from '../src/edit/webgl-engine';
 
 describe('EditRecipe helpers', () => {
@@ -127,5 +133,42 @@ describe('EditRecipe helpers', () => {
     const applied = applySections(defaultRecipe(), sparseWire, ['wb', 'color']);
     expect(applied.wb.temp).toBe(6300);
     expect(applied.color.vibrance).toBe(14);
+  });
+
+  it('builds monotonic Fritsch-Carlson curve LUTs and resolves save destinations safely', () => {
+    const matte: [number, number][] = [
+      [0, 0.06],
+      [0.25, 0.22],
+      [0.75, 0.8],
+      [1, 0.96],
+    ];
+    const lut = buildCurveLut(matte);
+    expect(lut[0]).toBeCloseTo(0.06, 2);
+    expect(lut[255]).toBeCloseTo(0.96, 2);
+    for (let i = 1; i < 256; i++) {
+      expect(lut[i]).toBeGreaterThanOrEqual(lut[i - 1] - 1e-5);
+    }
+
+    const withCurve = normalizeRecipe({ curve: { rgb: matte, red: [], green: [], blue: [] } });
+    expect(isCurveIdentity(withCurve.curve)).toBe(false);
+    expect(isIdentityRecipe(withCurve)).toBe(false);
+
+    const localAsset = { path: 'D:\\Photos\\2026\\DSC_8686.JPG', source_key: undefined };
+    const sub = resolveSaveDestination(localAsset, DEFAULT_EDIT_SAVE_PREFS, true);
+    expect(sub.directory).toBe('D:\\Photos\\2026\\Lumen 导出');
+    expect(sub.createParentDir).toBe(true);
+    expect(sub.needsPrompt).toBe(false);
+
+    const beside = resolveSaveDestination(
+      localAsset,
+      { ...DEFAULT_EDIT_SAVE_PREFS, saveMode: 'alongside' },
+      true,
+    );
+    expect(beside.directory).toBe('D:\\Photos\\2026');
+    expect(beside.createParentDir).toBe(false);
+
+    const remoteAsset = { path: 'cache/remote.jpg', source_key: 'Z30/DSC_8686.JPG' };
+    const remoteRes = resolveSaveDestination(remoteAsset, DEFAULT_EDIT_SAVE_PREFS, true);
+    expect(remoteRes.needsPrompt).toBe(true);
   });
 });

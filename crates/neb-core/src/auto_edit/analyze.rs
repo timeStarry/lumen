@@ -34,6 +34,15 @@ pub struct OpticalAnalysis {
     pub mean_chroma: f64,
     pub shadow_clip_ratio: f64,
     pub highlight_clip_ratio: f64,
+    /// 95th percentile of per-pixel `max(R, G, B)` in sRGB `0..=1` (detects single-channel highlight saturation).
+    #[serde(default)]
+    pub max_rgb_p95: f64,
+    /// 99th percentile of per-pixel `max(R, G, B)` in sRGB `0..=1`.
+    #[serde(default)]
+    pub max_rgb_p99: f64,
+    /// 5th percentile of per-pixel `min(R, G, B)` in sRGB `0..=1` (detects dark blue/red channels near 0).
+    #[serde(default)]
+    pub min_rgb_p05: f64,
     pub dark_fraction: f64,
     pub shadow_entropy: f64,
     pub skin_ratio: f64,
@@ -140,6 +149,8 @@ pub fn analyze_optical_image(
     let mut cb_plane = vec![0.0_f32; n];
 
     let mut oklab_l_hist = [0u64; 1024];
+    let mut max_rgb_hist = [0u64; 256];
+    let mut min_rgb_hist = [0u64; 256];
     let mut shadow_bins = [0u64; 32];
     let mut shadow_count = 0u64;
     let mut luma_sum = 0.0_f64;
@@ -163,6 +174,8 @@ pub fn analyze_optical_image(
             let r8 = raw[o];
             let g8 = raw[o + 1];
             let b8 = raw[o + 2];
+            max_rgb_hist[r8.max(g8).max(b8) as usize] += 1;
+            min_rgb_hist[r8.min(g8).min(b8) as usize] += 1;
 
             if r8 <= 3 && g8 <= 3 && b8 <= 3 {
                 shadow_clip += 1;
@@ -283,6 +296,10 @@ pub fn analyze_optical_image(
     let effective_iso = compute_effective_iso(exif_iso, 0.0, 0.0);
     let lens_profile = match_lens_profile(metadata, asset_kind, extension);
 
+    let max_rgb_p95 = round3(percentile_from_hist(&max_rgb_hist, total_u64, 0.95));
+    let max_rgb_p99 = round3(percentile_from_hist(&max_rgb_hist, total_u64, 0.99));
+    let min_rgb_p05 = round3(percentile_from_hist(&min_rgb_hist, total_u64, 0.05));
+
     OpticalAnalysis {
         analyzed_width: w as u32,
         analyzed_height: h as u32,
@@ -296,6 +313,9 @@ pub fn analyze_optical_image(
         mean_chroma: round4(chroma_sum / total_f),
         shadow_clip_ratio: round4((shadow_clip as f64) / total_f),
         highlight_clip_ratio: round4((highlight_clip as f64) / total_f),
+        max_rgb_p95,
+        max_rgb_p99,
+        min_rgb_p05,
         dark_fraction: round3(dark_fraction),
         shadow_entropy: round3(shadow_entropy),
         skin_ratio: round4((skin_pixels as f64) / total_f),

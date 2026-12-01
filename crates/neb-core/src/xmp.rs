@@ -241,6 +241,10 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
     let mut crop_angle: Option<f64> = None;
     let mut dc_subjects: Vec<String> = Vec::new();
     let mut lr_subjects: Vec<String> = Vec::new();
+    let mut curve_rgb: Vec<[f64; 2]> = Vec::new();
+    let mut curve_red: Vec<[f64; 2]> = Vec::new();
+    let mut curve_green: Vec<[f64; 2]> = Vec::new();
+    let mut curve_blue: Vec<[f64; 2]> = Vec::new();
 
     // Camera Raw & Lumen non-destructive edit fields
     let mut neb_edit_recipe: Option<EditRecipe> = None;
@@ -529,6 +533,24 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                                 if let Some(norm) = normalize_keyword_path(&text) {
                                     dc_subjects.push(norm);
                                 }
+                            } else if let Some(pt) = parse_crs_curve_point(&text) {
+                                if tag_stack.iter().any(|ancestor| {
+                                    local_prop_name(ancestor) == ("crs", "ToneCurvePV2012")
+                                }) {
+                                    curve_rgb.push(pt);
+                                } else if tag_stack.iter().any(|ancestor| {
+                                    local_prop_name(ancestor) == ("crs", "ToneCurvePV2012Red")
+                                }) {
+                                    curve_red.push(pt);
+                                } else if tag_stack.iter().any(|ancestor| {
+                                    local_prop_name(ancestor) == ("crs", "ToneCurvePV2012Green")
+                                }) {
+                                    curve_green.push(pt);
+                                } else if tag_stack.iter().any(|ancestor| {
+                                    local_prop_name(ancestor) == ("crs", "ToneCurvePV2012Blue")
+                                }) {
+                                    curve_blue.push(pt);
+                                }
                             }
                         } else {
                             apply_kv(tag, &text);
@@ -649,6 +671,22 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                     saw_crs_edit = true;
                 }
             }
+        }
+        if !curve_rgb.is_empty() {
+            crs_recipe.curve.rgb = curve_rgb;
+            saw_crs_edit = true;
+        }
+        if !curve_red.is_empty() {
+            crs_recipe.curve.red = curve_red;
+            saw_crs_edit = true;
+        }
+        if !curve_green.is_empty() {
+            crs_recipe.curve.green = curve_green;
+            saw_crs_edit = true;
+        }
+        if !curve_blue.is_empty() {
+            crs_recipe.curve.blue = curve_blue;
+            saw_crs_edit = true;
         }
         if saw_crs_edit {
             crs_recipe.canonicalize();
@@ -965,13 +1003,16 @@ pub fn merge_xmp_str_with_edit(
             Event::Empty(_) | Event::Text(_) | Event::CData(_) if skip_depth > 0 => {}
             Event::Start(ref e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if is_managed_child_element(
-                    &name,
-                    preserve_existing_crop,
-                    manage_label,
-                    manage_keywords,
-                    manage_edit,
-                ) {
+                let managed_curve_elem = manage_edit && is_managed_curve_child_element(&name, edit);
+                if managed_curve_elem
+                    || is_managed_child_element(
+                        &name,
+                        preserve_existing_crop,
+                        manage_label,
+                        manage_keywords,
+                        manage_edit,
+                    )
+                {
                     skip_depth = 1;
                     continue;
                 }
@@ -998,6 +1039,11 @@ pub fn merge_xmp_str_with_edit(
                     if !keyword_list.is_empty() {
                         write_keyword_elements(&mut writer, keyword_list)?;
                     }
+                    if manage_edit {
+                        if let Some(rec) = edit {
+                            write_curve_elements(&mut writer, &rec.curve)?;
+                        }
+                    }
                     patched_description = true;
                 } else {
                     writer.write_event(Event::Start(e.clone()))?;
@@ -1005,13 +1051,16 @@ pub fn merge_xmp_str_with_edit(
             }
             Event::Empty(ref e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if is_managed_child_element(
-                    &name,
-                    preserve_existing_crop,
-                    manage_label,
-                    manage_keywords,
-                    manage_edit,
-                ) {
+                let managed_curve_elem = manage_edit && is_managed_curve_child_element(&name, edit);
+                if managed_curve_elem
+                    || is_managed_child_element(
+                        &name,
+                        preserve_existing_crop,
+                        manage_label,
+                        manage_keywords,
+                        manage_edit,
+                    )
+                {
                     continue;
                 }
                 if !patched_description && is_rdf_description(&name) {
@@ -1033,9 +1082,17 @@ pub fn merge_xmp_str_with_edit(
                         &mut declared_lr,
                         &mut declared_neb,
                     )?;
-                    if !keyword_list.is_empty() {
+                    let has_curve = manage_edit && edit.is_some_and(|r| !r.curve.is_identity());
+                    if !keyword_list.is_empty() || has_curve {
                         writer.write_event(Event::Start(rebuilt))?;
-                        write_keyword_elements(&mut writer, keyword_list)?;
+                        if !keyword_list.is_empty() {
+                            write_keyword_elements(&mut writer, keyword_list)?;
+                        }
+                        if has_curve {
+                            if let Some(rec) = edit {
+                                write_curve_elements(&mut writer, &rec.curve)?;
+                            }
+                        }
                         writer.write_event(Event::End(BytesEnd::new(name)))?;
                     } else {
                         writer.write_event(Event::Empty(rebuilt))?;
@@ -1068,9 +1125,17 @@ pub fn merge_xmp_str_with_edit(
                         &mut declared_lr,
                         &mut declared_neb,
                     );
-                    if !keyword_list.is_empty() {
+                    let has_curve = manage_edit && edit.is_some_and(|r| !r.curve.is_identity());
+                    if !keyword_list.is_empty() || has_curve {
                         writer.write_event(Event::Start(desc))?;
-                        write_keyword_elements(&mut writer, keyword_list)?;
+                        if !keyword_list.is_empty() {
+                            write_keyword_elements(&mut writer, keyword_list)?;
+                        }
+                        if has_curve {
+                            if let Some(rec) = edit {
+                                write_curve_elements(&mut writer, &rec.curve)?;
+                            }
+                        }
                         writer.write_event(Event::End(BytesEnd::new("rdf:Description")))?;
                     } else {
                         writer.write_event(Event::Empty(desc))?;
@@ -1143,6 +1208,59 @@ fn write_keyword_elements(writer: &mut Writer<Vec<u8>>, keywords: &[String]) -> 
         }
         writer.write_event(Event::End(BytesEnd::new("rdf:Bag")))?;
         writer.write_event(Event::End(BytesEnd::new("lr:hierarchicalSubject")))?;
+    }
+    Ok(())
+}
+
+fn parse_crs_curve_point(raw: &str) -> Option<[f64; 2]> {
+    let mut parts = raw.split(',');
+    let x = parts.next()?.trim().parse::<f64>().ok()?;
+    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some() || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some([(x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0)])
+}
+
+fn is_managed_curve_child_element(name: &str, edit: Option<&EditRecipe>) -> bool {
+    let Some(rec) = edit else {
+        return false;
+    };
+    match local_prop_name(name) {
+        ("crs", "ToneCurvePV2012") => !rec.curve.rgb.is_empty(),
+        ("crs", "ToneCurvePV2012Red") => !rec.curve.red.is_empty(),
+        ("crs", "ToneCurvePV2012Green") => !rec.curve.green.is_empty(),
+        ("crs", "ToneCurvePV2012Blue") => !rec.curve.blue.is_empty(),
+        _ => false,
+    }
+}
+
+fn write_curve_elements(
+    writer: &mut Writer<Vec<u8>>,
+    curve: &crate::edit::CurveEdit,
+) -> Result<()> {
+    let channels: [(&str, &[[f64; 2]]); 4] = [
+        ("crs:ToneCurvePV2012", &curve.rgb),
+        ("crs:ToneCurvePV2012Red", &curve.red),
+        ("crs:ToneCurvePV2012Green", &curve.green),
+        ("crs:ToneCurvePV2012Blue", &curve.blue),
+    ];
+    for (tag, pts) in channels {
+        if pts.len() < 2 {
+            continue;
+        }
+        writer.write_event(Event::Start(BytesStart::new(tag)))?;
+        writer.write_event(Event::Start(BytesStart::new("rdf:Seq")))?;
+        for pt in pts {
+            let x = (pt[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let y = (pt[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let text = format!("{x}, {y}");
+            writer.write_event(Event::Start(BytesStart::new("rdf:li")))?;
+            writer.write_event(Event::Text(BytesText::new(&text)))?;
+            writer.write_event(Event::End(BytesEnd::new("rdf:li")))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("rdf:Seq")))?;
+        writer.write_event(Event::End(BytesEnd::new(tag)))?;
     }
     Ok(())
 }

@@ -148,17 +148,45 @@ pub fn run_auto_edit(
         }
     }
 
-    // 2. Auto White Balance (FFCC)
+    // 2. Auto White Balance (FFCC) with dual-color-temp night-scene tint restraint
     if want("wb") {
-        let wb = solve_auto_wb(&analysis.auto_wb, strength);
+        let mut wb = solve_auto_wb(&analysis.auto_wb, strength);
+        if analysis.is_night_scene || analysis.auto_wb.confidence < 0.65 {
+            // Prevent streetlamp + blue night sky scenes from swinging magenta/green and clipping a single channel
+            wb.tint = (wb.tint * 0.45).clamp(-8.0, 8.0).round();
+            if (wb.temp - 5500.0).abs() < 15.0 && wb.tint.abs() < 1.0 {
+                wb.mode = "as_shot".to_owned();
+            }
+        }
         recipe.wb = wb;
         applied_actions.push("wb".to_owned());
     }
 
-    // 3. Auto Tone & Color (OKLab closed-form optimizer)
+    // 3. Auto Tone & Color (OKLab closed-form optimizer + joint WB/Tone anti-clipping guardrail)
     if want("tone") || want("color") {
-        let (tone, color) = solve_auto_tone_and_color(analysis, options.style, strength);
+        let (mut tone, color) = solve_auto_tone_and_color(analysis, options.style, strength);
         if want("tone") {
+            // Joint WB + Exposure per-channel ceiling guardrail: never let combined WB gain + exposure push saturated highlights over 1.0
+            let wb_gains = crate::pipeline::wb_linear_gains(&recipe.wb);
+            let peak_wb_gain = wb_gains[0].max(wb_gains[1]).max(wb_gains[2]) as f64;
+            if analysis.max_rgb_p99 > 0.92 && tone.exposure > 0.0 {
+                let linear_headroom =
+                    (1.0 / (analysis.max_rgb_p99.powf(2.2).max(0.5) * peak_wb_gain)).max(1.0);
+                let max_safe_ev = linear_headroom.log2().clamp(0.0, 1.5);
+                if tone.exposure > max_safe_ev {
+                    tone.exposure = (max_safe_ev * 100.0).round() / 100.0;
+                }
+            }
+            if peak_wb_gain > 1.06
+                && (analysis.highlight_clip_ratio > 0.015 || analysis.max_rgb_p99 > 0.95)
+            {
+                let extra_hl = -((peak_wb_gain - 1.0) * 140.0).clamp(0.0, 28.0);
+                tone.highlights = (tone.highlights + extra_hl).clamp(-75.0, 0.0).round();
+            }
+            if analysis.min_rgb_p05 < 0.05 {
+                tone.blacks = tone.blacks.max(0.0);
+                tone.contrast = tone.contrast.min(6.0);
+            }
             recipe.tone = tone;
             applied_actions.push("tone".to_owned());
         }

@@ -1,5 +1,5 @@
 import type { Crop } from '../model';
-import type { EditRecipe } from './recipe';
+import { buildCurveLut, isCurveIdentity, type EditRecipe } from './recipe';
 
 export type ThresholdMode = 'none' | 'whites' | 'blacks';
 
@@ -74,6 +74,8 @@ uniform float uChromaNr;
 uniform float uLumaNr;
 uniform float uSharpness;
 uniform float uSharpMask;
+uniform sampler2D uCurveLut;
+uniform int uHasCurve;
 
 in vec2 vUv;
 out vec4 fragColor;
@@ -259,6 +261,19 @@ void main() {
     c *= clamp(yNew / yLin, 0.0, 12.0);
   }
 
+  // Tone Curve (Fritsch-Carlson 256-entry 1D LUT in perceptual gamma 2.2 domain: master RGB -> R/G/B)
+  if (uHasCurve == 1) {
+    float invG = 1.0 / 2.2;
+    vec3 pc = pow(max(c, vec3(0.0)), vec3(invG));
+    float mr = texture(uCurveLut, vec2(clamp(pc.r, 0.0, 1.0), 0.5)).a;
+    float mg = texture(uCurveLut, vec2(clamp(pc.g, 0.0, 1.0), 0.5)).a;
+    float mb = texture(uCurveLut, vec2(clamp(pc.b, 0.0, 1.0), 0.5)).a;
+    float rr = texture(uCurveLut, vec2(mr, 0.5)).r;
+    float gg = texture(uCurveLut, vec2(mg, 0.5)).g;
+    float bb = texture(uCurveLut, vec2(mb, 0.5)).b;
+    c = pow(vec3(rr, gg, bb), vec3(2.2));
+  }
+
   // OKLab Vibrance (skin-protected) + Saturation
   if (abs(uVibrance) > 0.001 || abs(uSaturation) > 0.001) {
     vec3 lab = linToOklab(c);
@@ -341,6 +356,8 @@ export class EditWebglEngine {
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
+  private curveTexture: WebGLTexture | null = null;
+  private lastCurveKey = '';
   private vao: WebGLVertexArrayObject | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private sourceImage: HTMLImageElement | null = null;
@@ -394,6 +411,7 @@ export class EditWebglEngine {
         'uDistortion', 'uVignetting', 'uTca', 'uWbGain', 'uExposure',
         'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks',
         'uVibrance', 'uSaturation', 'uChromaNr', 'uLumaNr', 'uSharpness', 'uSharpMask',
+        'uCurveLut', 'uHasCurve',
       ];
       for (const n of names) {
         this.uniforms[n] = gl.getUniformLocation(prog, n);
@@ -519,6 +537,38 @@ export class EditWebglEngine {
     gl.uniform1f(this.uniforms.uSharpness, r.detail.sharpness / 100);
     gl.uniform1f(this.uniforms.uSharpMask, (r.detail.sharpness_mask / 100) * 0.08);
 
+    const hasCurve = !isCurveIdentity(r.curve);
+    gl.uniform1i(this.uniforms.uHasCurve, hasCurve ? 1 : 0);
+    if (hasCurve) {
+      const curveKey = JSON.stringify(r.curve);
+      if (!this.curveTexture) {
+        this.curveTexture = gl.createTexture();
+      }
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.curveTexture);
+      if (curveKey !== this.lastCurveKey) {
+        this.lastCurveKey = curveKey;
+        const rgbLut = buildCurveLut(r.curve.rgb);
+        const rLut = buildCurveLut(r.curve.red);
+        const gLut = buildCurveLut(r.curve.green);
+        const bLut = buildCurveLut(r.curve.blue);
+        const lutBytes = new Uint8Array(256 * 4);
+        for (let i = 0; i < 256; i++) {
+          lutBytes[i * 4] = Math.round(rLut[i] * 255);
+          lutBytes[i * 4 + 1] = Math.round(gLut[i] * 255);
+          lutBytes[i * 4 + 2] = Math.round(bLut[i] * 255);
+          lutBytes[i * 4 + 3] = Math.round(rgbLut[i] * 255);
+        }
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutBytes);
+      }
+      gl.uniform1i(this.uniforms.uCurveLut, 1);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -591,10 +641,13 @@ export class EditWebglEngine {
     const gl = this.gl;
     if (gl) {
       if (this.texture) gl.deleteTexture(this.texture);
+      if (this.curveTexture) gl.deleteTexture(this.curveTexture);
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
     }
     this.texture = null;
+    this.curveTexture = null;
+    this.lastCurveKey = '';
     this.vao = null;
     this.program = null;
     this.gl = null;

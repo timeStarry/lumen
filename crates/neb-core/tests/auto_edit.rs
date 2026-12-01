@@ -359,3 +359,101 @@ fn catalog_edit_auto_and_batch_auto_with_atomic_undo() {
     );
     assert!(rep.applied_actions.contains(&"level".to_owned()));
 }
+
+#[test]
+fn auto_tone_prevents_red_and_blue_clipping_on_saturated_night_scenes() {
+    // Synthetic twin of DSC_8686.JPG: deep blue night sky/backboard (R near 0, B~35)
+    // + warm streetlamp-lit orange-red leaves (R~253, G~108, B~14).
+    let img = RgbImage::from_fn(240, 160, |x, y| {
+        if x < 95 && y < 110 {
+            Rgb([253, 108, 14])
+        } else {
+            Rgb([6, 16, 36])
+        }
+    });
+    let meta = BTreeMap::new();
+    let analysis = auto_edit::analyze_optical_image(&img, &meta, "raster", "jpg");
+    assert!(analysis.is_night_scene);
+    assert!(analysis.max_rgb_p99 >= 0.98);
+    assert!(analysis.min_rgb_p05 <= 0.04);
+
+    let report = auto_edit::run_auto_edit(
+        &EditRecipe::default(),
+        &analysis,
+        &meta,
+        1.5,
+        &AutoEditOptions {
+            actions: vec!["all".into()],
+            style: AutoStyle::Natural,
+            strength: 100.0,
+            target_param: None,
+            force_optics_on_jpeg: false,
+        },
+    );
+    assert!(
+        report.recipe.tone.exposure <= 0.05,
+        "must not lift exposure when red channel is already near clipping: {:?}",
+        report.recipe.tone
+    );
+    assert!(
+        report.recipe.tone.highlights < 0.0,
+        "must recover clipped saturated highlights instead of 0: {:?}",
+        report.recipe.tone
+    );
+    assert!(
+        report.recipe.tone.blacks >= 0.0,
+        "must never pull blacks negative on deep-blue night scene: {:?}",
+        report.recipe.tone
+    );
+    assert!(
+        report.recipe.tone.contrast <= 6.0,
+        "must restrain contrast on high-DR night scene: {:?}",
+        report.recipe.tone
+    );
+    assert!(
+        report.recipe.wb.tint.abs() <= 8.0,
+        "must restrain WB tint swing on dual-color-temp night scene: {:?}",
+        report.recipe.wb
+    );
+}
+
+#[test]
+fn tone_curve_lut_monotonic_and_xmp_roundtrip() {
+    let matte_s = vec![[0.0, 0.06], [0.25, 0.22], [0.75, 0.80], [1.0, 0.95]];
+    let lut = neb_core::build_curve_lut(&matte_s);
+    assert!((lut[0] - 0.06).abs() < 0.005);
+    assert!((lut[255] - 0.95).abs() < 0.005);
+    for i in 1..256 {
+        assert!(lut[i] >= lut[i - 1] - 1e-5, "non-monotonic at {i}");
+    }
+
+    let mut recipe = EditRecipe::default();
+    recipe.curve.rgb = matte_s;
+    recipe.curve.blue = vec![[0.0, 0.04], [1.0, 0.96]];
+    recipe.canonicalize();
+    assert!(!recipe.is_identity());
+    assert!(recipe.has_pixel_edits());
+
+    let xml = neb_core::xmp::prepare_sidecar_bytes_with_edit(
+        None,
+        0,
+        "none",
+        None,
+        None,
+        Some(&recipe),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let xml_str = String::from_utf8(xml).unwrap();
+    assert!(xml_str.contains("<crs:ToneCurvePV2012>"));
+    assert!(xml_str.contains("<crs:ToneCurvePV2012Blue>"));
+
+    // Parse back from CRS tags alone (strip neb:EditRecipe to verify Lightroom interop)
+    let stripped = xml_str.replace("neb:EditRecipe=", "neb:Ignored=");
+    let parsed = neb_core::xmp::parse_xmp_bytes(stripped.as_bytes()).unwrap();
+    let back = parsed.edit.expect("parsed curve from crs:ToneCurvePV2012");
+    assert_eq!(back.curve.rgb.len(), 4);
+    assert!((back.curve.rgb[0][1] - 0.06).abs() < 0.01);
+    assert_eq!(back.curve.blue.len(), 2);
+}
