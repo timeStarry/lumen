@@ -204,15 +204,15 @@ test('culling shows progress and marks beside the photo, then finishes with expo
   await page.goto('/?viewer=1');
   const panel = page.getByRole('complementary', { name: '选片面板' });
   await expect(panel).toContainText('已看 1 / 3');
-  await expect(page.locator('.cull-strip-item')).toHaveCount(3);
+  await expect(page.locator('.filmstrip-item')).toHaveCount(3);
   await page.keyboard.press('p');
   await expect(panel).toContainText('已看 2 / 3');
   await expect(panel).toContainText('1 留用');
   await page.keyboard.press('x');
   await expect(panel).toContainText('已看 3 / 3');
   await expect(panel).toContainText('1 淘汰');
-  await expect(page.locator('.cull-strip-mark.pick')).toHaveCount(1);
-  await expect(page.locator('.cull-strip-mark.reject')).toHaveCount(1);
+  await expect(page.locator('.filmstrip-stripe.pick')).toHaveCount(1);
+  await expect(page.locator('.filmstrip-stripe.reject')).toHaveCount(1);
   // The side panel marks the photo on screen like the keys do.
   await panel.getByRole('button', { name: '评为 4 星' }).click();
   await expect.poll(() => assets.get('photo-3')!.rating).toBe(4);
@@ -232,7 +232,7 @@ test('culling shows progress and marks beside the photo, then finishes with expo
     .toEqual({
       ids: ['photo-2'],
     });
-  await expect(page.locator('.cull-strip-item')).toHaveCount(2);
+  await expect(page.locator('.filmstrip-item')).toHaveCount(2);
   await expect(panel).toContainText('0 淘汰');
   await page.getByRole('button', { name: '撤销' }).click();
   await expect
@@ -240,7 +240,7 @@ test('culling shows progress and marks beside the photo, then finishes with expo
     .toEqual({
       ids: ['photo-2'],
     });
-  await expect(page.locator('.cull-strip-item')).toHaveCount(3);
+  await expect(page.locator('.filmstrip-item')).toHaveCount(3);
   await expect(panel).toContainText('1 淘汰');
 });
 

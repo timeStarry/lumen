@@ -107,6 +107,12 @@
   color: var(--nl-star);
 }
 
+.compare-pane-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+}
+
 .compare-pane-flag.pick {
   color: var(--nl-pick);
 }

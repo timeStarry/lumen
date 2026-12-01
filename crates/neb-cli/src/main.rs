@@ -12,9 +12,9 @@ use std::{
 
 #[derive(Parser)]
 #[command(
-    name = "neb",
+    name = "lumen-cli",
     version,
-    about = "Nebulume headless photo catalog, non-destructive editing, and AI vision proxy CLI"
+    about = "Lumen headless photo catalog, non-destructive editing, and AI vision proxy CLI"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -157,7 +157,7 @@ fn run() -> anyhow::Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "version": env!("CARGO_PKG_VERSION"),
-                    "binary": "neb",
+                    "binary": "lumen-cli",
                     "skill": EMBEDDED_SKILL_MD,
                 }))?
             );

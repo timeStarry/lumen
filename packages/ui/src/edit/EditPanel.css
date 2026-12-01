@@ -94,6 +94,11 @@
   color: var(--nl-info);
 }
 
+.edit-save-state.is-dirty {
+  color: var(--nl-warn);
+  font-weight: 500;
+}
+
 .edit-variant-drawer {
   display: flex;
   flex-direction: column;
@@ -138,15 +143,30 @@
   display: flex;
   flex-direction: column;
   gap: var(--nl-s-2);
-  padding: var(--nl-s-1) var(--nl-s-4) var(--nl-s-3);
+  padding: var(--nl-s-2) var(--nl-s-4) var(--nl-s-3);
   border-bottom: 1px solid var(--nl-line);
   flex: none;
+}
+
+.edit-auto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-2);
+}
+
+.edit-auto-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+  font-size: var(--nl-t-12);
+  font-weight: 500;
+  color: var(--nl-text-2);
 }
 
 .edit-auto-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--nl-s-2);
 }
 
@@ -155,10 +175,58 @@
   justify-content: center;
 }
 
+.edit-auto-primary.is-active {
+  background: var(--nl-tint-info);
+  border-color: var(--nl-info);
+  color: var(--nl-text);
+}
+
 .edit-auto-chips {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: var(--nl-s-1);
+}
+
+.edit-auto-chip {
+  grid-column: span 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--nl-s-1);
+  height: 26px;
+  padding: 0 var(--nl-s-2);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-raised);
+  color: var(--nl-text-2);
+  font: inherit;
+  font-size: var(--nl-t-11);
+  cursor: pointer;
+  transition: background var(--nl-d-fast) var(--nl-ease), color var(--nl-d-fast) var(--nl-ease),
+    border-color var(--nl-d-fast) var(--nl-ease);
+}
+
+.edit-auto-chip:nth-child(4),
+.edit-auto-chip:nth-child(5) {
+  grid-column: span 3;
+}
+
+.edit-auto-chip:hover:not(:disabled) {
+  background: var(--nl-hover);
+  color: var(--nl-text);
+  border-color: var(--nl-line-strong);
+}
+
+.edit-auto-chip.active {
+  background: var(--nl-tint-info);
+  border-color: var(--nl-info);
+  color: var(--nl-text);
+  font-weight: 500;
+}
+
+.edit-auto-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .edit-auto-strength {

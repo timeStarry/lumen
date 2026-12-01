@@ -61,7 +61,7 @@ export default function CullReview(props: {
       <div class="cull-review-cols">
         <div class="review-col">
           <h3 class="count-pick">
-            <Icon name="check" size={16} />
+            <Icon name="flag-check" size={16} />
             留用 {props.picks.length} 张
           </h3>
           <p>按裁剪导出为 JPEG，原片不变。</p>
@@ -93,7 +93,7 @@ export default function CullReview(props: {
         </div>
         <div class="review-col">
           <h3 class="count-reject">
-            <Icon name="close" size={16} />
+            <Icon name="flag-x" size={16} />
             淘汰 {props.rejects.length} 张
           </h3>
           <p>移到系统废纸篓，RAW 与同名 JPEG 一起移动。可以撤销，也可以在废纸篓里“放回原处”。</p>

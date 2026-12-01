@@ -82,8 +82,8 @@ export default function AiWorkspaceSection() {
       setNotice({
         tone: 'ok',
         text: updated.on_path
-          ? '已将随附的 neb 命令行工具注册到用户 PATH（新开终端或 Agent 立即生效）'
-          : '已从用户 PATH 中移出 neb 命令行工具',
+          ? '已将随附的 lumen-cli 命令行工具注册到用户 PATH（新开终端或 Agent 立即生效）'
+          : '已从用户 PATH 中移出 lumen-cli 命令行工具',
       });
     } catch (err) {
       setNotice({ tone: 'err', text: errorMessage(err) || '更新 PATH 失败' });
@@ -211,7 +211,7 @@ export default function AiWorkspaceSection() {
         )}
       </Show>
 
-      <Group title="端内附带 CLI（neb）与 AI Agent 集成">
+      <Group title="端内附带 CLI（lumen-cli）与 AI Agent 集成">
         <ListRow
           title="随附命令行工具"
           description={
@@ -253,7 +253,7 @@ export default function AiWorkspaceSection() {
 
         <ListRow
           title="AI Agent 快速接入"
-          description="零配置接入 Antigravity、Claude Code、Codex 等支持终端的 Agent：无需常驻 MCP 上下文开销，运行 neb skill 即可自动掌握全部命令与安全边界。"
+          description="零配置接入 Antigravity、Claude Code、Codex 等支持终端的 Agent：无需常驻 MCP 上下文开销，运行 lumen-cli skill 即可自动掌握全部命令与安全边界。"
           control={
             <div class="ai-status-cluster">
               <Button

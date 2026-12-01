@@ -237,29 +237,29 @@ export interface AiPacksSnapshot {
   packs: AiPackView[];
 }
 
-const DEMO_SKILL_MD = `# Lumen AI Editing & Culling CLI Guide (\`neb\`)
+const DEMO_SKILL_MD = `# Lumen AI Editing & Culling CLI Guide (\`lumen-cli\`)
 
-> Self-Bootstrap: Run \`neb skill\` anytime to print the full embedded workflow guide.
+> Self-Bootstrap: Run \`lumen-cli skill\` anytime to print the full embedded workflow guide.
 
-- \`neb info\` — Inspect runtime capabilities
-- \`neb ai-context --id <id> --profile ai-edit --out-dir ./tmp-ai\` — Metadata + optical diagnostics + ~80KB sRGB proxy
-- \`neb auto --id <id> --actions all --style natural --strength 80 --dry-run\` — Built-in intelligent auto-edit baseline
-- \`neb contact-sheet --ids <id1,id2,...> --tile 384 --out ./tmp-ai/sheet.jpg\` — Up to 16 numbered sRGB tiles
-- \`neb preview --id <id> --profile ai-edit --recipe '<json>' --compare-before --out ./tmp-ai/verify.jpg\` — Zero-side-effect sandbox preview
-- \`neb run edit.batch_apply --json '{"ids":[...],"patch":{...},"source":"ai"}'\` — Atomic batch edit (undoable via \`edit.batch_undo\`)
+- \`lumen-cli info\` — Inspect runtime capabilities
+- \`lumen-cli ai-context --id <id> --profile ai-edit --out-dir ./tmp-ai\` — Metadata + optical diagnostics + ~80KB sRGB proxy
+- \`lumen-cli auto --id <id> --actions all --style natural --strength 80 --dry-run\` — Built-in intelligent auto-edit baseline
+- \`lumen-cli contact-sheet --ids <id1,id2,...> --tile 384 --out ./tmp-ai/sheet.jpg\` — Up to 16 numbered sRGB tiles
+- \`lumen-cli preview --id <id> --profile ai-edit --recipe '<json>' --compare-before --out ./tmp-ai/verify.jpg\` — Zero-side-effect sandbox preview
+- \`lumen-cli run edit.batch_apply --json '{"ids":[...],"patch":{...},"source":"ai"}'\` — Atomic batch edit (undoable via \`edit.batch_undo\`)
 `;
 
 let demoCliOnPath = false;
 
 function buildDemoCliStatus(): CliStatus {
-  const cmd = demoCliOnPath ? 'neb' : '"C:\\Users\\demo\\AppData\\Local\\Lumen\\neb.exe"';
+  const cmd = demoCliOnPath ? 'lumen-cli' : '"C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe"';
   return {
     bundled: true,
-    binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\neb.exe',
+    binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
     bin_dir: 'C:\\Users\\demo\\AppData\\Local\\Lumen',
     on_path: demoCliOnPath,
-    version: 'neb 0.2.7',
-    command_name: 'neb',
+    version: 'lumen-cli 0.2.7',
+    command_name: 'lumen-cli',
     data_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop',
     skill_markdown: DEMO_SKILL_MD,
     agent_prompt: `请使用 Lumen 内置的无损修图 CLI（\`${cmd}\`）协助我管理、选片或无损调色。开始前请先运行 \`${cmd} skill\` 读取完整命令规范。`,
@@ -291,9 +291,9 @@ export function probeCli(): Promise<CliProbeResult> {
   if (!desktop) {
     return Promise.resolve({
       ok: true,
-      binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\neb.exe',
+      binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
       latency_ms: 14,
-      version: 'neb 0.2.7',
+      version: 'lumen-cli 0.2.7',
       summary: 'CLI 通道正常（响应 14 ms）',
     });
   }

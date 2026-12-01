@@ -1,4 +1,5 @@
 import type { JSX } from 'solid-js';
+import Icon from './Icon';
 import { fieldValue, formatCaptured } from './inspector-fields';
 import { histogramPath, type Asset, type Histogram } from './model';
 import './ui/Widget.css';
@@ -98,9 +99,15 @@ export const WIDGETS: readonly WidgetDef[] = [
     group: '评价',
     render: (asset) =>
       asset.flag === 'pick' ? (
-        <span class="nl-widget-pick">留用</span>
+        <span class="nl-widget-pick">
+          <Icon name="flag-check" size={12} />
+          留用
+        </span>
       ) : asset.flag === 'reject' ? (
-        <span class="nl-widget-reject">淘汰</span>
+        <span class="nl-widget-reject">
+          <Icon name="flag-x" size={12} />
+          淘汰
+        </span>
       ) : null,
   },
   {

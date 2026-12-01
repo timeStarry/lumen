@@ -52,11 +52,11 @@ export function CullBar(props: {
           已看 {props.seen} / {props.total}
         </span>
         <span class="count-pick">
-          <Icon name="check" size={14} />
+          <Icon name="flag-check" size={14} />
           {props.picks} 留用
         </span>
         <span class="count-reject">
-          <Icon name="close" size={14} />
+          <Icon name="flag-x" size={14} />
           {props.rejects} 淘汰
         </span>
       </div>
@@ -69,6 +69,7 @@ export function CullBar(props: {
             disabled={props.busy}
             onClick={() => props.onFlag(props.asset.flag === 'pick' ? 'none' : 'pick')}
           >
+            <Icon name="flag-check" size={14} />
             留用<kbd>P</kbd>
           </button>
           <button
@@ -78,6 +79,7 @@ export function CullBar(props: {
             disabled={props.busy}
             onClick={() => props.onFlag(props.asset.flag === 'reject' ? 'none' : 'reject')}
           >
+            <Icon name="flag-x" size={14} />
             淘汰<kbd>X</kbd>
           </button>
         </div>
@@ -214,11 +216,11 @@ export default function CullPanel(props: {
         </div>
         <div class="cull-counts">
           <span class="count-pick">
-            <Icon name="check" size={14} />
+            <Icon name="flag-check" size={14} />
             {props.picks} 留用
           </span>
           <span class="count-reject">
-            <Icon name="close" size={14} />
+            <Icon name="flag-x" size={14} />
             {props.rejects} 淘汰
           </span>
           <Button size="sm" variant="primary" icon="checks" onClick={() => props.onFinish()}>
@@ -279,6 +281,7 @@ export default function CullPanel(props: {
             disabled={props.busy}
             onClick={() => props.onFlag(props.asset.flag === 'pick' ? 'none' : 'pick')}
           >
+            <Icon name="flag-check" size={14} />
             留用<kbd>P</kbd>
           </button>
           <button
@@ -287,6 +290,7 @@ export default function CullPanel(props: {
             disabled={props.busy}
             onClick={() => props.onFlag(props.asset.flag === 'reject' ? 'none' : 'reject')}
           >
+            <Icon name="flag-x" size={14} />
             淘汰<kbd>X</kbd>
           </button>
         </div>
@@ -323,6 +327,12 @@ export function CullStatus(props: { asset: Asset; position?: number; total: numb
         </For>
       </span>
       <span class={`cull-status-flag ${props.asset.flag || 'none'}`}>
+        <Show when={props.asset.flag === 'pick'}>
+          <Icon name="flag-check" size={12} />
+        </Show>
+        <Show when={props.asset.flag === 'reject'}>
+          <Icon name="flag-x" size={12} />
+        </Show>
         {props.asset.flag === 'pick' ? '留用' : props.asset.flag === 'reject' ? '淘汰' : '未标记'}
       </span>
     </>

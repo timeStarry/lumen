@@ -706,3 +706,125 @@ export function blendRecipes(
     },
   });
 }
+
+export interface EditHistoryEntry {
+  id: number;
+  /** Semantic action key used to coalesce rapid continuous slider drags on the same control. */
+  key: string;
+  label: string;
+  detail?: string;
+  timestamp: number;
+  recipe: EditRecipe;
+}
+
+/**
+ * Produces a concise human-readable action label + detail by diffing two normalized `EditRecipe`s.
+ * Used to populate the Lightroom-style History timeline automatically for every edit step.
+ */
+export function describeRecipeDiff(
+  prevRaw: EditRecipe,
+  nextRaw: EditRecipe,
+): { key: string; label: string; detail?: string } {
+  const prev = normalizeRecipe(prevRaw);
+  const next = normalizeRecipe(nextRaw);
+  const changed: Array<{ key: string; label: string; detail?: string }> = [];
+
+  const fmtSigned = (n: number, digits = 0, suffix = '') =>
+    `${n >= 0 ? '+' : ''}${digits > 0 ? n.toFixed(digits) : Math.round(n)}${suffix}`;
+
+  if (Math.abs(prev.tone.exposure - next.tone.exposure) > 0.005)
+    changed.push({ key: 'tone.exposure', label: '曝光', detail: fmtSigned(next.tone.exposure, 2, ' EV') });
+  if (Math.abs(prev.tone.contrast - next.tone.contrast) > 0.5)
+    changed.push({ key: 'tone.contrast', label: '对比度', detail: fmtSigned(next.tone.contrast) });
+  if (Math.abs(prev.tone.highlights - next.tone.highlights) > 0.5)
+    changed.push({ key: 'tone.highlights', label: '高光', detail: fmtSigned(next.tone.highlights) });
+  if (Math.abs(prev.tone.shadows - next.tone.shadows) > 0.5)
+    changed.push({ key: 'tone.shadows', label: '阴影', detail: fmtSigned(next.tone.shadows) });
+  if (Math.abs(prev.tone.whites - next.tone.whites) > 0.5)
+    changed.push({ key: 'tone.whites', label: '白色色阶', detail: fmtSigned(next.tone.whites) });
+  if (Math.abs(prev.tone.blacks - next.tone.blacks) > 0.5)
+    changed.push({ key: 'tone.blacks', label: '黑色色阶', detail: fmtSigned(next.tone.blacks) });
+
+  if (Math.abs(prev.wb.temp - next.wb.temp) > 5 || Math.abs(prev.wb.tint - next.wb.tint) > 0.5 || prev.wb.mode !== next.wb.mode)
+    changed.push({
+      key: 'wb',
+      label: '白平衡',
+      detail: `${Math.round(next.wb.temp)} K / ${fmtSigned(next.wb.tint)}`,
+    });
+
+  if (JSON.stringify(prev.curve) !== JSON.stringify(next.curve))
+    changed.push({
+      key: 'curve',
+      label: '色调曲线',
+      detail: isCurveIdentity(next.curve) ? '线性' : '已调整',
+    });
+
+  if (Math.abs(prev.color.vibrance - next.color.vibrance) > 0.5)
+    changed.push({ key: 'color.vibrance', label: '自然饱和度', detail: fmtSigned(next.color.vibrance) });
+  if (Math.abs(prev.color.saturation - next.color.saturation) > 0.5)
+    changed.push({ key: 'color.saturation', label: '饱和度', detail: fmtSigned(next.color.saturation) });
+
+  if (
+    prev.detail.denoise_mode !== next.detail.denoise_mode ||
+    Math.abs(prev.detail.chroma - next.detail.chroma) > 0.5 ||
+    Math.abs(prev.detail.luma - next.detail.luma) > 0.5 ||
+    Math.abs(prev.detail.detail - next.detail.detail) > 0.5
+  ) {
+    changed.push({
+      key: 'detail.denoise',
+      label: '降噪',
+      detail: `色彩 ${Math.round(next.detail.chroma)} · 明度 ${Math.round(next.detail.luma)}`,
+    });
+  }
+  if (
+    Math.abs(prev.detail.sharpness - next.detail.sharpness) > 0.5 ||
+    Math.abs(prev.detail.sharpness_mask - next.detail.sharpness_mask) > 0.5
+  ) {
+    changed.push({
+      key: 'detail.sharpness',
+      label: '锐化',
+      detail: `${Math.round(next.detail.sharpness)}`,
+    });
+  }
+
+  if (
+    prev.optics.enabled !== next.optics.enabled ||
+    prev.optics.tca_enabled !== next.optics.tca_enabled ||
+    Math.abs(prev.optics.distortion - next.optics.distortion) > 0.5 ||
+    Math.abs(prev.optics.vignetting - next.optics.vignetting) > 0.5
+  ) {
+    changed.push({
+      key: 'optics',
+      label: '镜头校正',
+      detail: next.optics.enabled ? `畸变 ${fmtSigned(next.optics.distortion)}` : '已关闭',
+    });
+  }
+
+  if (
+    JSON.stringify(prev.geometry.crop) !== JSON.stringify(next.geometry.crop) ||
+    Math.abs(prev.geometry.angle - next.geometry.angle) > 0.05 ||
+    prev.geometry.rotate_90 !== next.geometry.rotate_90 ||
+    prev.geometry.flip_h !== next.geometry.flip_h ||
+    prev.geometry.flip_v !== next.geometry.flip_v
+  ) {
+    changed.push({
+      key: 'geometry',
+      label: Math.abs(prev.geometry.angle - next.geometry.angle) > 0.05 ? '拉直角度' : '裁剪与旋转',
+      detail:
+        Math.abs(next.geometry.angle) > 0.05
+          ? `${fmtSigned(next.geometry.angle, 1, '°')}`
+          : next.geometry.rotate_90
+            ? `${next.geometry.rotate_90}°`
+            : undefined,
+    });
+  }
+
+  if (changed.length === 0) return { key: 'edit', label: '调整参数' };
+  if (changed.length === 1) return changed[0]!;
+  if (isIdentityRecipe(next)) return { key: 'reset', label: '全部复位' };
+  return {
+    key: 'multi',
+    label: `组合调整（${changed.slice(0, 2).map((c) => c.label).join('、')}${changed.length > 2 ? '…' : ''}）`,
+    detail: `${changed.length} 项`,
+  };
+}

@@ -129,16 +129,16 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
   await expect(panel.getByRole('button', { name: '暖色初版', exact: true })).toBeVisible();
   await panel.getByRole('button', { name: '关闭', exact: true }).click();
 
-  await panel.getByRole('button', { name: '全部复位' }).click();
+  await panel.getByRole('button', { name: '复位', exact: true }).click();
   await expect(panel).toContainText('+0.00 EV');
 
   await panel.getByRole('button', { name: '快照' }).click();
   await panel.getByRole('button', { name: '暖色初版', exact: true }).click();
   await expect(panel).toContainText('+1.20 EV');
 
-  // Copy recipe and return to Grid for BatchDock batch paste + atomic batch undo
+  // Copy recipe, save via "完成", and return to Grid for BatchDock batch paste + atomic batch undo
   await panel.getByRole('button', { name: '复制' }).click();
-  await panel.getByRole('button', { name: '关闭编辑面板' }).click();
+  await panel.getByRole('button', { name: '完成' }).click();
   await page.keyboard.press('Escape');
   await expect(viewer).not.toBeVisible();
 
@@ -213,12 +213,12 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
     .poll(async () => Number(await contrastSlider.inputValue()))
     .toBeGreaterThan(naturalContrast80);
 
-  // Drag Auto Strength slider to 0% -> smoothly blends back to identity baseline (Reset All disables cleanly)
+  // Drag Auto Strength slider to 0% -> smoothly blends back to identity baseline (Reset disables cleanly)
   await strengthSlider.fill('0');
   await strengthSlider.dispatchEvent('input');
   await expect(autoBar).toContainText('0%');
   await expect(contrastSlider).toHaveValue('0');
-  await expect(panel.getByRole('button', { name: '全部复位' })).toBeDisabled();
+  await expect(panel.getByRole('button', { name: '复位', exact: true })).toBeDisabled();
 
   // Shift+double-click Contrast slider -> solves only Contrast
   await contrastSlider.dblclick({ modifiers: ['Shift'] });
@@ -226,9 +226,9 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
     .poll(async () => Number(await contrastSlider.inputValue()))
     .toBeGreaterThan(0);
 
-  // Reset alpha.png, return to Grid, select both photos, and run BatchDock "一键优化" + atomic undo
-  await panel.getByRole('button', { name: '全部复位' }).click();
-  await panel.getByRole('button', { name: '关闭编辑面板' }).click();
+  // Reset alpha.png, finish & save clean state, return to Grid, select both photos, and run BatchDock "一键优化" + atomic undo
+  await panel.getByRole('button', { name: '复位', exact: true }).click();
+  await panel.getByRole('button', { name: '完成' }).click();
   await page.keyboard.press('Escape');
   await expect(viewer).not.toBeVisible();
   await expect(page.getByTestId('edited-badge')).toHaveCount(0);
@@ -261,8 +261,8 @@ test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe
 
   const section = page.getByTestId('settings-ai-section');
   await expect(section).toBeVisible();
-  await expect(section).toContainText('端内附带 CLI（neb）与 AI Agent 集成');
-  await expect(section).toContainText('neb skill');
+  await expect(section).toContainText('端内附带 CLI（lumen-cli）与 AI Agent 集成');
+  await expect(section).toContainText('lumen-cli skill');
 
   // Toggle PATH registration and run CLI self-probe
   await expect(section).toContainText('未加入 PATH');
@@ -307,10 +307,15 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
   // Undo, Redo, and Discard Session start disabled on a fresh session
   const undoBtn = panel.getByRole('button', { name: '撤销上一步编辑' });
   const redoBtn = panel.getByRole('button', { name: '重做编辑' });
-  const discardBtn = panel.getByRole('button', { name: '放弃修改' });
+  const discardBtn = panel.getByRole('button', { name: '放弃', exact: true });
   await expect(undoBtn).toBeDisabled();
   await expect(redoBtn).toBeDisabled();
   await expect(discardBtn).toBeDisabled();
+
+  // Left Rail (Navigator + History) and Universal Filmstrip are both visible in Edit mode
+  const leftRail = viewer.getByTestId('edit-left-rail');
+  await expect(leftRail).toBeVisible();
+  await expect(viewer.getByTestId('viewer-filmstrip')).toBeVisible();
 
   // Expand Tone Curve accordion and apply "胶片抬黑" preset
   await panel.getByRole('button', { name: /色调曲线/ }).click();
@@ -318,16 +323,32 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
   await expect(curveEditor).toBeVisible();
   await curveEditor.getByRole('button', { name: '胶片抬黑' }).click();
 
-  // Verify Undo & Discard immediately enable
+  // Verify Undo, Discard, and Left Rail History step immediately appear
   await expect(undoBtn).toBeEnabled();
   await expect(discardBtn).toBeEnabled();
+  await expect(panel).toContainText('未保存');
+  await expect(leftRail.getByRole('option', { name: /色调曲线/ })).toBeVisible();
 
-  // Ctrl+Z undoes curve step, Ctrl+Shift+Z redoes it
-  await page.keyboard.press('Control+z');
+  // Unsaved draft exit guard: pressing close prompts Save / Discard / Continue
+  await panel.getByRole('button', { name: '关闭编辑面板' }).click();
+  const leaveDialog = viewer.getByTestId('edit-leave-dialog');
+  await expect(leaveDialog).toBeVisible();
+  await leaveDialog.getByRole('button', { name: '继续编辑' }).click();
+  await expect(leaveDialog).toHaveCount(0);
+
+  // History time-travel: clicking initial entry reverts live, Ctrl+Shift+Z redoes
+  await leftRail.getByRole('option', { name: /进入编辑/ }).click();
   await expect(redoBtn).toBeEnabled();
   await expect(discardBtn).toBeDisabled();
   await page.keyboard.press('Control+Shift+z');
   await expect(discardBtn).toBeEnabled();
+
+  // Reversible Auto-Edit toggle: clicking "一键优化" applies active state, clicking again reverts
+  const autoBar = panel.getByTestId('edit-auto-bar');
+  await autoBar.getByRole('button', { name: '一键优化' }).click();
+  await expect(autoBar.getByRole('button', { name: '已一键优化' })).toHaveAttribute('aria-pressed', 'true');
+  await autoBar.getByRole('button', { name: '已一键优化' }).click();
+  await expect(autoBar.getByRole('button', { name: '一键优化' })).toHaveAttribute('aria-pressed', 'false');
 
   // "另存作品" opens ExportDialog by default (askBeforeSave: true), user enables silent next time and confirms
   await panel.getByRole('button', { name: '另存作品' }).click();
@@ -341,13 +362,14 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
   await panel.getByRole('button', { name: '另存作品' }).click();
   await expect(page.getByRole('dialog', { name: '导出 JPEG 交付件' })).toHaveCount(0);
 
-  // "放弃修改" cleanly reverts session edits back to baseline
-  await discardBtn.click();
-  await expect(discardBtn).toBeDisabled();
-
-  // "完成" closes EditPanel cleanly
+  // "完成" closes EditPanel cleanly and filmstrip stays available in View mode (toggleable with T)
   await panel.getByRole('button', { name: '完成' }).click();
   await expect(panel).toHaveCount(0);
+  await expect(viewer.getByTestId('viewer-filmstrip')).toBeVisible();
+  await page.keyboard.press('t');
+  await expect(viewer.getByTestId('viewer-filmstrip')).toHaveCount(0);
+  await page.keyboard.press('t');
+  await expect(viewer.getByTestId('viewer-filmstrip')).toBeVisible();
 
   expect(errors).toEqual([]);
 });

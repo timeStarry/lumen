@@ -26,9 +26,15 @@
   color: var(--nl-v-text-3);
 }
 .nl-widget-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--nl-pick);
 }
 .nl-widget-reject {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--nl-reject);
 }
 .nl-widget-hist {

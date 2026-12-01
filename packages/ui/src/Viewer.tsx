@@ -29,6 +29,7 @@ import { previewCrossOrigin, previewUrl } from './preview-url';
 import AssetInspector from './AssetInspector';
 import CompareStage from './CompareStage';
 import { fitCropToAspect, resolveAspectRatio, type AspectPreset } from './crop-aspect';
+import EditLeftRail from './edit/EditLeftRail';
 import EditPanel from './edit/EditPanel';
 import {
   nextCropOverlay,
@@ -36,14 +37,21 @@ import {
 } from './edit/crop-geometry';
 import {
   defaultRecipe,
+  describeRecipeDiff,
   isFullCrop,
   normalizeRecipe,
   recipesEqual,
   serializeRecipeForApi,
+  type EditHistoryEntry,
   type EditRecipe,
 } from './edit/recipe';
 import type { LiveHistogram, ThresholdMode } from './edit/webgl-engine';
-import PhotoView, { decodedThumbnail, rememberDecodedPreview } from './PhotoView';
+import PhotoView, {
+  decodedThumbnail,
+  rememberDecodedPreview,
+  type PhotoViewportController,
+  type PhotoViewportState,
+} from './PhotoView';
 import VideoStage from './VideoStage';
 import { prefetchViewerImage, setViewerFramePoolLimit } from './viewer-frame-cache';
 import {
@@ -91,11 +99,11 @@ import {
   type Mark,
 } from './culling';
 import { CullBar } from './CullPanel';
-import { IconButton, Segmented, Toggle, createHud } from './ui';
+import { Button, IconButton, Segmented, Toggle, createHud } from './ui';
 import { createUndoHistory, keyToColorLabel, markHudText, type UndoEntry } from './undo';
 import ViewerOverlay from './ViewerOverlay';
 import { readOverlayFades, readToolbarAutoHide } from './overlay-layout';
-import CullStrip from './CullStrip';
+import Filmstrip from './Filmstrip';
 import CullReview from './CullReview';
 import {
   exportOriginals,
@@ -160,6 +168,7 @@ export default function Viewer(props: {
   function clearNotice() {
     clearTimeout(noticeTimer);
     noticeTimer = undefined;
+    noticePaused = false;
     setNoticeRaw('');
     setNoticeAction(null);
   }
@@ -167,32 +176,66 @@ export default function Viewer(props: {
     clearTimeout(noticeTimer);
     if (!notice() || noticePaused) return;
     noticeTimer = setTimeout(() => {
+      noticeTimer = undefined;
+      noticePaused = false;
       setNoticeRaw('');
       setNoticeAction(null);
     }, 3600);
   }
   function setNotice(msg: string, action?: { label: string; onClick: () => void }) {
     clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    noticePaused = false;
     setNoticeRaw(msg);
     setNoticeAction(action ?? null);
     if (msg) scheduleNoticeDismiss();
   }
+  onCleanup(() => {
+    clearTimeout(noticeTimer);
+  });
   const [busy, setBusy] = createSignal('');
   const [info, setInfo] = createSignal(false);
   const [editOpen, setEditOpen] = createSignal(false);
   const [editRecipe, setEditRecipe] = createSignal<EditRecipe>(
     normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
   );
-  const [editUndoStack, setEditUndoStack] = createSignal<EditRecipe[]>([]);
-  const [editRedoStack, setEditRedoStack] = createSignal<EditRecipe[]>([]);
   const [editSessionBaseline, setEditSessionBaseline] = createSignal<EditRecipe>(
     normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
   );
+  let editHistorySeq = 0;
+  const makeInitialHistory = (recipe: EditRecipe): EditHistoryEntry[] => [
+    {
+      id: ++editHistorySeq,
+      key: 'init',
+      label: '进入编辑',
+      detail: '初始状态',
+      timestamp: Date.now(),
+      recipe,
+    },
+  ];
+  const [editHistory, setEditHistory] = createSignal<EditHistoryEntry[]>(
+    makeInitialHistory(normalizeRecipe(initialKnown?.edit, initialKnown?.crop)),
+  );
+  const [editHistoryIndex, setEditHistoryIndex] = createSignal(0);
+  const canEditUndo = createMemo(() => editHistoryIndex() > 0);
+  const canEditRedo = createMemo(() => editHistoryIndex() < editHistory().length - 1);
   const editSessionDirty = createMemo(
     () => !recipesEqual(editRecipe(), editSessionBaseline()),
   );
   let lastEditBurstAt = 0;
+  let lastEditBurstKey = '';
   const [editSaving, setEditSaving] = createSignal(false);
+  const [pendingEditLeave, setPendingEditLeave] = createSignal<{
+    title: string;
+    message: string;
+    saveLabel: string;
+    discardLabel: string;
+    proceed: () => void | Promise<void>;
+  } | null>(null);
+  const [variantToSlot, setVariantToSlot] = createSignal<Record<string, string>>({});
+  let explicitVariantChoice: { slotId: string; variantId: string } | null = null;
+  const [photoViewport, setPhotoViewport] = createSignal<PhotoViewportState | null>(null);
+  let viewportCtrl: PhotoViewportController | undefined;
   const [liveHistogram, setLiveHistogram] = createSignal<LiveHistogram | null>(null);
   const [cropOverlay, setCropOverlay] = createSignal<CropOverlayKind>('thirds');
   const [straightenActive, setStraightenActive] = createSignal(false);
@@ -200,8 +243,6 @@ export default function Viewer(props: {
   const [showBefore, setShowBefore] = createSignal(false);
   const [splitBeforeAfter, setSplitBeforeAfter] = createSignal(false);
   const [thresholdMode, setThresholdMode] = createSignal<ThresholdMode>('none');
-  let editSaveTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingEditSave: { id: string; recipe: EditRecipe } | null = null;
   const [cropMode, setCropMode] = createSignal(false);
   const [crop, setCrop] = createSignal<Crop>({ ...(initialKnown?.crop || fullCrop) });
   const [controls, setControls] = createSignal(true);
@@ -230,7 +271,9 @@ export default function Viewer(props: {
   const [cropPreset, setCropPreset] = createSignal<AspectPreset>('free');
   const [cropSwapped, setCropSwapped] = createSignal(false);
   const OVERLAY_VISIBLE_KEY = 'nebulume.viewer.overlay-visible';
-  const STRIP_VISIBLE_KEY = 'nebulume.cull.strip-visible';
+  const STRIP_VISIBLE_KEY = 'nebulume.viewer.strip-visible';
+  const LEGACY_STRIP_KEY = 'nebulume.cull.strip-visible';
+  const LEFT_RAIL_KEY = 'nebulume.edit.left-rail';
   const readBoolPref = (key: string, fallback: boolean) => {
     try {
       const raw = localStorage.getItem(key);
@@ -258,11 +301,23 @@ export default function Viewer(props: {
       return resolved;
     });
   };
-  const [stripVisible, setStripVisibleRaw] = createSignal(readBoolPref(STRIP_VISIBLE_KEY, true));
+  const [stripVisible, setStripVisibleRaw] = createSignal(
+    readBoolPref(STRIP_VISIBLE_KEY, readBoolPref(LEGACY_STRIP_KEY, true)),
+  );
   const toggleStripVisible = () => {
     setStripVisibleRaw((prev) => {
       const next = !prev;
       writeBoolPref(STRIP_VISIBLE_KEY, next);
+      return next;
+    });
+  };
+  const [leftRailOpen, setLeftRailOpenRaw] = createSignal(
+    readBoolPref(LEFT_RAIL_KEY, typeof window === 'undefined' ? true : window.innerWidth >= 1080),
+  );
+  const toggleLeftRail = () => {
+    setLeftRailOpenRaw((prev) => {
+      const next = !prev;
+      writeBoolPref(LEFT_RAIL_KEY, next);
       return next;
     });
   };
@@ -307,11 +362,18 @@ export default function Viewer(props: {
       setSeen((set) => new Set(set).add(current));
     }),
   );
-  // Without a listed queue (culling started from plain viewing), read the photos near the current one.
+  // Hydrate nearby filmstrip items across View, Cull, and Edit modes whenever the filmstrip is visible.
   const requested = new Set<string>();
+  const slotId = createMemo(() => {
+    const cur = id();
+    if (!cur) return '';
+    if (ids().includes(cur)) return cur;
+    return variantToSlot()[cur] || cur;
+  });
+  const index = createMemo(() => ids().indexOf(slotId()));
   createEffect(
-    on([ids, () => ids().indexOf(id() || ''), mode], ([list, at, now]) => {
-      if (now !== 'cull' || queueLoading()) return;
+    on([ids, index, stripVisible, mode], ([list, at, stripOn, now]) => {
+      if ((!stripOn && now !== 'cull') || queueLoading()) return;
       const missing = list
         .slice(Math.max(0, at - 20), at + 21)
         .filter((each) => !items()[each] && !requested.has(each));
@@ -336,7 +398,6 @@ export default function Viewer(props: {
   let focusRequest = 0;
   const revisions = new Map<string, number>();
   const focusCache = new Map<string, Promise<FocusInfo>>();
-  const index = createMemo(() => ids().indexOf(id() || ''));
   // Between cold unindexed photos asset() may still be empty: fill the stage with a decoded thumb.
   const stagePlaceholder = () => {
     const next = id();
@@ -523,7 +584,6 @@ export default function Viewer(props: {
     }
   }
   async function loadAsset(nextId: string) {
-    void flushEditSave();
     const token = ++request;
     setPreviewFailed(false);
     setError('');
@@ -573,6 +633,28 @@ export default function Viewer(props: {
       const next = pending ? { ...loaded, rating: pending.rating, flag: pending.flag } : loaded;
       remember([next]);
       if (token === request && id() === nextId) {
+        // When navigating inside Edit mode with prefer_raw enabled, seamlessly step onto the paired RAW variant
+        // while preserving the queue slot index so the counter and next/prev navigation never lose track.
+        const currentSlot = ids().includes(next.id) ? next.id : variantToSlot()[next.id] || next.id;
+        const userExplicitForSlot =
+          explicitVariantChoice &&
+          explicitVariantChoice.slotId === currentSlot &&
+          explicitVariantChoice.variantId === next.id;
+        if (
+          editOpen() &&
+          !userExplicitForSlot &&
+          readEditSavePreferences().pairTarget === 'prefer_raw' &&
+          next.kind !== 'raw' &&
+          Array.isArray(next.variants) &&
+          next.variants.length === 2
+        ) {
+          const rawVariant = next.variants.find((v) => v.kind === 'raw' && v.id !== next.id);
+          if (rawVariant) {
+            setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
+            setId(rawVariant.id);
+            return;
+          }
+        }
         const rev = revisions.get(next.id) ?? next.preview_revision;
         setAsset((previous) => {
           const keepEnrichedMeta =
@@ -591,9 +673,10 @@ export default function Viewer(props: {
         const normalizedLoaded = normalizeRecipe(next.edit, next.crop);
         setEditRecipe(normalizedLoaded);
         setEditSessionBaseline(normalizedLoaded);
-        setEditUndoStack([]);
-        setEditRedoStack([]);
+        setEditHistory(makeInitialHistory(normalizedLoaded));
+        setEditHistoryIndex(0);
         lastEditBurstAt = 0;
+        lastEditBurstKey = '';
         document.title = `${next.filename} — Lumen`;
         // Only a viewer window names itself; inside the library window the title stays.
         if (desktop && !props.onClose) await getCurrentWindow().setTitle(document.title);
@@ -989,7 +1072,6 @@ export default function Viewer(props: {
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);
       clearTimeout(noticeTimer);
-      void flushEditSave();
       window.removeEventListener('storage', syncStorage);
       window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
       window.removeEventListener('keydown', keyboard);
@@ -1006,10 +1088,14 @@ export default function Viewer(props: {
   function move(direction: number) {
     if (cropMode() || busy() || (mode() === 'view' && optimistic.size > 0)) return;
     if (!asset() && loading() && mode() !== 'cull') return;
-    cancelPulse();
-    setNavDir(direction < 0 ? -1 : 1);
     const next = ids()[index() + direction];
-    if (next) setId(next);
+    if (!next) return;
+    guardEditLeave('switch', () => {
+      cancelPulse();
+      explicitVariantChoice = null;
+      setNavDir(direction < 0 ? -1 : 1);
+      setId(next);
+    });
   }
   // Culling: optimistic marks, idle-debounced dwell confirmation, then optional auto-advance.
   function cancelPulse() {
@@ -1198,6 +1284,14 @@ export default function Viewer(props: {
   }
   function toggleMode() {
     cancelPulse();
+    if (editOpen()) {
+      guardEditLeave('exit', () => {
+        exitEditModeImmediate();
+        setMode((value) => (value === 'cull' ? 'view' : 'cull'));
+        activity();
+      });
+      return;
+    }
     if (cropMode()) setCropMode(false);
     setMode((value) => (value === 'cull' ? 'view' : 'cull'));
     activity();
@@ -1318,7 +1412,7 @@ export default function Viewer(props: {
     else if (action.kind === 'escape') void escape();
     return true;
   }
-  async function close() {
+  async function closeImmediate() {
     try {
       if (props.onClose) {
         if (desktop && viewerEnteredFullscreen) {
@@ -1331,6 +1425,16 @@ export default function Viewer(props: {
     } catch (e) {
       setError(errorMessage(e));
     }
+  }
+  async function close() {
+    if (editOpen() && editSessionDirty()) {
+      guardEditLeave('exit', async () => {
+        exitEditModeImmediate();
+        await closeImmediate();
+      });
+      return;
+    }
+    await closeImmediate();
   }
   async function manager() {
     if (props.onClose) await close();
@@ -1364,6 +1468,11 @@ export default function Viewer(props: {
   }
   async function escape() {
     cancelPulse();
+    if (pendingEditLeave()) {
+      setPendingEditLeave(null);
+      container.focus({ preventScroll: true });
+      return;
+    }
     if (eyedropperActive()) {
       setEyedropperActive(false);
       return;
@@ -1374,12 +1483,10 @@ export default function Viewer(props: {
     }
     if (cropMode()) {
       setCropMode(false);
-      await flushEditSave();
       return;
     }
     if (editOpen()) {
-      await flushEditSave();
-      setEditOpen(false);
+      requestCloseEditPanel();
       return;
     }
     try {
@@ -1402,6 +1509,14 @@ export default function Viewer(props: {
     }
   }
   function keyboard(event: KeyboardEvent) {
+    if (pendingEditLeave()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setPendingEditLeave(null);
+        container.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (exportTargets() || originalExportPlan()) return;
     recoverFocus();
     if (!container.contains(document.activeElement)) return;
@@ -1429,7 +1544,7 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      void flushEditSave().then(() => setNotice('无损编辑配方已保存'));
+      void saveEditDraft().then((ok) => ok && setNotice('无损编辑配方已保存'));
       return;
     }
     if (editingOverlay()) {
@@ -1543,7 +1658,6 @@ export default function Viewer(props: {
       event.preventDefault();
       setCropMode(false);
       setStraightenActive(false);
-      void flushEditSave();
       return;
     }
     if (key === 'o' && !event.shiftKey && cropMode()) {
@@ -1561,6 +1675,11 @@ export default function Viewer(props: {
       setEyedropperActive((prev) => !prev);
       return;
     }
+    if (key === 't' && !event.shiftKey && !cropMode() && ids().length > 1 && !compareIds().length) {
+      event.preventDefault();
+      toggleStripVisible();
+      return;
+    }
     if (key === 'arrowright') {
       event.preventDefault();
       move(1);
@@ -1568,15 +1687,14 @@ export default function Viewer(props: {
       event.preventDefault();
       move(-1);
     } else if (key === 'i' && !event.shiftKey) {
-      setInfo((value) => {
-        const next = !value;
-        if (next && editOpen()) {
-          void flushEditSave();
-          setEditOpen(false);
-          setCropMode(false);
-        }
-        return next;
-      });
+      if (!info() && editOpen()) {
+        guardEditLeave('exit', () => {
+          exitEditModeImmediate();
+          setInfo(true);
+        });
+      } else {
+        setInfo((value) => !value);
+      }
     } else if (key === 'e' && !event.shiftKey && !event.repeat) {
       event.preventDefault();
       toggleEditPanel();
@@ -1588,7 +1706,6 @@ export default function Viewer(props: {
       if (cropMode()) {
         setCropMode(false);
         setStraightenActive(false);
-        void flushEditSave();
       } else {
         beginCrop();
       }
@@ -1952,8 +2069,23 @@ export default function Viewer(props: {
     const ratio = resolveAspectRatio(preset, swapped, dims.width, dims.height);
     if (ratio) setCrop((prev) => fitCropToAspect(prev, ratio, dims.width, dims.height));
   }
-  function closeEditPanel() {
-    void flushEditSave();
+  function clearDraftRecovery(assetId: string) {
+    try {
+      sessionStorage.removeItem(`lumen.edit.draft.${assetId}`);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function writeDraftRecovery(assetId: string, recipe: EditRecipe) {
+    try {
+      sessionStorage.setItem(`lumen.edit.draft.${assetId}`, JSON.stringify(recipe));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function exitEditModeImmediate() {
     setEditOpen(false);
     setCropMode(false);
     setStraightenActive(false);
@@ -1962,16 +2094,61 @@ export default function Viewer(props: {
     setThresholdMode('none');
   }
 
+  function discardEditDraftQuiet() {
+    const current = asset();
+    const baseline = editSessionBaseline();
+    setEditRecipe(baseline);
+    setCrop({ ...(baseline.geometry.crop || fullCrop) });
+    setEditHistory(makeInitialHistory(baseline));
+    setEditHistoryIndex(0);
+    lastEditBurstAt = 0;
+    lastEditBurstKey = '';
+    if (current) clearDraftRecovery(current.id);
+  }
+
+  function guardEditLeave(kind: 'exit' | 'switch', proceed: () => void | Promise<void>) {
+    if (!editOpen() || !editSessionDirty()) {
+      void proceed();
+      return;
+    }
+    const filename = asset()?.filename || '当前照片';
+    setPendingEditLeave({
+      title: kind === 'exit' ? '当前有未保存的编辑修改' : '切换照片前是否保存修改？',
+      message:
+        kind === 'exit'
+          ? `直接退出编辑不会保留本次对「${filename}」的调整。`
+          : `直接切换照片不会保留本次对「${filename}」的调整。`,
+      saveLabel: kind === 'exit' ? '保存并退出' : '保存并切换',
+      discardLabel: kind === 'exit' ? '放弃修改' : '放弃并切换',
+      proceed,
+    });
+  }
+
+  function requestCloseEditPanel() {
+    guardEditLeave('exit', () => {
+      discardEditDraftQuiet();
+      exitEditModeImmediate();
+    });
+  }
+
+  async function finishEditPanel() {
+    if (editSessionDirty()) {
+      const ok = await saveEditDraft();
+      if (!ok) return;
+    }
+    exitEditModeImmediate();
+  }
+
   function toggleEditPanel() {
     const current = asset();
     if (!current || current.kind === 'video' || busy()) return;
     if (editOpen()) {
-      closeEditPanel();
+      requestCloseEditPanel();
       return;
     }
     if (mode() === 'cull') setMode('view');
     setInfo(false);
-    // Respect user's paired RAW + JPG edit target preference cleanly without silent mid-edit surprises
+    // Respect user's paired RAW + JPG edit target preference while preserving queue slot position
     const prefs = readEditSavePreferences();
     if (
       prefs.pairTarget === 'prefer_raw' &&
@@ -1981,6 +2158,11 @@ export default function Viewer(props: {
     ) {
       const rawVariant = current.variants.find((v) => v.kind === 'raw' && v.id !== current.id);
       if (rawVariant) {
+        const currentSlot = ids().includes(current.id)
+          ? current.id
+          : variantToSlot()[current.id] || current.id;
+        setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
+        explicitVariantChoice = null;
         setEditOpen(true);
         setId(rawVariant.id);
         setNotice(`已切换至 ${rawVariant.extension.toUpperCase()} 原片进行无损编辑`);
@@ -1991,65 +2173,92 @@ export default function Viewer(props: {
     const base = normalizeRecipe(current.edit, current.crop);
     setEditRecipe(base);
     setEditSessionBaseline(base);
-    setEditUndoStack([]);
-    setEditRedoStack([]);
+    setEditHistory(makeInitialHistory(base));
+    setEditHistoryIndex(0);
     lastEditBurstAt = 0;
+    lastEditBurstKey = '';
     setCrop({ ...(current.crop || fullCrop) });
     setEditOpen(true);
     activity();
   }
 
-  function handleRecipeChange(next: EditRecipe, opts?: { commit?: boolean }) {
+  function handleRecipeChange(
+    next: EditRecipe,
+    opts?: { commit?: boolean; label?: string; detail?: string },
+  ) {
     const current = asset();
     if (!current || current.kind === 'video') return;
     const prev = editRecipe();
     const normalized = normalizeRecipe(next);
     if (!recipesEqual(prev, normalized)) {
+      const diff = describeRecipeDiff(prev, normalized);
+      const key = opts?.label ? `custom:${opts.label}` : diff.key;
+      const label = opts?.label ?? diff.label;
+      const detail = opts?.detail ?? diff.detail;
       const now = Date.now();
-      const shouldPush = Boolean(opts?.commit) || now - lastEditBurstAt > 550;
-      if (shouldPush) {
-        setEditUndoStack((stack) => [...stack.slice(-79), prev]);
-        setEditRedoStack([]);
+      const hist = editHistory();
+      const idx = editHistoryIndex();
+      const canCoalesce =
+        !opts?.commit &&
+        idx > 0 &&
+        idx === hist.length - 1 &&
+        lastEditBurstKey === key &&
+        now - lastEditBurstAt <= 550;
+
+      if (canCoalesce) {
+        const updated = [...hist];
+        updated[idx] = { ...updated[idx]!, label, detail, timestamp: now, recipe: normalized };
+        setEditHistory(updated);
+      } else {
+        const truncated = hist.slice(0, idx + 1);
+        const entry: EditHistoryEntry = {
+          id: ++editHistorySeq,
+          key,
+          label,
+          detail,
+          timestamp: now,
+          recipe: normalized,
+        };
+        const nextHist = [...truncated, entry].slice(-80);
+        setEditHistory(nextHist);
+        setEditHistoryIndex(nextHist.length - 1);
       }
       lastEditBurstAt = opts?.commit ? 0 : now;
+      lastEditBurstKey = opts?.commit ? '' : key;
     }
     setEditRecipe(normalized);
     setCrop({ ...(normalized.geometry.crop || fullCrop) });
     if (normalized.geometry.aspect_preset) {
       setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
     }
-    scheduleEditSave(current.id, normalized);
+    writeDraftRecovery(current.id, normalized);
+  }
+
+  function jumpToEditHistory(targetIdx: number) {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    const hist = editHistory();
+    if (targetIdx < 0 || targetIdx >= hist.length) return;
+    const target = hist[targetIdx]!;
+    setEditHistoryIndex(targetIdx);
+    lastEditBurstAt = 0;
+    lastEditBurstKey = '';
+    setEditRecipe(target.recipe);
+    setCrop({ ...(target.recipe.geometry.crop || fullCrop) });
+    writeDraftRecovery(current.id, target.recipe);
   }
 
   function undoEditStep() {
-    const current = asset();
-    if (!current || current.kind === 'video') return;
-    const stack = editUndoStack();
-    if (!stack.length) {
+    if (!canEditUndo()) {
       setNotice('已回到最早的编辑步骤');
       return;
     }
-    const prev = stack[stack.length - 1]!;
-    setEditUndoStack(stack.slice(0, -1));
-    setEditRedoStack((redo) => [...redo.slice(-79), editRecipe()]);
-    lastEditBurstAt = 0;
-    setEditRecipe(prev);
-    setCrop({ ...(prev.geometry.crop || fullCrop) });
-    scheduleEditSave(current.id, prev);
+    jumpToEditHistory(editHistoryIndex() - 1);
   }
 
   function redoEditStep() {
-    const current = asset();
-    if (!current || current.kind === 'video') return;
-    const stack = editRedoStack();
-    if (!stack.length) return;
-    const next = stack[stack.length - 1]!;
-    setEditRedoStack(stack.slice(0, -1));
-    setEditUndoStack((undo) => [...undo.slice(-79), editRecipe()]);
-    lastEditBurstAt = 0;
-    setEditRecipe(next);
-    setCrop({ ...(next.geometry.crop || fullCrop) });
-    scheduleEditSave(current.id, next);
+    if (!canEditRedo()) return;
+    jumpToEditHistory(editHistoryIndex() + 1);
   }
 
   async function discardEditSession() {
@@ -2057,20 +2266,46 @@ export default function Viewer(props: {
     if (!current || current.kind === 'video') return;
     const baseline = editSessionBaseline();
     if (recipesEqual(editRecipe(), baseline)) return;
-    setEditUndoStack((undo) => [...undo.slice(-79), editRecipe()]);
-    setEditRedoStack([]);
-    lastEditBurstAt = 0;
-    setEditRecipe(baseline);
-    setCrop({ ...(baseline.geometry.crop || fullCrop) });
-    pendingEditSave = { id: current.id, recipe: baseline };
-    await flushEditSave();
-    setNotice('已放弃本次编辑更改，还原至打开前状态');
+    handleRecipeChange(baseline, { commit: true, label: '放弃本次修改' });
+    clearDraftRecovery(current.id);
+    setNotice('已还原至进入编辑前的状态');
+  }
+
+  async function saveEditDraft(): Promise<boolean> {
+    const current = asset();
+    if (!current || current.kind === 'video') return true;
+    const recipe = editRecipe();
+    if (recipesEqual(current.edit, recipe) && !editSessionDirty()) {
+      clearDraftRecovery(current.id);
+      return true;
+    }
+    setEditSaving(true);
+    try {
+      const payload = serializeRecipeForApi(recipe);
+      const updated = await execute<Asset>('edit.set', {
+        id: current.id,
+        recipe: payload,
+      });
+      await changed(updated, 'edit');
+      const committed = normalizeRecipe(updated.edit, updated.crop);
+      setEditSessionBaseline(committed);
+      clearDraftRecovery(current.id);
+      return true;
+    } catch (e) {
+      setError(errorMessage(e));
+      return false;
+    } finally {
+      setEditSaving(false);
+    }
   }
 
   async function saveEditedWork() {
     const current = asset();
     if (!current || current.kind === 'video' || busy()) return;
-    await flushEditSave();
+    if (editSessionDirty()) {
+      const ok = await saveEditDraft();
+      if (!ok) return;
+    }
     const prefs = readEditSavePreferences();
     const resolved = resolveSaveDestination(current, prefs, desktop);
     if (!prefs.askBeforeSave && !resolved.needsPrompt) {
@@ -2085,58 +2320,13 @@ export default function Viewer(props: {
     setExportTargets([current.id]);
   }
 
-  function scheduleEditSave(assetId: string, recipe: EditRecipe) {
-    pendingEditSave = { id: assetId, recipe };
-    clearTimeout(editSaveTimer);
-    editSaveTimer = setTimeout(() => {
-      void flushEditSave();
-    }, 550);
-  }
-
-  async function flushEditSave() {
-    clearTimeout(editSaveTimer);
-    editSaveTimer = undefined;
-    const task = pendingEditSave;
-    if (!task) return;
-    pendingEditSave = null;
-    const current = asset();
-    if (current && current.id === task.id && recipesEqual(current.edit, task.recipe)) {
-      return;
-    }
-    setEditSaving(true);
-    try {
-      const payload = serializeRecipeForApi(task.recipe);
-      const updated = await execute<Asset>('edit.set', {
-        id: task.id,
-        recipe: payload,
-      });
-      await changed(updated, 'edit');
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setEditSaving(false);
-    }
-  }
-
   async function resetAllEdits() {
     const current = asset();
     if (!current || current.kind === 'video') return;
-    clearTimeout(editSaveTimer);
-    pendingEditSave = null;
-    setEditRecipe(defaultRecipe());
-    setCrop({ ...fullCrop });
     setCropPreset('free');
     setCropSwapped(false);
-    setEditSaving(true);
-    try {
-      const updated = await execute<Asset>('edit.reset', { id: current.id });
-      await changed(updated, 'edit');
-      setNotice('已复位全部编辑参数。');
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setEditSaving(false);
-    }
+    handleRecipeChange(defaultRecipe(), { commit: true, label: '全部复位' });
+    setNotice('已复位全部编辑参数（点击「完成」保存）');
   }
 
   function swapCropAspectOrientation() {
@@ -2348,6 +2538,32 @@ export default function Viewer(props: {
       aria-modal={props.onClose ? true : undefined}
       aria-label="沉浸影像查看器"
     >
+      <Show when={editOpen() && leftRailOpen() && asset() && asset()!.kind !== 'video'}>
+        <EditLeftRail
+          asset={asset()!}
+          recipe={editRecipe()}
+          viewport={photoViewport()}
+          history={editHistory()}
+          historyIndex={editHistoryIndex()}
+          onJumpHistory={jumpToEditHistory}
+          onFitZoom={() => viewportCtrl?.fit()}
+          onSetActualScale={(scale) => viewportCtrl?.setActualScale(scale)}
+          onNavigateCenter={(nx, ny) => viewportCtrl?.panToNormalizedCenter(nx, ny)}
+          onApplyRecipe={handleRecipeChange}
+          onEnsureSaved={async () => {
+            await saveEditDraft();
+          }}
+          onNotify={(msg) => {
+            setError('');
+            setNotice(msg);
+          }}
+          onError={(msg) => {
+            setNotice('');
+            setError(msg);
+          }}
+          onCollapse={toggleLeftRail}
+        />
+      </Show>
       <div class="viewer-image-area">
         <header class="nl-viewer-bar immersive-toolbar viewer-chrome">
           <IconButton
@@ -2414,6 +2630,16 @@ export default function Viewer(props: {
               pressed={overlayVisible()}
               onClick={() => setOverlayVisible((value) => !value)}
             />
+            <Show when={ids().length > 1 && !compareIds().length}>
+              <IconButton
+                size="sm"
+                icon="layout-bottombar"
+                label="底部胶片条（T）"
+                shortcut="T"
+                pressed={stripVisible()}
+                onClick={toggleStripVisible}
+              />
+            </Show>
             <button
               class={`nl-icon-btn nl-icon-btn--sm focus-toggle ${focusVisible() ? 'active' : ''}`}
               onClick={toggleFocus}
@@ -2470,17 +2696,16 @@ export default function Viewer(props: {
               label="影像信息（I）"
               shortcut="I"
               pressed={info()}
-              onClick={() =>
-                setInfo((value) => {
-                  const next = !value;
-                  if (next && editOpen()) {
-                    void flushEditSave();
-                    setEditOpen(false);
-                    setCropMode(false);
-                  }
-                  return next;
-                })
-              }
+              onClick={() => {
+                if (!info() && editOpen()) {
+                  guardEditLeave('exit', () => {
+                    exitEditModeImmediate();
+                    setInfo(true);
+                  });
+                } else {
+                  setInfo((value) => !value);
+                }
+              }}
             />
             <Show when={!props.onClose}>
               <IconButton
@@ -2777,6 +3002,10 @@ export default function Viewer(props: {
                     setNotice(`已采样中性灰白平衡：${temp} K / 色调 ${tint >= 0 ? `+${tint}` : tint}`);
                   }}
                   onLiveHistogram={setLiveHistogram}
+                  onViewportChange={setPhotoViewport}
+                  onRegisterViewportController={(ctrl) => {
+                    viewportCtrl = ctrl;
+                  }}
                   onPreviewStateChange={(state) => {
                     if (current().id !== id() || state.key !== currentPreviewKey()) return;
                     setPreviewKey(state.key);
@@ -2840,16 +3069,22 @@ export default function Viewer(props: {
             />
           )}
         </Show>
-        <Show when={mode() === 'cull' && stripVisible() && !compareIds().length && ids().length > 1}>
-          <CullStrip
+        <Show when={stripVisible() && !compareIds().length && !cropMode() && ids().length > 1}>
+          <Filmstrip
             ids={ids()}
             items={items()}
-            current={id()}
+            current={slotId()}
+            mode={editOpen() ? 'edit' : mode() === 'cull' ? 'cull' : 'view'}
             seen={seen()}
+            dirtySlotId={editOpen() && editSessionDirty() ? slotId() : null}
             onSelect={(next) => {
-              cancelPulse();
-              setId(next);
-              container.focus({ preventScroll: true });
+              if (next === slotId()) return;
+              guardEditLeave('switch', () => {
+                cancelPulse();
+                explicitVariantChoice = null;
+                setId(next);
+                container.focus({ preventScroll: true });
+              });
             }}
           />
         </Show>
@@ -2895,27 +3130,34 @@ export default function Viewer(props: {
           clippingWarning={clippingEnabled()}
           splitBeforeAfter={splitBeforeAfter()}
           saving={editSaving()}
-          canUndo={editUndoStack().length > 0}
-          canRedo={editRedoStack().length > 0}
+          canUndo={canEditUndo()}
+          canRedo={canEditRedo()}
           sessionDirty={editSessionDirty()}
+          leftRailOpen={leftRailOpen()}
+          onToggleLeftRail={toggleLeftRail}
           variants={asset()!.variants}
           onSwitchVariant={(variantId) => {
-            if (variantId !== asset()!.id) {
-              void flushEditSave();
+            if (variantId === asset()!.id) return;
+            const currentSlot = slotId();
+            guardEditLeave('switch', () => {
+              explicitVariantChoice = { slotId: currentSlot, variantId };
+              setVariantToSlot((prev) => ({ ...prev, [variantId]: currentSlot }));
               setId(variantId);
-            }
+            });
           }}
           onChangeRecipe={handleRecipeChange}
           onUndo={undoEditStep}
           onRedo={redoEditStep}
           onDiscardSession={() => void discardEditSession()}
           onSaveWork={() => void saveEditedWork()}
-          onFinish={closeEditPanel}
+          onEnsureSaved={async () => {
+            await saveEditDraft();
+          }}
+          onFinish={() => void finishEditPanel()}
           onToggleCrop={() => {
             if (cropMode()) {
               setCropMode(false);
               setStraightenActive(false);
-              void flushEditSave();
             } else {
               setCropMode(true);
             }
@@ -2928,13 +3170,7 @@ export default function Viewer(props: {
           onToggleSplit={() => setSplitBeforeAfter((v) => !v)}
           onThresholdMode={setThresholdMode}
           onResetAll={() => void resetAllEdits()}
-          onClose={() => {
-            void flushEditSave();
-            setEditOpen(false);
-            setCropMode(false);
-            setStraightenActive(false);
-            setEyedropperActive(false);
-          }}
+          onClose={requestCloseEditPanel}
           onNotify={(msg) => {
             setError('');
             setNotice(msg);
@@ -3007,6 +3243,63 @@ export default function Viewer(props: {
               void exportWithPreset(targets(), recipe, dir, createParentDir)
             }
           />
+        )}
+      </Show>
+      <Show when={pendingEditLeave()}>
+        {(leave) => (
+          <div class="edit-leave-backdrop" role="presentation">
+            <div
+              class="edit-leave-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-label={leave().title}
+              data-testid="edit-leave-dialog"
+            >
+              <h3>{leave().title}</h3>
+              <p>{leave().message}</p>
+              <div class="edit-leave-actions">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setPendingEditLeave(null);
+                    container.focus({ preventScroll: true });
+                  }}
+                >
+                  继续编辑
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => {
+                    const proceed = leave().proceed;
+                    discardEditDraftQuiet();
+                    setPendingEditLeave(null);
+                    void proceed();
+                  }}
+                >
+                  {leave().discardLabel}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon="check"
+                  busy={editSaving()}
+                  onClick={() =>
+                    void (async () => {
+                      const proceed = leave().proceed;
+                      const ok = await saveEditDraft();
+                      if (!ok) return;
+                      setPendingEditLeave(null);
+                      await proceed();
+                    })()
+                  }
+                >
+                  {leave().saveLabel}
+                </Button>
+              </div>
+            </div>
+          </div>
         )}
       </Show>
     </div>

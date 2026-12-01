@@ -1,5 +1,6 @@
 import { Show, createEffect, createMemo, createResource, createSignal, onCleanup, onMount } from 'solid-js';
 import { execute, schedulePreview } from './api';
+import Icon from './Icon';
 import ClippingOverlay from './ClippingOverlay';
 import {
   actualPixelZoom,
@@ -304,10 +305,16 @@ export default function ComparePane(props: {
         </Show>
         <span class="compare-pane-marks">
           <Show when={props.asset.flag === 'pick'}>
-            <span class="compare-pane-flag pick">留用</span>
+            <span class="compare-pane-flag pick">
+              <Icon name="flag-check" size={12} />
+              留用
+            </span>
           </Show>
           <Show when={props.asset.flag === 'reject'}>
-            <span class="compare-pane-flag reject">淘汰</span>
+            <span class="compare-pane-flag reject">
+              <Icon name="flag-x" size={12} />
+              淘汰
+            </span>
           </Show>
           <Show when={props.asset.rating > 0}>
             <span class="compare-pane-stars">{'★'.repeat(props.asset.rating)}</span>

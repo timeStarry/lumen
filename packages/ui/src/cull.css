@@ -1,16 +1,16 @@
-/* Culling: immersive bottom bar, optional side panel, queue strip, compare grid and review sheet. */
-.immersive-viewer.culling {
-  --cull-strip-height: 92px;
+/* Culling: immersive bottom bar, optional side panel, universal filmstrip, compare grid and review sheet. */
+.immersive-viewer {
+  --filmstrip-height: 76px;
   --cull-bar-height: 46px;
 }
-.immersive-viewer.culling:has(.cull-strip):not(:has(.cull-bar)) {
-  --viewer-bottom-inset: var(--cull-strip-height);
+.immersive-viewer:has(.filmstrip):not(:has(.cull-bar)) {
+  --viewer-bottom-inset: var(--filmstrip-height);
 }
-.immersive-viewer.culling:has(.cull-bar):not(:has(.cull-strip)) {
+.immersive-viewer:has(.cull-bar):not(:has(.filmstrip)) {
   --viewer-bottom-inset: var(--cull-bar-height);
 }
-.immersive-viewer.culling:has(.cull-bar):has(.cull-strip) {
-  --viewer-bottom-inset: calc(var(--cull-strip-height) + var(--cull-bar-height));
+.immersive-viewer:has(.cull-bar):has(.filmstrip) {
+  --viewer-bottom-inset: calc(var(--filmstrip-height) + var(--cull-bar-height));
 }
 .immersive-viewer.culling.rejected .main-photo {
   opacity: 0.55;
@@ -37,8 +37,8 @@
   color: var(--nl-v-text);
   font-size: var(--nl-t-12);
 }
-.immersive-viewer.culling:has(.cull-strip) .cull-panel.cull-bar {
-  bottom: var(--cull-strip-height);
+.immersive-viewer.culling:has(.filmstrip) .cull-panel.cull-bar {
+  bottom: var(--filmstrip-height);
 }
 .cull-bar-section {
   display: flex;
@@ -177,6 +177,9 @@
   color: var(--nl-star);
 }
 .cull-status-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
   color: var(--nl-v-text-2);
 }
 .cull-status-flag.pick {
@@ -554,8 +557,12 @@
   padding-top: var(--nl-s-3);
 }
 .thumbnail-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   margin-right: var(--nl-s-1);
   font-size: var(--nl-t-12);
+  vertical-align: middle;
 }
 .thumbnail-flag.pick {
   color: var(--nl-pick);

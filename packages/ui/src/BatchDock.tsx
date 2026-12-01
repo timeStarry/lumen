@@ -78,6 +78,7 @@ export default function BatchDock(props: {
           <Button
             size="sm"
             variant="ghost"
+            icon="flag-check"
             class="batch-compact-btn"
             onClick={() => props.onMark({ flag: 'pick' })}
           >
@@ -86,6 +87,7 @@ export default function BatchDock(props: {
           <Button
             size="sm"
             variant="ghost"
+            icon="flag-x"
             class="batch-compact-btn"
             onClick={() => props.onMark({ flag: 'reject' })}
           >
@@ -94,6 +96,7 @@ export default function BatchDock(props: {
           <Button
             size="sm"
             variant="ghost"
+            icon="flag-off"
             class="batch-compact-btn"
             onClick={() => props.onMark({ flag: 'none' })}
           >

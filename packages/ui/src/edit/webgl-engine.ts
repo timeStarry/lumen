@@ -480,15 +480,40 @@ export class EditWebglEngine {
 
   public render(params: RenderParams, displayWidth: number, displayHeight: number): void {
     if (!this.sourceImage) return;
+    const gl = this.gl;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetW = Math.max(1, Math.round(displayWidth * dpr));
-    const targetH = Math.max(1, Math.round(displayHeight * dpr));
+    let targetW = Math.max(1, Math.round(displayWidth * dpr));
+    let targetH = Math.max(1, Math.round(displayHeight * dpr));
+
+    // Clamp backing buffer cleanly below GPU MAX_RENDERBUFFER_SIZE and browser canvas pixel ceiling
+    // while preserving exact aspect ratio, so zooming to 200%–800% never triggers silent buffer clamping
+    // or shifts cursor-anchored coordinates.
+    const glMax = gl
+      ? Math.min(
+          Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || 8192,
+          Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 8192,
+          8192,
+        )
+      : 4096;
+    const maxEdge = Math.min(glMax, Math.max(this.texWidth, this.texHeight, 4096));
+    const longest = Math.max(targetW, targetH);
+    if (longest > maxEdge) {
+      const s = maxEdge / longest;
+      targetW = Math.max(1, Math.round(targetW * s));
+      targetH = Math.max(1, Math.round(targetH * s));
+    }
+    const maxPixels = 36_000_000;
+    if (targetW * targetH > maxPixels) {
+      const s = Math.sqrt(maxPixels / (targetW * targetH));
+      targetW = Math.max(1, Math.round(targetW * s));
+      targetH = Math.max(1, Math.round(targetH * s));
+    }
+
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
     }
 
-    const gl = this.gl;
     if (!gl || !this.program || !this.texture) {
       this.renderCanvas2dFallback(params);
       return;
@@ -498,7 +523,7 @@ export class EditWebglEngine {
     const crop: Crop = r.geometry.crop ?? { x: 0, y: 0, width: 1, height: 1 };
     const wb = computeWbLinearGains(r);
 
-    gl.viewport(0, 0, targetW, targetH);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.useProgram(this.program);
     gl.bindVertexArray(this.vao);
     gl.activeTexture(gl.TEXTURE0);

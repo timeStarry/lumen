@@ -342,6 +342,7 @@ test('aspect-ratio crop presets constrain pixel ratio and swap orientation clean
   // Swapped to 5:4 landscape on 6000x4000 -> pixel width = 5000 (0.8333), pixel height = 4000 (1.0).
 
   await page.keyboard.press('Enter');
+  await page.getByTestId('edit-panel').getByRole('button', { name: '完成' }).click();
   await expect.poll(() => !!assets.get('shot-1')?.crop).toBe(true);
   const saved = assets.get('shot-1')!.crop!;
   const pixelRatio = (saved.width * 6000) / (saved.height * 4000);

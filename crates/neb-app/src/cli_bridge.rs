@@ -1,4 +1,4 @@
-//! Bundled `neb` CLI discovery, safe user-level PATH registration, self-probe,
+//! Bundled `lumen-cli` discovery, safe user-level PATH registration, self-probe,
 //! and embedded Agent `SKILL.md` export for desktop Lumen.
 
 use neb_service::{CommandError, Service};
@@ -39,9 +39,9 @@ pub struct CliProbeResult {
 
 fn cli_binary_name() -> &'static str {
     if cfg!(target_os = "windows") {
-        "neb.exe"
+        "lumen-cli.exe"
     } else {
-        "neb"
+        "lumen-cli"
     }
 }
 
@@ -50,7 +50,7 @@ fn clean_display_path(path: &Path) -> String {
     raw.to_string_lossy().into_owned()
 }
 
-fn find_bundled_neb() -> Option<(PathBuf, PathBuf)> {
+fn find_bundled_cli() -> Option<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
     let candidate = dir.join(cli_binary_name());
@@ -62,11 +62,11 @@ fn find_bundled_neb() -> Option<(PathBuf, PathBuf)> {
 
 fn build_agent_prompt(binary_path: Option<&str>, on_path: bool) -> String {
     let cmd = if on_path {
-        "neb".to_owned()
+        "lumen-cli".to_owned()
     } else if let Some(path) = binary_path {
         format!("\"{path}\"")
     } else {
-        "neb".to_owned()
+        "lumen-cli".to_owned()
     };
     format!(
         "请使用 Lumen 内置的无损修图 CLI（`{cmd}`）协助我管理、选片或无损调色。\n\
@@ -192,7 +192,12 @@ fn write_user_path(next: &str) -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 fn unix_symlink_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin").join("neb"))
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".local")
+            .join("bin")
+            .join("lumen-cli")
+    })
 }
 
 fn check_on_path(bin_dir: &Path) -> bool {
@@ -244,7 +249,7 @@ fn query_cli_version(binary: &Path) -> Option<String> {
 }
 
 fn build_status(data_dir: &Path) -> CliStatus {
-    let found = find_bundled_neb();
+    let found = find_bundled_cli();
     let (bundled, binary_path, bin_dir, on_path, version) = match found {
         Some((bin, dir)) => {
             let bin_str = clean_display_path(&bin);
@@ -262,7 +267,7 @@ fn build_status(data_dir: &Path) -> CliStatus {
         bin_dir,
         on_path,
         version,
-        command_name: "neb",
+        command_name: "lumen-cli",
         data_dir: clean_display_path(data_dir),
         skill_markdown: EMBEDDED_SKILL_MD.to_owned(),
         agent_prompt,
@@ -288,10 +293,10 @@ pub async fn cli_status(service: State<'_, Arc<Service>>) -> Result<CliStatus, C
 pub async fn cli_install_path(service: State<'_, Arc<Service>>) -> Result<CliStatus, CommandError> {
     let data_dir = service.data_dir().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || -> Result<CliStatus, CommandError> {
-        let Some((bin, dir)) = find_bundled_neb() else {
+        let Some((bin, dir)) = find_bundled_cli() else {
             return Err(err(
                 "E_NOT_FOUND",
-                "未在 Lumen 安装目录找到随附的 neb 命令行工具",
+                "未在 Lumen 安装目录找到随附的 lumen-cli 命令行工具",
             ));
         };
         #[cfg(target_os = "windows")]
@@ -332,7 +337,7 @@ pub async fn cli_uninstall_path(
 ) -> Result<CliStatus, CommandError> {
     let data_dir = service.data_dir().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || -> Result<CliStatus, CommandError> {
-        let Some((_bin, dir)) = find_bundled_neb() else {
+        let Some((_bin, dir)) = find_bundled_cli() else {
             return Ok(build_status(&data_dir));
         };
         #[cfg(target_os = "windows")]
@@ -385,10 +390,10 @@ pub async fn cli_export_skill(path: String) -> Result<String, CommandError> {
 pub async fn cli_probe(service: State<'_, Arc<Service>>) -> Result<CliProbeResult, CommandError> {
     let data_dir = service.data_dir().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || -> Result<CliProbeResult, CommandError> {
-        let Some((bin, _)) = find_bundled_neb() else {
+        let Some((bin, _)) = find_bundled_cli() else {
             return Err(err(
                 "E_NOT_FOUND",
-                "未在 Lumen 安装目录找到随附的 neb 命令行工具",
+                "未在 Lumen 安装目录找到随附的 lumen-cli 命令行工具",
             ));
         };
         let started = Instant::now();
@@ -401,7 +406,7 @@ pub async fn cli_probe(service: State<'_, Arc<Service>>) -> Result<CliProbeResul
         }
         let output = cmd
             .output()
-            .map_err(|e| err("E_OPERATION", format!("启动 neb 失败：{e}")))?;
+            .map_err(|e| err("E_OPERATION", format!("启动 lumen-cli 失败：{e}")))?;
         let latency_ms = started.elapsed().as_millis() as u64;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -411,7 +416,7 @@ pub async fn cli_probe(service: State<'_, Arc<Service>>) -> Result<CliProbeResul
                 latency_ms,
                 version: query_cli_version(&bin),
                 summary: if stderr.is_empty() {
-                    "neb 自检返回非零状态".to_owned()
+                    "lumen-cli 自检返回非零状态".to_owned()
                 } else {
                     stderr
                 },
@@ -461,7 +466,7 @@ mod tests {
 
     #[test]
     fn embedded_skill_guide_is_nonempty_and_mentions_self_bootstrap() {
-        assert!(EMBEDDED_SKILL_MD.contains("neb skill"));
+        assert!(EMBEDDED_SKILL_MD.contains("lumen-cli skill"));
         assert!(EMBEDDED_SKILL_MD.contains("edit.batch_undo"));
     }
 }

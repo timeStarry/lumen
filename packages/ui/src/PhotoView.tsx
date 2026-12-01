@@ -322,7 +322,7 @@ export function Thumbnail(props: {
         <Show when={props.tile}>
           <Show when={props.asset.flag === 'pick' || props.asset.flag === 'reject'}>
             <span class={`tile-flag ${props.asset.flag}`} aria-hidden="true">
-              <Icon name={props.asset.flag === 'pick' ? 'check' : 'close'} size={13} />
+              <Icon name={props.asset.flag === 'pick' ? 'flag-check' : 'flag-x'} size={13} />
             </span>
           </Show>
           <span class="tile-meta" aria-hidden="true">
@@ -349,11 +349,13 @@ export function Thumbnail(props: {
           <small>
             <Show when={props.asset.flag === 'pick'}>
               <span class="thumbnail-flag pick" aria-hidden="true">
+                <Icon name="flag-check" size={11} />
                 留用
               </span>
             </Show>
             <Show when={props.asset.flag === 'reject'}>
               <span class="thumbnail-flag reject" aria-hidden="true">
+                <Icon name="flag-x" size={11} />
                 淘汰
               </span>
             </Show>
@@ -363,6 +365,23 @@ export function Thumbnail(props: {
       </Show>
     </button>
   );
+}
+
+export interface PhotoViewportState {
+  zoom: number;
+  fitScale: number;
+  /** Displayed image pixel scale relative to native source (fitScale * zoom). */
+  actualScale: number;
+  /** Normalized visible rectangle [0..1] over the image for the Navigator minimap. */
+  rect: { x: number; y: number; width: number; height: number };
+  /** True when the image overflows the stage and can be panned. */
+  pannable: boolean;
+}
+
+export interface PhotoViewportController {
+  fit: () => void;
+  setActualScale: (scale: number) => void;
+  panToNormalizedCenter: (nx: number, ny: number) => void;
 }
 
 export default function PhotoView(props: {
@@ -397,6 +416,8 @@ export default function PhotoView(props: {
   onFinishStraighten?: () => void;
   onSampleWb?: (temp: number, tint: number) => void;
   onLiveHistogram?: (hist: LiveHistogram | null) => void;
+  onViewportChange?: (state: PhotoViewportState) => void;
+  onRegisterViewportController?: (ctrl: PhotoViewportController) => void;
   onPreviewStateChange?: (state: {
     key: string;
     loading: boolean;
@@ -876,21 +897,42 @@ export default function PhotoView(props: {
       }, 60);
     }
   });
+  function clampPan(nextPan: { x: number; y: number }, forZoom = zoom()) {
+    const stageW = size().width;
+    const stageH = size().height;
+    const imgW = sourceDims().width * fitScale() * forZoom;
+    const imgH = sourceDims().height * fitScale() * forZoom;
+    const marginX = imgW > stageW ? Math.min(36, stageW * 0.06) : 0;
+    const marginY = imgH > stageH ? Math.min(36, stageH * 0.06) : 0;
+    const maxX = Math.max(0, (imgW - stageW) / 2 + marginX);
+    const maxY = Math.max(0, (imgH - stageH) / 2 + marginY);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
+      y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+    };
+  }
   function fit() {
     setZoom(1);
     setPan({ x: 0, y: 0 });
   }
   /** Zooms so the image point under the cursor stays under it. */
   function zoomAt(next: number, clientX?: number, clientY?: number) {
-    const target = Math.min(8 / fitScale(), Math.max(0.2, next));
-    const factor = target / zoom();
+    const minZ = 0.2;
+    const maxZ = 8 / fitScale();
+    const target = Math.min(maxZ, Math.max(minZ, next));
+    const curZoom = zoom();
+    if (Math.abs(target - curZoom) < 1e-6) return;
+    const factor = target / curZoom;
     const rect = stage.getBoundingClientRect();
     const cx = clientX === undefined ? 0 : clientX - (rect.left + rect.width / 2);
     const cy = clientY === undefined ? 0 : clientY - (rect.top + rect.height / 2);
     const current = pan();
     setZoom(target);
-    if (Math.abs(target - 1) < 0.001) return setPan({ x: 0, y: 0 });
-    setPan({ x: cx - (cx - current.x) * factor, y: cy - (cy - current.y) * factor });
+    const nextPan = {
+      x: cx - (cx - current.x) * factor,
+      y: cy - (cy - current.y) * factor,
+    };
+    setPan(clampPan(nextPan, target));
   }
   /** Fit ⇄ 100 %, centred on the cursor when there is one. */
   function toggleActual(clientX?: number, clientY?: number) {
@@ -898,6 +940,50 @@ export default function PhotoView(props: {
     if (Math.abs(zoom() - 1) < 0.001) zoomAt(1 / fitScale(), clientX, clientY);
     else fit();
   }
+  createEffect(() => {
+    const stageW = Math.max(1, size().width);
+    const stageH = Math.max(1, size().height);
+    const imgW = Math.max(1, imageSize().width);
+    const imgH = Math.max(1, imageSize().height);
+    const curPan = pan();
+    const clamped = clampPan(curPan, zoom());
+    if (Math.abs(clamped.x - curPan.x) > 0.5 || Math.abs(clamped.y - curPan.y) > 0.5) {
+      setPan(clamped);
+    }
+    if (props.onViewportChange) {
+      const visW = Math.min(1, stageW / imgW);
+      const visH = Math.min(1, stageH / imgH);
+      const centerX = 0.5 - clamped.x / imgW;
+      const centerY = 0.5 - clamped.y / imgH;
+      const rx = Math.max(0, Math.min(1 - visW, centerX - visW / 2));
+      const ry = Math.max(0, Math.min(1 - visH, centerY - visH / 2));
+      props.onViewportChange({
+        zoom: zoom(),
+        fitScale: fitScale(),
+        actualScale: fitScale() * zoom(),
+        rect: { x: rx, y: ry, width: visW, height: visH },
+        pannable: imgW > stageW + 1 || imgH > stageH + 1,
+      });
+    }
+  });
+  onMount(() => {
+    props.onRegisterViewportController?.({
+      fit,
+      setActualScale: (scale: number) => {
+        if (props.cropMode) return;
+        zoomAt(scale / fitScale());
+      },
+      panToNormalizedCenter: (nx: number, ny: number) => {
+        const imgW = imageSize().width;
+        const imgH = imageSize().height;
+        const targetPan = {
+          x: (0.5 - nx) * imgW,
+          y: (0.5 - ny) * imgH,
+        };
+        setPan(clampPan(targetPan, zoom()));
+      },
+    });
+  });
   const activeVisualAssetId = createMemo(() =>
     holdingDisplayedFrame() ? displayed()?.asset.id : props.asset.id,
   );
@@ -965,7 +1051,13 @@ export default function PhotoView(props: {
           sourceDims().height,
         ),
       );
-    else setPan({ x: drag.px + event.clientX - drag.x, y: drag.py + event.clientY - drag.y });
+    else
+      setPan(
+        clampPan({
+          x: drag.px + event.clientX - drag.x,
+          y: drag.py + event.clientY - drag.y,
+        }),
+      );
   }
   function pointerUp() {
     drag = undefined;
@@ -1182,7 +1274,7 @@ export default function PhotoView(props: {
           <span class="divider" />
           <button
             class="icon-button"
-            onClick={() => setZoom((z) => Math.max(0.2, z / 1.25))}
+            onClick={() => zoomAt(zoom() / 1.25)}
             disabled={props.cropMode}
             aria-label="缩小"
           >
@@ -1191,7 +1283,7 @@ export default function PhotoView(props: {
           <span>{Math.round(fitScale() * zoom() * 100)}%</span>
           <button
             class="icon-button"
-            onClick={() => setZoom((z) => Math.min(8 / fitScale(), z * 1.25))}
+            onClick={() => zoomAt(zoom() * 1.25)}
             disabled={props.cropMode}
             aria-label="放大"
           >
