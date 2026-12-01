@@ -1370,6 +1370,56 @@ pub fn analyze_image_file(
     Ok(pipeline::analyze_rgb_image(&processed, metadata))
 }
 
+/// Decodes a `<= 640px` unedited sRGB proxy from a local image file and runs the unified
+/// Milestone 2 optical diagnostic engine (`OpticalAnalysis`).
+pub fn analyze_optical_file(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+    asset_kind: &str,
+    extension: &str,
+) -> Result<crate::OpticalAnalysis> {
+    let frame = render_frame(path, None, Some(640), true, false)?;
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let mut rgb = frame.image.to_rgb8();
+    if src_gamut != crate::icc::KnownGamut::Srgb {
+        crate::icc::convert_rgb_image(&mut rgb, src_gamut, crate::icc::KnownGamut::Srgb);
+    }
+    Ok(crate::auto_edit::analyze_optical_image(
+        &rgb, metadata, asset_kind, extension,
+    ))
+}
+
+/// Decodes a remote/cached preview JPEG in memory and runs the unified Milestone 2 optical
+/// diagnostic engine (`OpticalAnalysis`) without downloading the original RAW file.
+pub fn analyze_optical_jpeg(
+    jpeg_bytes: &[u8],
+    metadata: &BTreeMap<String, String>,
+    asset_kind: &str,
+    extension: &str,
+) -> Result<crate::OpticalAnalysis> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg_bytes), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG decode failed")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut image =
+        DynamicImage::from_decoder(decoder).context("E_DECODE: Preview JPEG decode failed")?;
+    image = downsample(image, 640);
+    image.apply_orientation(orientation);
+    let src_gamut =
+        crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let mut rgb = image.to_rgb8();
+    if src_gamut != crate::icc::KnownGamut::Srgb {
+        crate::icc::convert_rgb_image(&mut rgb, src_gamut, crate::icc::KnownGamut::Srgb);
+    }
+    Ok(crate::auto_edit::analyze_optical_image(
+        &rgb, metadata, asset_kind, extension,
+    ))
+}
+
 fn video_preview(path: &Path, tier: PreviewTier) -> Result<PreviewImage> {
     let info = crate::video::inspect_path(path)?;
     #[cfg(target_os = "macos")]

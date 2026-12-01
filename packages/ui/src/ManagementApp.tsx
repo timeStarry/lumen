@@ -1151,6 +1151,43 @@ export default function ManagementApp() {
       await loadAssets(false, true);
     }
   }
+  const [batchAutoBusy, setBatchAutoBusy] = createSignal(false);
+  async function batchAutoEdits() {
+    const ids = [...selectedIds()];
+    if (!ids.length || batchAutoBusy()) return;
+    setBatchAutoBusy(true);
+    try {
+      const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
+        'edit.batch_auto',
+        {
+          ids,
+          actions: ['all'],
+          style: 'natural',
+          strength: 80,
+          label: `批量一键优化（${ids.length} 张）`,
+          source: 'auto',
+        },
+      );
+      if (res.batch_id && res.updated > 0) {
+        const batchId = res.batch_id;
+        feedback.history.push({
+          label: `已为 ${res.updated} 张照片完成一键自动优化。`,
+          toast: true,
+          ids,
+          revert: async () => {
+            await execute('edit.batch_undo', { batch_id: batchId });
+            setNotice(`已撤销 ${res.updated} 张照片的批量一键优化。`);
+            await loadAssets(false, true);
+          },
+        });
+      }
+      await loadAssets(false, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBatchAutoBusy(false);
+    }
+  }
   async function batchPasteEdits() {
     const ids = [...selectedIds()];
     if (!ids.length) return;
@@ -3756,6 +3793,8 @@ export default function ManagementApp() {
                     exportBusy={tasks.isRunning('export')}
                     trashBusy={!!busy()}
                     onMark={(mark) => void markSelection(mark)}
+                    autoBusy={batchAutoBusy()}
+                    onAutoEdits={() => void batchAutoEdits()}
                     onPasteEdits={() => void batchPasteEdits()}
                     onResetEdits={() => void batchResetEdits()}
                     onCollect={() => setCollectingIds([...selectedIds()])}

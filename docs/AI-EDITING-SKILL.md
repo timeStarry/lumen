@@ -15,9 +15,19 @@ Never feed 20–60 MB camera RAW/JPEG originals directly to a multimodal model. 
 ## 2. Recommended Multimodal Agent Loop
 
 ### Step A: Single-Call Context Bundle (`neb ai-context`)
-Fetch EXIF metadata, current `EditRecipe`, focus point, quantitative tone/noise metrics, and sRGB proxy JPEG(s) in one command:
+Fetch EXIF metadata, current `EditRecipe`, focus point, quantitative tone/noise metrics (`analysis` + rich `optical`: OKLab percentiles, LSD horizon angle + confidence, FFCC WB estimate, HH1 MAD noise, matched Lensfun profile), and sRGB proxy JPEG(s) in one command:
 ```bash
 neb ai-context --id <asset_id> --profile ai-edit --out-dir ./tmp-ai
+```
+
+### Step A2: Built-in Zero-Bloat Intelligent Auto-Edit (`neb auto` / `edit.batch_auto`)
+Generate or commit Lumen's deterministic optical baseline (LSD auto-level, FFCC auto-WB, OKLab tone/color, MAD auto-denoise, Lensfun optics):
+```bash
+# Dry-run without mutating catalog
+neb auto --id <asset_id> --actions all --style natural --strength 80 --dry-run
+
+# Atomic per-photo batch auto-optimization (undoable via edit.batch_undo)
+neb run edit.batch_auto --json '{"ids":["<id1>","<id2>"],"style":"natural","strength":80,"source":"ai"}'
 ```
 
 ### Step B: Batch Culling via Contact Sheet (`neb contact-sheet`)

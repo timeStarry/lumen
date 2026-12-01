@@ -83,6 +83,23 @@ enum Action {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Run Lumen's built-in intelligent auto-editing engine (auto-level, FFCC WB, OKLab tone, denoise, optics).
+    Auto {
+        #[arg(long)]
+        id: String,
+        /// Comma-separated actions: all, level, wb, tone, color, denoise, optics.
+        #[arg(long, default_value = "all")]
+        actions: String,
+        /// Style preset: natural, vivid, or portrait.
+        #[arg(long, default_value = "natural")]
+        style: String,
+        /// Global auto strength (0..=100).
+        #[arg(long, default_value_t = 80.0)]
+        strength: f64,
+        /// Compute and return recipe/diagnostics without persisting to catalog.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Renders (or reads from cache) one preview tier and writes its JPEG bytes.
@@ -251,6 +268,30 @@ fn run() -> anyhow::Result<()> {
     let (command, params) = match cli.action {
         Action::Run { command, json } => (command, serde_json::from_str::<Value>(&json)?),
         Action::Info => ("system.info".into(), json!({})),
+        Action::Auto {
+            id,
+            actions,
+            style,
+            strength,
+            dry_run,
+        } => {
+            let list: Vec<String> = actions
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (
+                "edit.auto".into(),
+                json!({
+                    "id": id,
+                    "actions": list,
+                    "style": style,
+                    "strength": strength,
+                    "apply": !dry_run,
+                }),
+            )
+        }
         Action::Stdio
         | Action::Preview { .. }
         | Action::ContactSheet { .. }

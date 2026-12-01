@@ -196,6 +196,10 @@ pub fn run_ai_context(
 
     let asset = service.execute("asset.get", json!({"id": id}))?;
     let focus = service.execute("asset.focus", json!({"id": id})).ok();
+    let optical = service
+        .execute("edit.analyze", json!({"id": id}))
+        .ok()
+        .and_then(|v| v.get("optical").cloned());
     let rendered = service.render_ai_proxy(id, profile, sandbox_recipe.as_ref(), compare_before)?;
 
     let main_name = if compare_before {
@@ -236,6 +240,7 @@ pub fn run_ai_context(
         },
         "focus": focus,
         "analysis": rendered.analysis,
+        "optical": optical,
         "proxy": {
             "profile": profile.as_str(),
             "compare_before": compare_before,

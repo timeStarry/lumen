@@ -26,22 +26,31 @@ import {
   EDIT_SECTION_LABELS,
   WB_PRESETS,
   applySections,
+  blendRecipes,
   defaultRecipe,
   extractSections,
   isIdentityRecipe,
   readRecipeClipboard,
   writeRecipeClipboard,
   type AspectPresetKey,
+  type AutoEditResult,
+  type AutoStyle,
   type EditPreset,
   type EditRecipe,
   type EditSection,
   type EditSnapshot,
+  type OpticalAnalysisSummary,
   type WbMode,
 } from './recipe';
 import type { LiveHistogram, ThresholdMode } from './webgl-engine';
 import './EditPanel.css';
 
 const WB_SELECT_OPTIONS = WB_PRESETS.map((p) => ({ value: p.mode, label: p.label }));
+const AUTO_STYLE_OPTIONS: Array<{ value: AutoStyle; label: string }> = [
+  { value: 'natural', label: '自然' },
+  { value: 'vivid', label: '鲜明' },
+  { value: 'portrait', label: '人像' },
+];
 
 function histPath(bins: number[], ceiling: number): string {
   if (!bins.length) return '';
@@ -134,6 +143,18 @@ export default function EditPanel(props: {
   const [detailOpen, setDetailOpen] = createSignal(false);
   const [opticsOpen, setOpticsOpen] = createSignal(false);
 
+  // Milestone 2: Intelligent auto-editing state (60fps strength blending between base & solved target)
+  const [autoBusy, setAutoBusy] = createSignal(false);
+  const [autoStyle, setAutoStyle] = createSignal<AutoStyle>('natural');
+  const [autoStrength, setAutoStrength] = createSignal(80);
+  const [autoBlendState, setAutoBlendState] = createSignal<{
+    assetId: string;
+    actions: string[];
+    base: EditRecipe;
+    target100: EditRecipe;
+  } | null>(null);
+  const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
+
   const [popover, setPopover] = createSignal<'none' | 'presets' | 'snapshots' | 'paste'>('none');
   const [presets, setPresets] = createSignal<EditPreset[]>([]);
   const [snapshots, setSnapshots] = createSignal<EditSnapshot[]>([]);
@@ -216,8 +237,128 @@ export default function EditPanel(props: {
 
   createEffect(() => {
     props.asset.id;
+    setAutoBlendState(null);
+    setOpticalInfo(null);
     if (popover() === 'snapshots') void loadSnapshots();
   });
+
+  async function runAutoActions(
+    actions: string[],
+    opts?: { style?: AutoStyle; forceOptics?: boolean },
+  ) {
+    if (autoBusy()) return;
+    const style = opts?.style ?? autoStyle();
+    const assetId = props.asset.id;
+    // When switching style right after an auto run on the same photo, solve relative to the pre-auto base
+    // so repeated style clicks never compound.
+    const existing = autoBlendState();
+    const baseRecipe =
+      existing && existing.assetId === assetId ? existing.base : props.recipe;
+    setAutoBusy(true);
+    try {
+      const res = await execute<AutoEditResult>('edit.auto', {
+        id: assetId,
+        actions,
+        style,
+        strength: 100,
+        apply: false,
+        force_optics_on_jpeg: Boolean(opts?.forceOptics),
+      });
+      if (props.asset.id !== assetId) return;
+      if (res.optical) setOpticalInfo(res.optical);
+      if (res.applied_actions.length === 0) {
+        const firstReason = Object.values(res.skipped || {})[0];
+        props.onNotify?.(firstReason || '当前画面已平衡，无需自动调整');
+        return;
+      }
+      const effectiveStrength = autoStrength() === 0 ? 80 : autoStrength();
+      if (autoStrength() === 0) setAutoStrength(effectiveStrength);
+      setAutoBlendState({
+        assetId,
+        actions,
+        base: baseRecipe,
+        target100: res.recipe,
+      });
+      const blended = blendRecipes(baseRecipe, res.recipe, effectiveStrength / 100);
+      props.onChangeRecipe(blended);
+      if (res.applied_actions.includes('denoise')) setDetailOpen(true);
+      if (res.applied_actions.includes('optics')) setOpticsOpen(true);
+      const summaryMap: Record<string, string> = {
+        level: '调平',
+        wb: '白平衡',
+        tone: '光影',
+        color: '色彩',
+        denoise: '降噪',
+        optics: '镜头',
+      };
+      const doneLabels = res.applied_actions.map((a) => summaryMap[a] || a).join('、');
+      const skipNote =
+        actions.length === 1 && res.skipped?.[actions[0]] ? `（${res.skipped[actions[0]]}）` : '';
+      props.onNotify?.(`已完成一键${doneLabels}${skipNote}`);
+    } catch {
+      props.onNotify?.('自动分析未完成，请稍后重试');
+    } finally {
+      setAutoBusy(false);
+    }
+  }
+
+  function handleAutoStrengthInput(nextStrength: number) {
+    setAutoStrength(nextStrength);
+    const state = autoBlendState();
+    if (state && state.assetId === props.asset.id) {
+      props.onChangeRecipe(blendRecipes(state.base, state.target100, nextStrength / 100));
+    }
+  }
+
+  function handleAutoStyleChange(nextStyle: AutoStyle) {
+    setAutoStyle(nextStyle);
+    const state = autoBlendState();
+    if (state && state.assetId === props.asset.id) {
+      void runAutoActions(state.actions, { style: nextStyle });
+    }
+  }
+
+  async function autoSingleParam(param: string, label: string) {
+    if (autoBusy()) return;
+    const assetId = props.asset.id;
+    const effectiveStrength = autoStrength() > 0 ? autoStrength() : 80;
+    setAutoBusy(true);
+    try {
+      const res = await execute<AutoEditResult>('edit.auto', {
+        id: assetId,
+        target_param: param,
+        style: autoStyle(),
+        strength: effectiveStrength,
+        apply: false,
+      });
+      if (props.asset.id !== assetId) return;
+      if (res.optical) setOpticalInfo(res.optical);
+      // Merge only the targeted parameter into the current live recipe so unsaved debounced edits are never clobbered.
+      const cur = props.recipe;
+      const solved = res.recipe;
+      let next: EditRecipe = cur;
+      if (
+        param === 'exposure' ||
+        param === 'contrast' ||
+        param === 'highlights' ||
+        param === 'shadows' ||
+        param === 'whites' ||
+        param === 'blacks'
+      ) {
+        next = { ...cur, tone: { ...cur.tone, [param]: solved.tone[param] } };
+      } else if (param === 'vibrance' || param === 'saturation') {
+        next = { ...cur, color: { ...cur.color, [param]: solved.color[param] } };
+      } else {
+        next = solved;
+      }
+      props.onChangeRecipe(next);
+      props.onNotify?.(`已自动优化「${label}」`);
+    } catch {
+      props.onNotify?.(`无法自动计算「${label}」`);
+    } finally {
+      setAutoBusy(false);
+    }
+  }
 
   async function loadPresets() {
     try {
@@ -486,6 +627,90 @@ export default function EditPanel(props: {
         </div>
       </div>
 
+      {/* Intelligent Auto Bar (One-Click Auto + Style + Per-Module + 60fps Strength) */}
+      <div class="edit-auto-bar" role="region" aria-label="一键智能优化" data-testid="edit-auto-bar">
+        <div class="edit-auto-top">
+          <Button
+            size="sm"
+            variant="secondary"
+            class="edit-auto-primary"
+            busy={autoBusy()}
+            onClick={() => void runAutoActions(['all'])}
+          >
+            一键优化
+          </Button>
+          <Segmented
+            size="sm"
+            role="radiogroup"
+            label="自动风格"
+            value={autoStyle()}
+            options={AUTO_STYLE_OPTIONS}
+            onChange={(style) => handleAutoStyleChange(style)}
+          />
+        </div>
+        <div class="edit-auto-chips" role="group" aria-label="单项智能工具">
+          <button
+            type="button"
+            class="edit-seg-btn"
+            disabled={autoBusy()}
+            title="LSD 自动检测地平线与建筑垂直线调平"
+            onClick={() => void runAutoActions(['level'])}
+          >
+            调平
+          </button>
+          <button
+            type="button"
+            class="edit-seg-btn"
+            disabled={autoBusy()}
+            title="FFCC 智能估计光源白平衡"
+            onClick={() => void runAutoActions(['wb'])}
+          >
+            白平衡
+          </button>
+          <button
+            type="button"
+            class="edit-seg-btn"
+            disabled={autoBusy()}
+            title="OKLab 自动光影与色彩均衡"
+            onClick={() => void runAutoActions(['tone', 'color'])}
+          >
+            调色
+          </button>
+          <button
+            type="button"
+            class="edit-seg-btn"
+            disabled={autoBusy()}
+            title="等效 ISO + 小波噪声实测自动降噪"
+            onClick={() => void runAutoActions(['denoise'])}
+          >
+            降噪
+          </button>
+          <button
+            type="button"
+            class="edit-seg-btn"
+            disabled={autoBusy()}
+            title="匹配内置镜头库校正畸变、暗角与色差"
+            onClick={() => void runAutoActions(['optics'], { forceOptics: true })}
+          >
+            镜头
+          </button>
+        </div>
+        <Show when={autoBlendState() && autoBlendState()!.assetId === props.asset.id}>
+          <div class="edit-auto-strength">
+            <ParameterSlider
+              label="自动强度"
+              value={autoStrength()}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={80}
+              format={(v) => `${Math.round(v)}%`}
+              onInput={handleAutoStrengthInput}
+            />
+          </div>
+        </Show>
+      </div>
+
       <div class="edit-panel-scroll">
         {/* Geometry / Crop & Straighten (compact by default; auto-expands when Crop mode starts) */}
         <EditAccordion
@@ -698,6 +923,7 @@ export default function EditPanel(props: {
             step={0.05}
             defaultValue={0}
             format={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} EV`}
+            onShiftDblClick={() => void autoSingleParam('exposure', '曝光')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.tone.exposure = v;
@@ -709,6 +935,7 @@ export default function EditPanel(props: {
             value={props.recipe.tone.contrast}
             min={-100}
             max={100}
+            onShiftDblClick={() => void autoSingleParam('contrast', '对比度')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.tone.contrast = v;
@@ -720,6 +947,7 @@ export default function EditPanel(props: {
             value={props.recipe.tone.highlights}
             min={-100}
             max={100}
+            onShiftDblClick={() => void autoSingleParam('highlights', '高光')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.tone.highlights = v;
@@ -731,6 +959,7 @@ export default function EditPanel(props: {
             value={props.recipe.tone.shadows}
             min={-100}
             max={100}
+            onShiftDblClick={() => void autoSingleParam('shadows', '阴影')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.tone.shadows = v;
@@ -743,6 +972,7 @@ export default function EditPanel(props: {
             min={-100}
             max={100}
             onAltDrag={(active) => props.onThresholdMode(active ? 'whites' : 'none')}
+            onShiftDblClick={() => void autoSingleParam('whites', '白色色阶')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.tone.whites = v;
@@ -755,6 +985,7 @@ export default function EditPanel(props: {
             min={-100}
             max={100}
             onAltDrag={(active) => props.onThresholdMode(active ? 'blacks' : 'none')}
+            onShiftDblClick={() => void autoSingleParam('blacks', '黑色色阶')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.tone.blacks = v;
@@ -780,6 +1011,7 @@ export default function EditPanel(props: {
             value={props.recipe.color.vibrance}
             min={-100}
             max={100}
+            onShiftDblClick={() => void autoSingleParam('vibrance', '自然饱和度')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.color.vibrance = v;
@@ -791,6 +1023,7 @@ export default function EditPanel(props: {
             value={props.recipe.color.saturation}
             min={-100}
             max={100}
+            onShiftDblClick={() => void autoSingleParam('saturation', '饱和度')}
             onInput={(v) =>
               updateRecipe((d) => {
                 d.color.saturation = v;
@@ -883,6 +1116,7 @@ export default function EditPanel(props: {
           title="镜头光学"
           open={opticsOpen()}
           dirty={opticsDirty()}
+          summary={opticalInfo()?.lens_profile?.display_name}
           onToggle={() => setOpticsOpen((v) => !v)}
           onReset={() =>
             updateRecipe((d) => {
@@ -890,6 +1124,13 @@ export default function EditPanel(props: {
             })
           }
         >
+          <Show when={opticalInfo()?.lens_profile}>
+            {(profile) => (
+              <div class="edit-lens-profile-meta">
+                <span>已匹配：{profile().display_name}</span>
+              </div>
+            )}
+          </Show>
           <Checkbox
             checked={props.recipe.optics.enabled}
             onChange={(checked) =>

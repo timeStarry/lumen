@@ -109,6 +109,8 @@ impl Core {
             "edit.set" => self.edit_set(params)?,
             "edit.reset" => self.edit_reset(params)?,
             "edit.analyze" => self.edit_analyze(&id(&params)?)?,
+            "edit.auto" => self.edit_auto(params)?,
+            "edit.batch_auto" => self.edit_batch_auto(params)?,
             "edit.batch_apply" => self.edit_batch_apply(params)?,
             "edit.batch_undo" => self.edit_batch_undo(params)?,
             "edit.batch_list" => self.edit_batch_list(params)?,
@@ -173,10 +175,235 @@ impl Core {
         let effective = asset.effective_edit();
         let analysis =
             crate::imaging::analyze_image_file(&path, effective.as_ref(), &asset.metadata)?;
+        let optical = crate::imaging::analyze_optical_file(
+            &path,
+            &asset.metadata,
+            &asset.kind,
+            &asset.extension,
+        )?;
         Ok(json!({
             "id": asset.id,
             "analysis": analysis,
+            "optical": optical,
         }))
+    }
+
+    fn edit_auto(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct AutoArgs {
+            id: String,
+            #[serde(default)]
+            actions: Vec<String>,
+            #[serde(default)]
+            style: Option<String>,
+            #[serde(default)]
+            strength: Option<f64>,
+            #[serde(default)]
+            target_param: Option<String>,
+            #[serde(default)]
+            apply: Option<bool>,
+            #[serde(default)]
+            force_optics_on_jpeg: Option<bool>,
+        }
+        let args: AutoArgs = parse(params)?;
+        ensure!(!args.id.is_empty(), "E_INVALID: Asset id is required");
+        let current = self.asset(&args.id)?;
+        ensure!(
+            current.kind != "video",
+            "E_UNSUPPORTED: 视频暂不支持一键智能编辑"
+        );
+        let path = self.checked_asset_path(&current)?;
+        let optical = crate::imaging::analyze_optical_file(
+            &path,
+            &current.metadata,
+            &current.kind,
+            &current.extension,
+        )?;
+        let base_recipe = current.effective_edit().unwrap_or_default();
+        let aspect = match (current.width, current.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (w as f64) / (h as f64),
+            _ => (optical.analyzed_width as f64) / (optical.analyzed_height.max(1) as f64),
+        };
+        let options = crate::AutoEditOptions {
+            actions: args.actions,
+            style: crate::AutoStyle::parse(args.style.as_deref()),
+            strength: args.strength.unwrap_or(80.0).clamp(0.0, 100.0),
+            target_param: args.target_param,
+            force_optics_on_jpeg: args.force_optics_on_jpeg.unwrap_or(false),
+        };
+        let report =
+            crate::run_auto_edit(&base_recipe, &optical, &current.metadata, aspect, &options);
+        let should_apply = args.apply.unwrap_or(true);
+        let updated_asset = if should_apply {
+            let (edit_json, crop_json) = serialize_synced_edit(Some(report.recipe.clone()))?;
+            {
+                let mut db = self.db()?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                persist_asset_edit_tx(&tx, &args.id, edit_json.as_deref(), crop_json.as_deref())?;
+                tx.commit()?;
+            }
+            self.previews.remove_prefix(&format!("{}:", args.id));
+            self.sync_xmp_if_enabled(std::slice::from_ref(&args.id));
+            self.asset(&args.id)?
+        } else {
+            current
+        };
+        Ok(json!({
+            "id": args.id,
+            "applied": should_apply,
+            "asset": updated_asset,
+            "recipe": report.recipe,
+            "applied_actions": report.applied_actions,
+            "skipped": report.skipped,
+            "optical": report.analysis,
+        }))
+    }
+
+    /// Commits a per-asset map of computed recipes as one atomic `edit_batches` transaction
+    /// (shared by local `edit.batch_auto` and `neb-service` remote batch auto-editing).
+    pub fn commit_edit_batch_recipes(
+        &self,
+        entries: &[(String, Option<EditRecipe>)],
+        skipped: &[String],
+        label: &str,
+        source: &str,
+    ) -> Result<Value> {
+        validate_source(source)?;
+        let label = label.trim();
+        let label = if label.is_empty() {
+            "批量一键优化"
+        } else {
+            label
+        };
+        ensure!(
+            label.chars().count() <= 120,
+            "E_INVALID: Batch label must be at most 120 characters"
+        );
+        let batch_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let mut items = Vec::with_capacity(entries.len());
+        let mut updated_ids = Vec::with_capacity(entries.len());
+
+        {
+            let mut db = self.db()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (asset_id, next_recipe) in entries {
+                let row: Option<(Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT crop_json, edit_json FROM assets WHERE id=?1",
+                        [asset_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((before_crop_json, before_edit_json)) = row else {
+                    bail!("E_NOT_FOUND: Asset {asset_id} does not exist");
+                };
+                let (after_edit_json, after_crop_json) =
+                    serialize_synced_edit(next_recipe.clone())?;
+                persist_asset_edit_tx(
+                    &tx,
+                    asset_id,
+                    after_edit_json.as_deref(),
+                    after_crop_json.as_deref(),
+                )?;
+                items.push(BatchEditItem {
+                    asset_id: asset_id.clone(),
+                    before_edit_json,
+                    before_crop_json,
+                    after_edit_json,
+                    after_crop_json,
+                });
+                updated_ids.push(asset_id.clone());
+            }
+            if !items.is_empty() {
+                let items_json = serde_json::to_string(&items)?;
+                tx.execute(
+                    "INSERT INTO edit_batches(id, label, source, items_json, undone, created_at)
+                     VALUES(?1, ?2, ?3, ?4, 0, ?5)",
+                    params![batch_id, label, source, items_json, now],
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        for asset_id in &updated_ids {
+            self.previews.remove_prefix(&format!("{asset_id}:"));
+        }
+        if !updated_ids.is_empty() {
+            self.sync_xmp_if_enabled(&updated_ids);
+        }
+        Ok(json!({
+            "batch_id": if updated_ids.is_empty() { Value::Null } else { json!(batch_id) },
+            "updated": updated_ids.len(),
+            "skipped": skipped,
+        }))
+    }
+
+    fn edit_batch_auto(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct BatchAutoArgs {
+            ids: Vec<String>,
+            #[serde(default)]
+            actions: Vec<String>,
+            #[serde(default)]
+            style: Option<String>,
+            #[serde(default)]
+            strength: Option<f64>,
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            source: Option<String>,
+            #[serde(default)]
+            force_optics_on_jpeg: Option<bool>,
+        }
+        let args: BatchAutoArgs = parse(params)?;
+        ensure!(
+            (1..=1000).contains(&args.ids.len()),
+            "E_INVALID: A batch must contain 1 to 1000 assets"
+        );
+        let source = args.source.unwrap_or_else(|| "auto".to_owned());
+        validate_source(&source)?;
+        let label = args.label.unwrap_or_else(|| "批量一键优化".to_owned());
+        let options = crate::AutoEditOptions {
+            actions: args.actions,
+            style: crate::AutoStyle::parse(args.style.as_deref()),
+            strength: args.strength.unwrap_or(80.0).clamp(0.0, 100.0),
+            target_param: None,
+            force_optics_on_jpeg: args.force_optics_on_jpeg.unwrap_or(false),
+        };
+
+        let mut unique_ids = Vec::with_capacity(args.ids.len());
+        for raw_id in &args.ids {
+            if !unique_ids.contains(raw_id) {
+                unique_ids.push(raw_id.clone());
+            }
+        }
+
+        let mut computed = Vec::new();
+        let mut skipped = Vec::new();
+        for asset_id in &unique_ids {
+            let asset = self.asset(asset_id)?;
+            if asset.kind == "video" {
+                skipped.push(asset_id.clone());
+                continue;
+            }
+            let path = self.checked_asset_path(&asset)?;
+            let optical = crate::imaging::analyze_optical_file(
+                &path,
+                &asset.metadata,
+                &asset.kind,
+                &asset.extension,
+            )?;
+            let base = asset.effective_edit().unwrap_or_default();
+            let aspect = match (asset.width, asset.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => (w as f64) / (h as f64),
+                _ => (optical.analyzed_width as f64) / (optical.analyzed_height.max(1) as f64),
+            };
+            let report = crate::run_auto_edit(&base, &optical, &asset.metadata, aspect, &options);
+            computed.push((asset_id.clone(), Some(report.recipe)));
+        }
+
+        self.commit_edit_batch_recipes(&computed, &skipped, &label, &source)
     }
 
     fn edit_set(&self, params: Value) -> Result<Value> {

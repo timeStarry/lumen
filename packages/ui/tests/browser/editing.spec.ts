@@ -158,3 +158,92 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
 
   expect(errors).toEqual([]);
 });
+
+test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength blending, Shift+dblclick, and batch auto with atomic undo', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  await loadTwoSamplePhotos(page);
+  await page.getByRole('button', { name: 'alpha.png，0 星' }).dblclick();
+  const viewer = page.getByRole('dialog', { name: '沉浸影像查看器' });
+  await expect(viewer).toBeVisible();
+
+  await page.keyboard.press('e');
+  const panel = viewer.getByTestId('edit-panel');
+  await expect(panel).toBeVisible();
+
+  // Auto-edit bar exposes primary CTA, 3-way style segmented control, and 5 single-row module chips
+  const autoBar = panel.getByTestId('edit-auto-bar');
+  await expect(autoBar).toBeVisible();
+  await expect(autoBar.getByRole('button', { name: '一键优化' })).toBeVisible();
+  await expect(autoBar.getByRole('radio', { name: '自然' })).toBeChecked();
+  await expect(autoBar.getByRole('radio', { name: '鲜明' })).toBeVisible();
+  await expect(autoBar.getByRole('radio', { name: '人像' })).toBeVisible();
+  for (const label of ['调平', '白平衡', '调色', '降噪', '镜头']) {
+    await expect(autoBar.getByRole('button', { name: label, exact: true })).toBeVisible();
+  }
+  await expect(autoBar.getByLabel('自动强度')).toHaveCount(0);
+
+  // Click "一键优化" -> updates tone/color and reveals contextual Auto Strength slider (default 80%)
+  await autoBar.getByRole('button', { name: '一键优化' }).click();
+  const strengthSlider = autoBar.getByLabel('自动强度');
+  await expect(strengthSlider).toBeVisible();
+  await expect(autoBar).toContainText('80%');
+
+  const contrastSlider = panel.getByLabel('对比度');
+  await expect(contrastSlider).not.toHaveValue('0');
+  const naturalContrast80 = Number(await contrastSlider.inputValue());
+  expect(naturalContrast80).toBeGreaterThan(0);
+
+  // Verify centered viewer alert stays completely clear of the top-left EXIF/timestamp overlay
+  const alertBox = await viewer.locator('.viewer-alert').boundingBox();
+  const tlCorner = viewer.locator('.nl-overlay-corner--tl');
+  if (alertBox && (await tlCorner.isVisible())) {
+    const tlBox = await tlCorner.boundingBox();
+    if (tlBox) {
+      expect(alertBox.x).toBeGreaterThanOrEqual(tlBox.x + tlBox.width - 1);
+    }
+  }
+
+  // Switch style to "鲜明" -> solves cleanly against base without compounding and raises contrast
+  await autoBar.getByRole('radio', { name: '鲜明' }).click();
+  await expect
+    .poll(async () => Number(await contrastSlider.inputValue()))
+    .toBeGreaterThan(naturalContrast80);
+
+  // Drag Auto Strength slider to 0% -> smoothly blends back to identity baseline (Reset All disables cleanly)
+  await strengthSlider.fill('0');
+  await strengthSlider.dispatchEvent('input');
+  await expect(autoBar).toContainText('0%');
+  await expect(contrastSlider).toHaveValue('0');
+  await expect(panel.getByRole('button', { name: '全部复位' })).toBeDisabled();
+
+  // Shift+double-click Contrast slider -> solves only Contrast
+  await contrastSlider.dblclick({ modifiers: ['Shift'] });
+  await expect
+    .poll(async () => Number(await contrastSlider.inputValue()))
+    .toBeGreaterThan(0);
+
+  // Reset alpha.png, return to Grid, select both photos, and run BatchDock "一键优化" + atomic undo
+  await panel.getByRole('button', { name: '全部复位' }).click();
+  await panel.getByRole('button', { name: '关闭编辑面板' }).click();
+  await page.keyboard.press('Escape');
+  await expect(viewer).not.toBeVisible();
+  await expect(page.getByTestId('edited-badge')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'alpha.png，0 星' }).click();
+  await page.keyboard.press('Control+a');
+  const dock = page.getByRole('toolbar', { name: '批量操作' });
+  await expect(dock).toBeVisible();
+  await dock.getByRole('button', { name: '一键优化' }).click();
+
+  await expect(page.getByTestId('edited-badge')).toHaveCount(2);
+  const undoBtn = page.getByRole('button', { name: /撤销/ });
+  await expect(undoBtn).toBeVisible();
+  await undoBtn.click();
+  await expect(page.getByTestId('edited-badge')).toHaveCount(0);
+
+  expect(errors).toEqual([]);
+});

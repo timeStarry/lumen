@@ -84,6 +84,48 @@
   flex: none;
 }
 
+.edit-auto-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-2);
+  padding: var(--nl-s-1) var(--nl-s-4) var(--nl-s-3);
+  border-bottom: 1px solid var(--nl-line);
+  flex: none;
+}
+
+.edit-auto-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-2);
+}
+
+.edit-auto-primary {
+  flex: 1;
+  justify-content: center;
+}
+
+.edit-auto-chips {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--nl-s-1);
+}
+
+.edit-auto-strength {
+  padding-top: var(--nl-s-1);
+}
+
+.edit-lens-profile-meta {
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-2);
+  padding: var(--nl-s-1) var(--nl-s-2);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-raised);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .edit-hist-card {
   position: relative;
   height: 76px;

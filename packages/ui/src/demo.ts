@@ -656,6 +656,178 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       result = { ...asset };
       break;
     }
+    case 'edit.analyze': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_UNSUPPORTED: 视频暂不支持图像诊断分析');
+      const canvas = await canvasFor(asset.id);
+      const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+      let sumL = 0;
+      const total = Math.max(1, canvas.width * canvas.height);
+      for (let i = 0; i < data.length; i += 4) {
+        sumL += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      }
+      const meanLuma = sumL / total;
+      result = {
+        id: asset.id,
+        analysis: { mean_luma: meanLuma },
+        optical: {
+          analyzed_width: canvas.width,
+          analyzed_height: canvas.height,
+          mean_luma: Math.round(meanLuma * 1000) / 1000,
+          is_night_scene: meanLuma < 0.24,
+          skin_ratio: 0,
+          sigma_luma: 0.006,
+          sigma_chroma: 0.003,
+          effective_iso: 200,
+          auto_level: { angle_deg: 0, confidence: 0.2, applied: false, reason: '未检测到清晰水平或垂直参考线' },
+          auto_wb: { temp: 5650, tint: 2, confidence: 0.72, ambient_protected: false },
+          lens_profile: null,
+        },
+      };
+      break;
+    }
+    case 'edit.auto': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_UNSUPPORTED: 视频暂不支持一键智能编辑');
+      const actions = Array.isArray(params.actions) ? (params.actions as string[]) : ['all'];
+      const style = String(params.style || 'natural');
+      const strength = Math.max(0, Math.min(100, Number(params.strength ?? 80))) / 100;
+      const targetParam = typeof params.target_param === 'string' ? params.target_param : null;
+      const shouldApply = params.apply !== false;
+      const canvas = await canvasFor(asset.id);
+      const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+      let sumL = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      const total = Math.max(1, canvas.width * canvas.height);
+      for (let i = 0; i < data.length; i += 4) {
+        sumR += data[i] / 255;
+        sumG += data[i + 1] / 255;
+        sumB += data[i + 2] / 255;
+        sumL += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      }
+      const meanL = sumL / total;
+      const avgR = sumR / total;
+      const avgG = sumG / total;
+      const avgB = sumB / total;
+      const solvedExp = Math.round(Math.max(-1.2, Math.min(1.4, (0.52 - meanL) * 2.2)) * strength * 100) / 100;
+      const solvedContrast = Math.round((style === 'vivid' ? 22 : style === 'portrait' ? 6 : 12) * strength);
+      const solvedVib = Math.round((style === 'vivid' ? 24 : style === 'portrait' ? 8 : 14) * strength);
+      const solvedTemp = Math.round((5500 + (avgB - avgR) * 1400 * strength) / 10) * 10;
+      const solvedTint = Math.round(((avgG - (avgR + avgB) * 0.5) * 80) * strength);
+
+      const next = normalizeRecipe(asset.edit, asset.crop);
+      const appliedActions: string[] = [];
+      const skipped: Record<string, string> = {};
+      if (targetParam) {
+        if (targetParam === 'exposure') next.tone.exposure = solvedExp;
+        else if (targetParam === 'contrast') next.tone.contrast = solvedContrast;
+        else if (targetParam === 'highlights') next.tone.highlights = Math.round(-16 * strength);
+        else if (targetParam === 'shadows') next.tone.shadows = Math.round(18 * strength);
+        else if (targetParam === 'whites') next.tone.whites = Math.round(10 * strength);
+        else if (targetParam === 'blacks') next.tone.blacks = Math.round(-8 * strength);
+        else if (targetParam === 'vibrance') next.color.vibrance = solvedVib;
+        else if (targetParam === 'saturation') next.color.saturation = Math.round(4 * strength);
+        appliedActions.push(`param:${targetParam}`);
+      } else {
+        const hasAll = !actions.length || actions.includes('all');
+        const want = (k: string) => hasAll || actions.includes(k);
+        if (want('wb')) {
+          next.wb.mode = 'custom';
+          next.wb.temp = Math.max(2000, Math.min(15000, solvedTemp));
+          next.wb.tint = Math.max(-150, Math.min(150, solvedTint));
+          appliedActions.push('wb');
+        }
+        if (want('tone')) {
+          next.tone.exposure = solvedExp;
+          next.tone.contrast = solvedContrast;
+          next.tone.highlights = Math.round(-14 * strength);
+          next.tone.shadows = Math.round(16 * strength);
+          appliedActions.push('tone');
+        }
+        if (want('color')) {
+          next.color.vibrance = solvedVib;
+          appliedActions.push('color');
+        }
+        if (want('level')) {
+          skipped.level = '未检测到清晰水平或垂直参考线';
+        }
+        if (want('denoise')) {
+          skipped.denoise = '画面洁净低噪，已保持零降噪以保留细节';
+        }
+        if (want('optics')) {
+          skipped.optics = '未在内置镜头库中匹配到 EXIF 镜头信息';
+        }
+      }
+      if (shouldApply) {
+        asset.edit = serializeRecipeForApi(next);
+        asset.crop = asset.edit?.geometry.crop ?? null;
+        asset.has_edits = Boolean(asset.edit || asset.crop);
+        autoSyncDemoSidecar(asset);
+      }
+      result = {
+        id: asset.id,
+        applied: shouldApply,
+        asset: { ...asset },
+        recipe: next,
+        applied_actions: appliedActions,
+        skipped,
+        optical: {
+          analyzed_width: canvas.width,
+          analyzed_height: canvas.height,
+          mean_luma: Math.round(meanL * 1000) / 1000,
+          is_night_scene: meanL < 0.24,
+          skin_ratio: 0,
+          sigma_luma: 0.006,
+          sigma_chroma: 0.003,
+          effective_iso: 200,
+          auto_level: { angle_deg: 0, confidence: 0.2, applied: false, reason: skipped.level ?? null },
+          auto_wb: { temp: solvedTemp, tint: solvedTint, confidence: 0.72, ambient_protected: false },
+          lens_profile: null,
+        },
+      };
+      break;
+    }
+    case 'edit.batch_auto': {
+      const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
+      const batchId = crypto.randomUUID();
+      const items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }> = [];
+      const skipped: string[] = [];
+      for (const targetId of [...new Set(ids)]) {
+        const target = assets.get(targetId);
+        if (!target) throw new Error(`图片 ${targetId} 不存在。`);
+        if (target.kind === 'video') {
+          skipped.push(targetId);
+          continue;
+        }
+        items.push({
+          id: targetId,
+          beforeEdit: target.edit ? normalizeRecipe(target.edit) : null,
+          beforeCrop: target.crop ? { ...target.crop } : null,
+        });
+        const next = normalizeRecipe(target.edit, target.crop);
+        next.tone.exposure = 0.25;
+        next.tone.contrast = 12;
+        next.color.vibrance = 14;
+        target.edit = serializeRecipeForApi(next);
+        target.crop = target.edit?.geometry.crop ?? null;
+        target.has_edits = Boolean(target.edit || target.crop);
+        autoSyncDemoSidecar(target);
+      }
+      if (items.length) {
+        demoBatches.set(batchId, {
+          id: batchId,
+          label: String(params.label || '批量一键优化'),
+          source: (params.source as 'user' | 'auto' | 'ai') || 'auto',
+          undone: false,
+          created_at: new Date().toISOString(),
+          items,
+        });
+      }
+      result = { batch_id: items.length ? batchId : null, updated: items.length, skipped };
+      break;
+    }
     case 'edit.batch_apply': {
       const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
       const secs = Array.isArray(params.sections) ? (params.sections as EditSection[]) : [];

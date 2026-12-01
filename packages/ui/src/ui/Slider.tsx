@@ -39,8 +39,18 @@ export function ParameterSlider(props: {
   trackTone?: 'neutral' | 'wb-temp' | 'wb-tint';
   onInput: (value: number) => void;
   onAltDrag?: (active: boolean) => void;
+  onShiftDblClick?: () => void;
 }) {
   const def = () => props.defaultValue ?? 0;
+  const handleDblClick = (event: MouseEvent) => {
+    if (event.shiftKey && props.onShiftDblClick) {
+      event.preventDefault();
+      props.onShiftDblClick();
+      return;
+    }
+    props.onInput(def());
+  };
+  const dblTitle = () => (props.onShiftDblClick ? '双击复位 · Shift+双击自动' : '双击复位');
   const formatted = () =>
     props.format
       ? props.format(props.value)
@@ -69,16 +79,16 @@ export function ParameterSlider(props: {
         <span
           class="nl-param-slider-label"
           classList={{ 'is-dirty': isDirty() }}
-          title="双击复位"
-          onDblClick={() => props.onInput(def())}
+          title={dblTitle()}
+          onDblClick={handleDblClick}
         >
           {props.label}
         </span>
         <span
           class="nl-param-slider-val"
           classList={{ 'is-dirty': isDirty() }}
-          title="双击复位"
-          onDblClick={() => props.onInput(def())}
+          title={dblTitle()}
+          onDblClick={handleDblClick}
         >
           {formatted()}
         </span>
@@ -112,7 +122,7 @@ export function ParameterSlider(props: {
           onPointerUp={() => props.onAltDrag?.(false)}
           onPointerCancel={() => props.onAltDrag?.(false)}
           onBlur={() => props.onAltDrag?.(false)}
-          onDblClick={() => props.onInput(def())}
+          onDblClick={handleDblClick}
           onInput={(e) => props.onInput(Number(e.currentTarget.value))}
         />
       </div>

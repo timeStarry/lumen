@@ -508,7 +508,7 @@ impl Service {
             ))
             || matches!(
                 command,
-                "edit.get" | "edit.set" | "edit.reset" | "edit.analyze"
+                "edit.get" | "edit.set" | "edit.reset" | "edit.analyze" | "edit.auto"
             )
         {
             let asset = self
@@ -1584,6 +1584,210 @@ impl Service {
                 .unwrap_or_default();
             let value = self.core.dispatch(command, params)?;
             self.enqueue_remote_xmp_if_enabled(&ids, command == "asset.keywords.set");
+            return Ok(value);
+        }
+        if command == "edit.analyze" {
+            let asset_id = string(&params, "id")?.to_owned();
+            let asset = self.core.asset(&asset_id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持图像诊断分析"
+            );
+            if asset.source_key.is_none() {
+                return self.core.dispatch(command, params);
+            }
+            let base_img =
+                self.render_preview_with_mode(&asset, PreviewTier::T1024, true, false)?;
+            let optical = neb_core::analyze_optical_jpeg(
+                &base_img.jpeg,
+                &asset.metadata,
+                &asset.kind,
+                &asset.extension,
+            )?;
+            let proxy = neb_core::render_ai_proxy_from_jpeg(
+                &base_img.jpeg,
+                asset.effective_edit().as_ref(),
+                None,
+                neb_core::AiProxyProfile::AiTriage,
+                false,
+                &asset.metadata,
+                None,
+            )?;
+            return Ok(json!({
+                "id": asset.id,
+                "analysis": proxy.analysis,
+                "optical": optical,
+            }));
+        }
+        if command == "edit.auto" {
+            let asset_id = string(&params, "id")?.to_owned();
+            let asset = self.core.asset(&asset_id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持一键智能编辑"
+            );
+            let should_apply = params.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            let mut result = if asset.source_key.is_none() {
+                self.core.dispatch(command, params)?
+            } else {
+                let actions: Vec<String> = params
+                    .get("actions")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let options = neb_core::AutoEditOptions {
+                    actions,
+                    style: neb_core::AutoStyle::parse(params.get("style").and_then(Value::as_str)),
+                    strength: params
+                        .get("strength")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(80.0)
+                        .clamp(0.0, 100.0),
+                    target_param: params
+                        .get("target_param")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    force_optics_on_jpeg: params
+                        .get("force_optics_on_jpeg")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let base_img =
+                    self.render_preview_with_mode(&asset, PreviewTier::T1024, true, false)?;
+                let optical = neb_core::analyze_optical_jpeg(
+                    &base_img.jpeg,
+                    &asset.metadata,
+                    &asset.kind,
+                    &asset.extension,
+                )?;
+                let base_recipe = asset.effective_edit().unwrap_or_default();
+                let aspect = match (asset.width, asset.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => (w as f64) / (h as f64),
+                    _ => (optical.analyzed_width as f64) / (optical.analyzed_height.max(1) as f64),
+                };
+                let report = neb_core::run_auto_edit(
+                    &base_recipe,
+                    &optical,
+                    &asset.metadata,
+                    aspect,
+                    &options,
+                );
+                if should_apply {
+                    self.core
+                        .dispatch("edit.set", json!({"id": asset_id, "recipe": report.recipe}))?;
+                }
+                json!({
+                    "id": asset_id,
+                    "applied": should_apply,
+                    "recipe": report.recipe,
+                    "applied_actions": report.applied_actions,
+                    "skipped": report.skipped,
+                    "optical": report.analysis,
+                })
+            };
+            if should_apply {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+                self.enqueue_remote_xmp_if_enabled(std::slice::from_ref(&asset_id), false);
+            }
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "asset".to_owned(),
+                    self.asset_value(&self.core.asset(&asset_id)?)?,
+                );
+            }
+            return Ok(result);
+        }
+        if command == "edit.batch_auto" {
+            let ids: Vec<String> = params
+                .get("ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            ensure!(
+                (1..=1000).contains(&ids.len()),
+                "E_INVALID: A batch must contain 1 to 1000 assets"
+            );
+            let mut unique_ids = Vec::with_capacity(ids.len());
+            for raw_id in &ids {
+                if !unique_ids.contains(raw_id) {
+                    unique_ids.push(raw_id.clone());
+                }
+            }
+            let actions: Vec<String> = params
+                .get("actions")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let options = neb_core::AutoEditOptions {
+                actions,
+                style: neb_core::AutoStyle::parse(params.get("style").and_then(Value::as_str)),
+                strength: params
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(80.0)
+                    .clamp(0.0, 100.0),
+                target_param: None,
+                force_optics_on_jpeg: params
+                    .get("force_optics_on_jpeg")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("批量一键优化");
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+
+            let mut computed = Vec::new();
+            let mut skipped = Vec::new();
+            for asset_id in &unique_ids {
+                let asset = self.core.asset(asset_id)?;
+                if asset.kind == "video" {
+                    skipped.push(asset_id.clone());
+                    continue;
+                }
+                let optical = if asset.source_key.is_none() {
+                    let path = self.core.local_original_path(asset_id)?;
+                    neb_core::analyze_optical_file(
+                        &path,
+                        &asset.metadata,
+                        &asset.kind,
+                        &asset.extension,
+                    )?
+                } else {
+                    let base_img =
+                        self.render_preview_with_mode(&asset, PreviewTier::T1024, true, false)?;
+                    neb_core::analyze_optical_jpeg(
+                        &base_img.jpeg,
+                        &asset.metadata,
+                        &asset.kind,
+                        &asset.extension,
+                    )?
+                };
+                let base_recipe = asset.effective_edit().unwrap_or_default();
+                let aspect = match (asset.width, asset.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => (w as f64) / (h as f64),
+                    _ => (optical.analyzed_width as f64) / (optical.analyzed_height.max(1) as f64),
+                };
+                let report = neb_core::run_auto_edit(
+                    &base_recipe,
+                    &optical,
+                    &asset.metadata,
+                    aspect,
+                    &options,
+                );
+                computed.push((asset_id.clone(), Some(report.recipe)));
+            }
+            let value = self
+                .core
+                .commit_edit_batch_recipes(&computed, &skipped, label, source)?;
+            for (asset_id, _) in &computed {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+            }
+            let updated_ids: Vec<String> = computed.into_iter().map(|(id, _)| id).collect();
+            self.enqueue_remote_xmp_if_enabled(&updated_ids, false);
             return Ok(value);
         }
         if matches!(command, "edit.set" | "edit.reset") {

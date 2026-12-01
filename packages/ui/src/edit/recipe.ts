@@ -405,3 +405,101 @@ function clampNum(value: unknown, min: number, max: number, fallback: number): n
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
 }
+
+export type AutoStyle = 'natural' | 'vivid' | 'portrait';
+
+export interface LensProfileMatch {
+  profile_id: string;
+  display_name: string;
+  source: string;
+  focal_mm?: number | null;
+  distortion_k1: number;
+  vignetting_k: number;
+  tca_recommended: boolean;
+  auto_apply_recommended: boolean;
+  skip_reason?: string | null;
+}
+
+export interface OpticalAnalysisSummary {
+  analyzed_width: number;
+  analyzed_height: number;
+  mean_luma: number;
+  is_night_scene: boolean;
+  skin_ratio: number;
+  sigma_luma: number;
+  sigma_chroma: number;
+  effective_iso: number;
+  auto_level: {
+    angle_deg: number;
+    confidence: number;
+    applied: boolean;
+    reason?: string | null;
+  };
+  auto_wb: {
+    temp: number;
+    tint: number;
+    confidence: number;
+    ambient_protected: boolean;
+  };
+  lens_profile?: LensProfileMatch | null;
+}
+
+export interface AutoEditResult {
+  id: string;
+  applied: boolean;
+  recipe: EditRecipe;
+  applied_actions: string[];
+  skipped: Record<string, string>;
+  optical?: OpticalAnalysisSummary | null;
+}
+
+/** Smoothly blends between `base` and `target` recipes for 60fps Auto Strength scaling (`factor` in `0..1`). */
+export function blendRecipes(base: EditRecipe, target: EditRecipe, factor: number): EditRecipe {
+  const t = Math.max(0, Math.min(1, factor));
+  const lerp = (a: number, b: number) => a + (b - a) * t;
+  const angle = Math.round(lerp(base.geometry.angle, target.geometry.angle) * 10) / 10;
+  const crop = t >= 0.05 ? target.geometry.crop : base.geometry.crop;
+  const temp = Math.round(lerp(base.wb.temp, target.wb.temp) / 10) * 10;
+  const tint = Math.round(lerp(base.wb.tint, target.wb.tint));
+  return normalizeRecipe({
+    version: 1,
+    geometry: {
+      ...base.geometry,
+      ...target.geometry,
+      angle,
+      crop: crop ? { ...crop } : null,
+    },
+    optics: {
+      ...target.optics,
+      enabled: t >= 0.05 ? target.optics.enabled : base.optics.enabled,
+      distortion: Math.round(lerp(base.optics.distortion, target.optics.distortion) * 10) / 10,
+      vignetting: Math.round(lerp(base.optics.vignetting, target.optics.vignetting) * 10) / 10,
+      tca_enabled: t >= 0.25 ? target.optics.tca_enabled : base.optics.tca_enabled,
+    },
+    wb: {
+      mode: Math.abs(temp - 5500) < 15 && Math.abs(tint) < 1 ? 'as_shot' : 'custom',
+      temp,
+      tint,
+    },
+    tone: {
+      exposure: Math.round(lerp(base.tone.exposure, target.tone.exposure) * 100) / 100,
+      contrast: Math.round(lerp(base.tone.contrast, target.tone.contrast)),
+      highlights: Math.round(lerp(base.tone.highlights, target.tone.highlights)),
+      shadows: Math.round(lerp(base.tone.shadows, target.tone.shadows)),
+      whites: Math.round(lerp(base.tone.whites, target.tone.whites)),
+      blacks: Math.round(lerp(base.tone.blacks, target.tone.blacks)),
+    },
+    color: {
+      vibrance: Math.round(lerp(base.color.vibrance, target.color.vibrance)),
+      saturation: Math.round(lerp(base.color.saturation, target.color.saturation)),
+    },
+    detail: {
+      denoise_mode: target.detail.denoise_mode,
+      chroma: Math.round(lerp(base.detail.chroma, target.detail.chroma)),
+      luma: Math.round(lerp(base.detail.luma, target.detail.luma)),
+      detail: Math.round(lerp(base.detail.detail, target.detail.detail)),
+      sharpness: Math.round(lerp(base.detail.sharpness, target.detail.sharpness)),
+      sharpness_mask: Math.round(lerp(base.detail.sharpness_mask, target.detail.sharpness_mask)),
+    },
+  });
+}

@@ -3,6 +3,7 @@
 //! Originals are read-only. Editing stores normalized recipes in SQLite; only
 //! explicit exports create a new file. A catalog remains usable offline.
 
+pub mod auto_edit;
 pub mod cache;
 pub mod capture_time;
 mod catalog;
@@ -27,6 +28,11 @@ mod remote_exif;
 pub mod video;
 pub mod xmp;
 
+pub use auto_edit::{
+    analyze_optical_image, match_lens_profile, run_auto_edit, AutoEditOptions, AutoEditReport,
+    AutoLevelEstimate, AutoStyle, AutoWbEstimate, LensProfileMatch, OklabPercentiles,
+    OpticalAnalysis,
+};
 pub use cache::{CacheLease, CacheManager, Reservation};
 pub use catalog::{compute_xmp_update, Core, PendingXmpUpdate};
 pub use edit::{
@@ -36,11 +42,12 @@ pub use edit::{
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};
 pub use imaging::{
-    analyze_image_file, apply_edit_to_preview_jpeg, downsample_preview, encode_srgb_jpeg,
-    export_original_file, export_original_from_reader, export_with_edit, fallback_video_slate,
-    histogram_from_jpeg, preview_with_edit, remote_preview, remote_preview_bundle, render_ai_proxy,
-    render_ai_proxy_from_jpeg, render_contact_sheet_from_jpegs, render_edited_rgb_from_jpeg,
-    stream_preview_from_bytes, AiProxyRender, ExportColorSpace, ExportOptions,
+    analyze_image_file, analyze_optical_file, analyze_optical_jpeg, apply_edit_to_preview_jpeg,
+    downsample_preview, encode_srgb_jpeg, export_original_file, export_original_from_reader,
+    export_with_edit, fallback_video_slate, histogram_from_jpeg, preview_with_edit, remote_preview,
+    remote_preview_bundle, render_ai_proxy, render_ai_proxy_from_jpeg,
+    render_contact_sheet_from_jpegs, render_edited_rgb_from_jpeg, stream_preview_from_bytes,
+    AiProxyRender, ExportColorSpace, ExportOptions,
 };
 pub use ingest_records::{Card, CardIdentity, ImportBatch, ImportPreset};
 pub use model::{

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applySections,
+  blendRecipes,
   defaultRecipe,
   extractSections,
   hasNonCropEdits,
@@ -57,5 +58,43 @@ describe('EditRecipe helpers', () => {
     const [r, g, b] = computeWbLinearGains(warmRecipe);
     expect(r).toBeGreaterThan(g);
     expect(g).toBeGreaterThan(b);
+  });
+
+  it('smoothly blends base and target recipes for the Auto Strength slider (0% / 50% / 100%)', () => {
+    const base = defaultRecipe();
+    const target = normalizeRecipe({
+      wb: { mode: 'custom', temp: 6500, tint: 10 },
+      tone: { exposure: 1.0, contrast: 20, highlights: -30, shadows: 40, whites: 10, blacks: -10 },
+      color: { vibrance: 24, saturation: 6 },
+      detail: { denoise_mode: 'fast', luma: 30, chroma: 20, detail: 50, sharpness: 15, sharpness_mask: 0 },
+      geometry: { crop: null, angle: -2.0, rotate_90: 0, flip_h: false, flip_v: false },
+      optics: { enabled: true, profile_mode: 'auto', tca_enabled: true, distortion: 100, vignetting: 80 },
+    });
+
+    const at0 = blendRecipes(base, target, 0);
+    expect(at0.wb.mode).toBe('as_shot');
+    expect(at0.tone.exposure).toBe(0);
+    expect(at0.tone.contrast).toBe(0);
+    expect(at0.optics.enabled).toBe(false);
+    expect(at0.geometry.angle).toBe(0);
+
+    const at50 = blendRecipes(base, target, 0.5);
+    expect(at50.wb.mode).toBe('custom');
+    expect(at50.wb.temp).toBe(6000);
+    expect(at50.wb.tint).toBe(5);
+    expect(at50.tone.exposure).toBeCloseTo(0.5, 2);
+    expect(at50.tone.contrast).toBe(10);
+    expect(at50.tone.shadows).toBe(20);
+    expect(at50.color.vibrance).toBe(12);
+    expect(at50.detail.luma).toBe(15);
+    expect(at50.geometry.angle).toBeCloseTo(-1.0, 2);
+    expect(at50.optics.enabled).toBe(true);
+    expect(at50.optics.distortion).toBe(50);
+
+    const at100 = blendRecipes(base, target, 1);
+    expect(at100.wb.temp).toBe(6500);
+    expect(at100.tone.exposure).toBeCloseTo(1.0, 2);
+    expect(at100.tone.contrast).toBe(20);
+    expect(at100.optics.vignetting).toBe(80);
   });
 });

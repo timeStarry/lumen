@@ -17,7 +17,9 @@ export default function BatchDock(props: {
   canTrash: boolean;
   exportBusy?: boolean;
   trashBusy?: boolean;
+  autoBusy?: boolean;
   onMark: (mark: { rating?: number; flag?: Flag; color_label?: ColorLabel }) => void;
+  onAutoEdits?: () => void;
   onPasteEdits?: () => void;
   onResetEdits?: () => void;
   onCollect?: () => void;
@@ -123,9 +125,20 @@ export default function BatchDock(props: {
             无色
           </Button>
         </span>
-        <Show when={props.onPasteEdits || props.onResetEdits}>
+        <Show when={props.onAutoEdits || props.onPasteEdits || props.onResetEdits}>
           <span class="batch-dock-sep" aria-hidden="true" />
           <span class="library-batch-group" role="group" aria-label="批量编辑">
+            <Show when={props.onAutoEdits}>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="batch-compact-btn"
+                busy={props.autoBusy}
+                onClick={() => props.onAutoEdits!()}
+              >
+                一键优化
+              </Button>
+            </Show>
             <Show when={props.onPasteEdits}>
               <Button
                 size="sm"
