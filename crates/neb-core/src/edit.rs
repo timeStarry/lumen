@@ -831,41 +831,56 @@ pub fn constrain_rotated_crop(crop: Crop, angle_deg: f64, image_aspect: f64) -> 
     let half_w = (crop.width * 0.5) * aspect;
     let half_h = crop.height * 0.5;
 
-    // The inverse straighten transform rotates every crop point around the image center (0, 0)
-    // by `rad_signed = -angle_deg`. Rotating the crop center `(cx_crop, cy_crop)` into source space
-    // yields `(rcx, rcy)`; all 4 corners stay strictly inside the source frame iff
-    // `|rcx| + dx <= max_cx` and `|rcy| + dy <= max_cy`.
-    let mut rcx = cx_crop * cos_s - cy_crop * sin_s;
-    let mut rcy = cx_crop * sin_s + cy_crop * cos_s;
-
     let dx = half_w * cos_a + half_h * sin_a;
     let dy = half_w * sin_a + half_h * cos_a;
 
-    // First try shifting center inward in source space if the box already fits at full size.
-    let avail_x = max_cx - dx;
-    let avail_y = max_cy - dy;
-    let scale = if avail_x >= 0.0 && avail_y >= 0.0 {
-        rcx = rcx.clamp(-avail_x, avail_x);
-        rcy = rcy.clamp(-avail_y, avail_y);
+    // First shrink uniformly if the rotated box exceeds the source frame at center (0, 0).
+    let scale = if max_cx >= dx && max_cy >= dy {
         1.0
     } else {
-        // Uniformly shrink the crop box around a clamped center so aspect ratio is preserved.
-        let s = (max_cx / dx.max(1e-9)).min(max_cy / dy.max(1e-9)).min(1.0);
-        let new_dx = dx * s;
-        let new_dy = dy * s;
-        let lim_x = (max_cx - new_dx).max(0.0);
-        let lim_y = (max_cy - new_dy).max(0.0);
-        rcx = rcx.clamp(-lim_x, lim_x);
-        rcy = rcy.clamp(-lim_y, lim_y);
-        s
+        (max_cx / dx.max(1e-9)).min(max_cy / dy.max(1e-9)).min(1.0)
     };
 
-    // Rotate the clamped source center back by `+angle_deg` into crop space.
-    let cx = rcx * cos_s + rcy * sin_s;
-    let cy = -rcx * sin_s + rcy * cos_s;
+    let hw = half_w * scale;
+    let hh = half_h * scale;
+    let lim_src_x = (max_cx - dx * scale).max(0.0);
+    let lim_src_y = (max_cy - dy * scale).max(0.0);
+    let lim_crop_x = (max_cx - hw).max(0.0);
+    let lim_crop_y = (max_cy - hh).max(0.0);
 
-    let out_w = ((half_w * 2.0 * scale) / aspect).clamp(0.005, 1.0);
-    let out_h = (half_h * 2.0 * scale).clamp(0.005, 1.0);
+    // Jointly project the crop center into the intersection of TWO origin-containing convex boxes:
+    //   1) Source rotated frame box: |R(-angle) * c| <= (lim_src_x, lim_src_y)
+    //   2) Normalized crop frame box: |c| <= (lim_crop_x, lim_crop_y)
+    // Alternating projection converges rapidly while staying close to the user's dragged center,
+    // and a final exact ray-scale toward (0, 0) guarantees zero violation of either constraint.
+    let mut cx = cx_crop;
+    let mut cy = cy_crop;
+    for _ in 0..8 {
+        let rcx = (cx * cos_s - cy * sin_s).clamp(-lim_src_x, lim_src_x);
+        let rcy = (cx * sin_s + cy * cos_s).clamp(-lim_src_y, lim_src_y);
+        cx = (rcx * cos_s + rcy * sin_s).clamp(-lim_crop_x, lim_crop_x);
+        cy = (-rcx * sin_s + rcy * cos_s).clamp(-lim_crop_y, lim_crop_y);
+    }
+    let rcx_f = cx * cos_s - cy * sin_s;
+    let rcy_f = cx * sin_s + cy * cos_s;
+    let mut t = 1.0_f64;
+    if rcx_f.abs() > lim_src_x {
+        t = t.min(lim_src_x / rcx_f.abs());
+    }
+    if rcy_f.abs() > lim_src_y {
+        t = t.min(lim_src_y / rcy_f.abs());
+    }
+    if cx.abs() > lim_crop_x {
+        t = t.min(lim_crop_x / cx.abs());
+    }
+    if cy.abs() > lim_crop_y {
+        t = t.min(lim_crop_y / cy.abs());
+    }
+    cx *= t;
+    cy *= t;
+
+    let out_w = ((hw * 2.0) / aspect).clamp(0.005, 1.0);
+    let out_h = (hh * 2.0).clamp(0.005, 1.0);
     let out_x = ((cx / aspect) + 0.5 - out_w * 0.5).clamp(0.0, 1.0 - out_w);
     let out_y = (cy + 0.5 - out_h * 0.5).clamp(0.0, 1.0 - out_h);
     Crop {
@@ -949,39 +964,46 @@ mod tests {
             width: 1.0,
             height: 1.0,
         };
-        let aspect = 1.5; // 3:2 photo
-        for angle in [-15.0_f64, -5.0, 2.5, 10.0, 30.0] {
-            for base in [
-                full,
-                Crop {
-                    x: 0.45,
-                    y: 0.4,
-                    width: 0.5,
-                    height: 0.5,
-                },
-                Crop {
-                    x: 0.02,
-                    y: 0.02,
-                    width: 0.6,
-                    height: 0.6,
-                },
-            ] {
-                let constrained = constrain_rotated_crop(base, angle, aspect);
-                constrained.validate().unwrap();
-                let rad = (-angle).to_radians();
-                let cx = (constrained.x + constrained.width * 0.5 - 0.5) * aspect;
-                let cy = constrained.y + constrained.height * 0.5 - 0.5;
-                let hw = constrained.width * 0.5 * aspect;
-                let hh = constrained.height * 0.5;
-                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                    let px = cx + sx * hw;
-                    let py = cy + sy * hh;
-                    let rx = px * rad.cos() - py * rad.sin();
-                    let ry = px * rad.sin() + py * rad.cos();
-                    assert!(
-                        rx.abs() <= aspect * 0.5 + 1e-6 && ry.abs() <= 0.5 + 1e-6,
-                        "corner ({rx}, {ry}) escaped bounds at angle {angle} for base {base:?}"
-                    );
+        for aspect in [1.5_f64, 3.0, 0.5] {
+            for angle in [-30.0_f64, -15.0, -5.0, 2.5, 10.0, 20.0, 30.0] {
+                for base in [
+                    full,
+                    Crop {
+                        x: 0.80,
+                        y: 0.05,
+                        width: 0.15,
+                        height: 0.85,
+                    },
+                    Crop {
+                        x: 0.45,
+                        y: 0.4,
+                        width: 0.5,
+                        height: 0.5,
+                    },
+                    Crop {
+                        x: 0.02,
+                        y: 0.02,
+                        width: 0.6,
+                        height: 0.6,
+                    },
+                ] {
+                    let constrained = constrain_rotated_crop(base, angle, aspect);
+                    constrained.validate().unwrap();
+                    let rad = (-angle).to_radians();
+                    let cx = (constrained.x + constrained.width * 0.5 - 0.5) * aspect;
+                    let cy = constrained.y + constrained.height * 0.5 - 0.5;
+                    let hw = constrained.width * 0.5 * aspect;
+                    let hh = constrained.height * 0.5;
+                    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                        let px = cx + sx * hw;
+                        let py = cy + sy * hh;
+                        let rx = px * rad.cos() - py * rad.sin();
+                        let ry = px * rad.sin() + py * rad.cos();
+                        assert!(
+                            rx.abs() <= aspect * 0.5 + 1e-6 && ry.abs() <= 0.5 + 1e-6,
+                            "corner ({rx}, {ry}) escaped bounds at aspect {aspect} angle {angle} for base {base:?}"
+                        );
+                    }
                 }
             }
         }

@@ -230,12 +230,18 @@ export default function Viewer(props: {
   let lastEditBurstAt = 0;
   let lastEditBurstKey = '';
   const [editSaving, setEditSaving] = createSignal(false);
+  const [editSaveError, setEditSaveError] = createSignal('');
   const [autoTriggerSeq, setAutoTriggerSeq] = createSignal(0);
   let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSaveSnapshot: { assetId: string; recipe: EditRecipe } | null = null;
   let activeSavePromise: Promise<boolean> | null = null;
+  let pendingStartCropForId: string | null = null;
   onCleanup(() => {
     clearTimeout(autoSaveTimer);
+    autoSaveTimer = undefined;
+    if (pendingSaveSnapshot) {
+      void flushEditSave();
+    }
   });
   const [variantToSlot, setVariantToSlot] = createSignal<Record<string, string>>({});
   let explicitVariantChoice: { slotId: string; variantId: string } | null = null;
@@ -593,7 +599,8 @@ export default function Viewer(props: {
     setPreviewFailed(false);
     setError('');
     setNotice('');
-    setCropMode(false);
+    const preserveStartCrop = pendingStartCropForId === nextId;
+    setCropMode(preserveStartCrop);
     setStraightenActive(false);
     setEyedropperActive(false);
     setShowBefore(false);
@@ -601,6 +608,7 @@ export default function Viewer(props: {
     setLiveHistogram(null);
     setCropPreset('free');
     setCropSwapped(false);
+    setEditSaveError('');
 
     const browser = folder();
     const known = !FolderBrowser.isPlaceholder(nextId) ? items()[nextId] : undefined;
@@ -612,7 +620,9 @@ export default function Viewer(props: {
       const rev = revisions.get(nextId) ?? immediate.preview_revision;
       setAsset({ ...immediate, ...(rev !== undefined ? { preview_revision: rev } : {}) });
       setCrop({ ...(immediate.crop || fullCrop) });
-      setEditRecipe(normalizeRecipe(immediate.edit, immediate.crop));
+      const immediateNorm = normalizeRecipe(immediate.edit, immediate.crop);
+      setEditRecipe(immediateNorm);
+      setEditSessionBaseline(immediateNorm);
       setLoading(false);
     } else {
       setLoading(true);
@@ -655,6 +665,9 @@ export default function Viewer(props: {
         ) {
           const rawVariant = next.variants.find((v) => v.kind === 'raw' && v.id !== next.id);
           if (rawVariant) {
+            if (pendingStartCropForId === next.id) {
+              pendingStartCropForId = rawVariant.id;
+            }
             setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
             setId(rawVariant.id);
             return;
@@ -682,11 +695,16 @@ export default function Viewer(props: {
         setEditHistoryIndex(0);
         lastEditBurstAt = 0;
         lastEditBurstKey = '';
+        if (pendingStartCropForId === next.id) {
+          pendingStartCropForId = null;
+          setCropMode(true);
+        }
         document.title = `${next.filename} — Lumen`;
         // Only a viewer window names itself; inside the library window the title stays.
         if (desktop && !props.onClose) await getCurrentWindow().setTitle(document.title);
       }
     } catch (e) {
+      if (pendingStartCropForId === nextId) pendingStartCropForId = null;
       if (token === request && id() === nextId) {
         if (!known) setAsset(undefined);
         setError(errorMessage(e));
@@ -1138,7 +1156,17 @@ export default function Viewer(props: {
       flag: updated.flag,
       ...(updated.color_label !== undefined ? { color_label: updated.color_label } : {}),
     });
-    setItems((map) => (map[updated.id] ? { ...map, [updated.id]: patch(map[updated.id]) } : map));
+    const mirrorSlot = updated.id === id() && slotId() && slotId() !== updated.id ? slotId() : undefined;
+    setItems((map) => {
+      let nextMap = map;
+      if (map[updated.id]) {
+        nextMap = { ...nextMap, [updated.id]: patch(map[updated.id]) };
+      }
+      if (mirrorSlot && map[mirrorSlot]) {
+        nextMap = { ...nextMap, [mirrorSlot]: patch(map[mirrorSlot]) };
+      }
+      return nextMap;
+    });
     setAsset((previous) =>
       previous && previous.id === updated.id ? patch(previous) : previous,
     );
@@ -1738,7 +1766,7 @@ export default function Viewer(props: {
     } else if (key === 'e' && !event.shiftKey && !event.repeat) {
       event.preventDefault();
       toggleEditPanel();
-    } else if (key === 'r' && event.shiftKey && !cropMode() && !event.repeat) {
+    } else if (key === 'r' && event.shiftKey && !cropMode() && !editOpen() && !event.repeat) {
       event.preventDefault();
       toggleRawMode(true);
     } else if (key === 'r' && !event.shiftKey && !event.repeat) {
@@ -1847,7 +1875,7 @@ export default function Viewer(props: {
     // Effective Pair Representative promotion: when a paired RAW receives edits while its
     // queue slot was previously held by the unedited companion JPEG, seamlessly promote the
     // slot to the edited RAW so filmstrip, switching back, and exiting edit all show the edits.
-    if (change === 'edit' && updated.has_edits) {
+    if ((change === 'edit' || change === 'crop') && updated.has_edits) {
       const mappedSlot = variantToSlot()[updated.id];
       if (mappedSlot && mappedSlot !== updated.id && ids().includes(mappedSlot)) {
         remember([updated]);
@@ -2151,7 +2179,9 @@ export default function Viewer(props: {
   async function flushEditSave(forceCurrent = false): Promise<boolean> {
     clearTimeout(autoSaveTimer);
     autoSaveTimer = undefined;
-    if (activeSavePromise) {
+    // Strictly serialize in-flight saves so concurrent flush calls (e.g. debounce + photo switch)
+    // can never overlap out of order.
+    while (activeSavePromise) {
       await activeSavePromise;
     }
     const current = asset();
@@ -2160,11 +2190,15 @@ export default function Viewer(props: {
       (forceCurrent && current && current.kind !== 'video'
         ? { assetId: current.id, recipe: editRecipe() }
         : null);
-    if (!target) return true;
+    if (!target) {
+      setEditSaveError('');
+      return true;
+    }
     pendingSaveSnapshot = null;
 
     const loadedAsset = items()[target.assetId] ?? (current?.id === target.assetId ? current : undefined);
-    if (loadedAsset && recipesEqual(loadedAsset.edit, target.recipe)) {
+    if (loadedAsset && recipesEqual(normalizeRecipe(loadedAsset.edit, loadedAsset.crop), target.recipe)) {
+      setEditSaveError('');
       return true;
     }
 
@@ -2176,10 +2210,16 @@ export default function Viewer(props: {
           id: target.assetId,
           recipe: payload,
         });
+        setEditSaveError('');
         await changed(updated, 'edit');
         return true;
       } catch (e) {
-        setError(errorMessage(e));
+        if (!pendingSaveSnapshot) {
+          pendingSaveSnapshot = target;
+        }
+        const msg = errorMessage(e) || '保存编辑失败';
+        setEditSaveError(msg);
+        setError(msg);
         return false;
       } finally {
         setEditSaving(false);
@@ -2228,6 +2268,7 @@ export default function Viewer(props: {
           : variantToSlot()[current.id] || current.id;
         setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
         explicitVariantChoice = null;
+        pendingStartCropForId = opts?.startCrop ? rawVariant.id : null;
         setEditOpen(true);
         if (opts?.startCrop) setCropMode(true);
         setId(rawVariant.id);
@@ -2311,6 +2352,36 @@ export default function Viewer(props: {
       setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
     }
     scheduleEditAutoSave(current.id, normalized, Boolean(opts?.commit));
+  }
+
+  function handleSnapshotRestored(updated: Asset, snapName: string) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = undefined;
+    pendingSaveSnapshot = null;
+    setEditSaveError('');
+    const normalized = normalizeRecipe(updated.edit, updated.crop);
+    const hist = editHistory();
+    const idx = editHistoryIndex();
+    const truncated = hist.slice(0, idx + 1);
+    const entry: EditHistoryEntry = {
+      id: ++editHistorySeq,
+      key: `custom:恢复快照`,
+      label: '恢复快照',
+      detail: snapName,
+      timestamp: Date.now(),
+      recipe: normalized,
+    };
+    const nextHist = [...truncated, entry].slice(-80);
+    setEditHistory(nextHist);
+    setEditHistoryIndex(nextHist.length - 1);
+    lastEditBurstAt = 0;
+    lastEditBurstKey = '';
+    setEditRecipe(normalized);
+    setCrop({ ...(normalized.geometry.crop || fullCrop) });
+    if (normalized.geometry.aspect_preset) {
+      setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
+    }
+    void changed(updated, 'edit');
   }
 
   function jumpToEditHistory(targetIdx: number) {
@@ -2487,14 +2558,14 @@ export default function Viewer(props: {
     directory: string,
     createParentDir = false,
   ) {
-    await action(`正在另存作品 ${targets.length} 张…`, async () => {
+    await action(`正在导出成片 ${targets.length} 张…`, async () => {
       const known = new Map<string, Asset>(Object.entries(items()));
       if (asset()) known.set(asset()!.id, asset()!);
       const result = await exportPhotos(
         targets,
         directory,
         known,
-        (done, count) => setBusy(`正在另存 ${done} / ${count}…`),
+        (done, count) => setBusy(`正在导出成片 ${done} / ${count}…`),
         recipe,
         createParentDir,
       );
@@ -2599,6 +2670,7 @@ export default function Viewer(props: {
           onSetActualScale={(scale) => viewportCtrl?.setActualScale(scale)}
           onNavigateCenter={(nx, ny) => viewportCtrl?.panToNormalizedCenter(nx, ny)}
           onApplyRecipe={handleRecipeChange}
+          onSnapshotRestored={handleSnapshotRestored}
           onEnsureSaved={async () => {
             await flushEditSave();
           }}
@@ -3163,7 +3235,17 @@ export default function Viewer(props: {
             setReview(false);
             container.focus({ preventScroll: true });
           }}
-          onExport={(targets) => setExportTargets(targets)}
+          onExport={(targets) => {
+            const firstPick = picks()[0] ?? asset();
+            if (firstPick) {
+              const resolved = resolveSaveDestination(firstPick, readEditSavePreferences(), desktop);
+              setExportSuggestion({
+                directory: resolved.directory || undefined,
+                createParentDir: resolved.createParentDir,
+              });
+            }
+            setExportTargets(targets);
+          }}
           onExportOriginal={(targets) => void requestViewerOriginalExport(targets)}
           onTrash={(targets) => {
             setReview(false);
@@ -3185,6 +3267,8 @@ export default function Viewer(props: {
           clippingWarning={clippingEnabled()}
           splitBeforeAfter={splitBeforeAfter()}
           saving={editSaving()}
+          saveError={editSaveError()}
+          onRetrySave={() => void flushEditSave(true)}
           canUndo={canEditUndo()}
           canRedo={canEditRedo()}
           sessionDirty={editSessionDirty()}

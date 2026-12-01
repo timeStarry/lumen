@@ -190,15 +190,20 @@ fn read_user_path() -> Result<String, String> {
 
 #[cfg(target_os = "windows")]
 fn write_user_path(next: &str) -> Result<(), String> {
-    // Preserve REG_EXPAND_SZ when writing back and broadcast WM_SETTINGCHANGE.
+    // Preserve REG_EXPAND_SZ when writing back (handling empty string cleanly since
+    // empty env vars evaluate to $null in Windows PowerShell 5.1) and best-effort
+    // broadcast WM_SETTINGCHANGE without failing a completed registry write.
     run_hidden_powershell(
         "$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); \
+         $v=if ($null -eq $env:LUMEN_NEXT_PATH) { '' } else { [string]$env:LUMEN_NEXT_PATH }; \
          $kind=[Microsoft.Win32.RegistryValueKind]::ExpandString; \
-         $k.SetValue('Path',$env:LUMEN_NEXT_PATH,$kind); \
+         $k.SetValue('Path',$v,$kind); \
          $k.Close(); \
-         Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\",SetLastError=true,CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);'; \
-         $res=[UIntPtr]::Zero; \
-         [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,1000,[ref]$res)",
+         try { \
+           Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\",SetLastError=true,CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);'; \
+           $res=[UIntPtr]::Zero; \
+           [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,1000,[ref]$res) \
+         } catch {}",
         Some(("LUMEN_NEXT_PATH", next)),
     )?;
     Ok(())

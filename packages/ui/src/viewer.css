@@ -384,7 +384,7 @@
   position: absolute;
   z-index: 8;
   left: 50%;
-  bottom: calc(var(--viewer-bottom-inset, 0px) + var(--nl-h-lg) + var(--nl-s-4));
+  bottom: calc(var(--viewer-bottom-inset, 0px) + var(--nl-h-lg) + var(--nl-s-6));
   transform: translateX(-50%);
   display: flex;
   align-items: center;

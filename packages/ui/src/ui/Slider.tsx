@@ -117,6 +117,7 @@ export function ParameterSlider(props: {
           type="range"
           class="nl-param-slider-input"
           aria-label={props.label}
+          title={dblTitle()}
           min={props.min}
           max={props.max}
           step={props.step ?? 1}

@@ -41,20 +41,12 @@
   color: var(--nl-text);
 }
 
-.edit-saving-dot,
 .edit-dirty-dot {
   width: 6px;
   height: 6px;
   border-radius: var(--nl-r-pill);
-  flex: none;
-}
-
-.edit-saving-dot {
-  background: var(--nl-info);
-}
-
-.edit-dirty-dot {
   background: var(--nl-text-2);
+  flex: none;
 }
 
 .edit-header-actions {
@@ -94,9 +86,19 @@
   color: var(--nl-info);
 }
 
-.edit-save-state.is-dirty {
-  color: var(--nl-warn);
+.edit-save-state.is-error {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--nl-t-11);
+  color: var(--nl-reject);
   font-weight: 500;
+  cursor: pointer;
+}
+
+.edit-save-state.is-error:hover {
+  text-decoration: underline;
 }
 
 .edit-variant-drawer {
@@ -380,7 +382,8 @@
   border-top: 1px solid var(--nl-line);
 }
 
-.edit-section:first-child {
+.edit-section:first-child,
+.edit-auto-bar + .edit-section {
   border-top: none;
 }
 

@@ -52,43 +52,60 @@ export function resolveCropAspectRatio(
  */
 export function constrainRotatedCrop(crop: Crop, angleDeg: number, imageAspect: number): Crop {
   const aspect = Math.max(0.05, Math.min(20, imageAspect || 1.5));
-  const rad = (Math.abs(angleDeg) * Math.PI) / 180;
+  const radSigned = (-angleDeg * Math.PI) / 180;
+  const rad = Math.abs(radSigned);
   if (rad < 1e-6) {
     return clampAxisCrop(crop);
   }
+  const cosS = Math.cos(radSigned);
+  const sinS = Math.sin(radSigned);
   const cosA = Math.cos(rad);
   const sinA = Math.sin(rad);
   const maxCx = aspect * 0.5;
   const maxCy = 0.5;
 
-  let cx = (crop.x + crop.width * 0.5 - 0.5) * aspect;
-  let cy = crop.y + crop.height * 0.5 - 0.5;
+  const cxCrop = (crop.x + crop.width * 0.5 - 0.5) * aspect;
+  const cyCrop = crop.y + crop.height * 0.5 - 0.5;
   const halfW = crop.width * 0.5 * aspect;
   const halfH = crop.height * 0.5;
 
   const dx = halfW * cosA + halfH * sinA;
   const dy = halfW * sinA + halfH * cosA;
-  const availX = maxCx - dx;
-  const availY = maxCy - dy;
 
-  let scale = 1;
-  if (availX >= 0 && availY >= 0) {
-    cx = Math.max(-availX, Math.min(availX, cx));
-    cy = Math.max(-availY, Math.min(availY, cy));
-  } else {
-    const sx = dx > 1e-9 ? maxCx / dx : 1;
-    const sy = dy > 1e-9 ? maxCy / dy : 1;
-    scale = Math.max(0.02, Math.min(1, sx, sy));
-    const sdx = dx * scale;
-    const sdy = dy * scale;
-    const remX = Math.max(0, maxCx - sdx);
-    const remY = Math.max(0, maxCy - sdy);
-    cx = Math.max(-remX, Math.min(remX, cx));
-    cy = Math.max(-remY, Math.min(remY, cy));
+  const scale =
+    maxCx >= dx && maxCy >= dy
+      ? 1
+      : Math.max(0.02, Math.min(1, dx > 1e-9 ? maxCx / dx : 1, dy > 1e-9 ? maxCy / dy : 1));
+
+  const hw = halfW * scale;
+  const hh = halfH * scale;
+  const limSrcX = Math.max(0, maxCx - dx * scale);
+  const limSrcY = Math.max(0, maxCy - dy * scale);
+  const limCropX = Math.max(0, maxCx - hw);
+  const limCropY = Math.max(0, maxCy - hh);
+
+  // Jointly project center into the intersection of rotated source bounds and normalized crop bounds
+  // (exact mathematical parity with Rust neb_core::constrain_rotated_crop).
+  let cx = cxCrop;
+  let cy = cyCrop;
+  for (let i = 0; i < 8; i++) {
+    const rcx = Math.max(-limSrcX, Math.min(limSrcX, cx * cosS - cy * sinS));
+    const rcy = Math.max(-limSrcY, Math.min(limSrcY, cx * sinS + cy * cosS));
+    cx = Math.max(-limCropX, Math.min(limCropX, rcx * cosS + rcy * sinS));
+    cy = Math.max(-limCropY, Math.min(limCropY, -rcx * sinS + rcy * cosS));
   }
+  const rcxF = cx * cosS - cy * sinS;
+  const rcyF = cx * sinS + cy * cosS;
+  let t = 1;
+  if (Math.abs(rcxF) > limSrcX) t = Math.min(t, limSrcX / Math.abs(rcxF));
+  if (Math.abs(rcyF) > limSrcY) t = Math.min(t, limSrcY / Math.abs(rcyF));
+  if (Math.abs(cx) > limCropX) t = Math.min(t, limCropX / Math.abs(cx));
+  if (Math.abs(cy) > limCropY) t = Math.min(t, limCropY / Math.abs(cy));
+  cx *= t;
+  cy *= t;
 
-  const nw = Math.max(MIN_CROP_SIZE, Math.min(1, crop.width * scale));
-  const nh = Math.max(MIN_CROP_SIZE, Math.min(1, crop.height * scale));
+  const nw = Math.max(MIN_CROP_SIZE, Math.min(1, (hw * 2) / aspect));
+  const nh = Math.max(MIN_CROP_SIZE, Math.min(1, hh * 2));
   const nx = Math.max(0, Math.min(1 - nw, cx / aspect + 0.5 - nw * 0.5));
   const ny = Math.max(0, Math.min(1 - nh, cy + 0.5 - nh * 0.5));
   return { x: nx, y: ny, width: nw, height: nh };

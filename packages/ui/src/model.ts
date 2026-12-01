@@ -61,7 +61,7 @@ export function formatDurationSeconds(seconds: number): string {
 
 import type { EditRecipe } from './edit/recipe';
 
-export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind'>;
+export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind' | 'has_edits'>;
 
 export interface Asset {
   id: string;

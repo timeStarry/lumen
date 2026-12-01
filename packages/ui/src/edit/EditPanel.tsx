@@ -117,6 +117,8 @@ export default function EditPanel(props: {
   clippingWarning: boolean;
   splitBeforeAfter: boolean;
   saving?: boolean;
+  saveError?: string;
+  onRetrySave?: () => void;
   canUndo?: boolean;
   canRedo?: boolean;
   sessionDirty?: boolean;
@@ -165,13 +167,16 @@ export default function EditPanel(props: {
     assetId: string;
     actions: string[];
     chipKey: AutoChipKey;
+    appliedSections: EditSection[];
     base: EditRecipe;
     target100: EditRecipe;
   } | null>(null);
   const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
 
   // Allow keyboard shortcut Ctrl+U from Viewer to trigger One-Click Auto Optimize.
-  let lastAutoSeq = 0;
+  // Initialize to the current prop value so remounting EditPanel on another photo
+  // never re-fires an earlier Ctrl+U trigger.
+  let lastAutoSeq = props.autoTriggerSeq ?? 0;
   createEffect(() => {
     const seq = props.autoTriggerSeq ?? 0;
     if (seq > lastAutoSeq) {
@@ -203,7 +208,10 @@ export default function EditPanel(props: {
   });
 
   const variantOptions = createMemo(() =>
-    (props.variants ?? []).map((v) => ({ value: v.id, label: v.extension.toUpperCase() })),
+    (props.variants ?? []).map((v) => ({
+      value: v.id,
+      label: v.has_edits ? `${v.extension.toUpperCase()} · 已修` : v.extension.toUpperCase(),
+    })),
   );
 
   // Per-section dirty flags (used for subtle indicator dots & contextual Reset buttons).
@@ -322,6 +330,14 @@ export default function EditPanel(props: {
     } else {
       nextKeys.delete('all');
       autoPreSnapshots.delete(key);
+      // Exclude reverted sections from active autoBlendState so dragging Auto Strength
+      // never resurrects a module the user explicitly toggled off.
+      const removed = new Set(sectionsForAutoKey(key));
+      setAutoBlendState((prev) => {
+        if (!prev) return null;
+        const remaining = prev.appliedSections.filter((sec) => !removed.has(sec));
+        return remaining.length > 0 ? { ...prev, appliedSections: remaining } : null;
+      });
     }
     setActiveAutoKeys(nextKeys);
     if (pre) {
@@ -337,7 +353,13 @@ export default function EditPanel(props: {
 
   async function runAutoActions(
     actions: string[],
-    opts?: { style?: AutoStyle; forceOptics?: boolean; chipKey?: AutoChipKey; allowToggleOff?: boolean },
+    opts?: {
+      style?: AutoStyle;
+      forceOptics?: boolean;
+      chipKey?: AutoChipKey;
+      allowToggleOff?: boolean;
+      preserveExistingBase?: boolean;
+    },
   ) {
     if (autoBusy()) return;
     const chipKey: AutoChipKey =
@@ -362,9 +384,10 @@ export default function EditPanel(props: {
     const style = opts?.style ?? autoStyle();
     const assetId = props.asset.id;
     const existing = autoBlendState();
+    const requestedSections = sectionsForAutoKey(chipKey);
     const baseRecipe =
-      existing && existing.assetId === assetId && opts?.allowToggleOff === false
-        ? existing.base
+      opts?.preserveExistingBase && existing && existing.assetId === assetId
+        ? applySections(props.recipe, existing.base, requestedSections)
         : props.recipe;
     if (!autoPreSnapshots.has(chipKey)) {
       autoPreSnapshots.set(chipKey, baseRecipe);
@@ -395,13 +418,23 @@ export default function EditPanel(props: {
       const appliedSecs = sectionsForAppliedActions(res.applied_actions);
       const target100 =
         appliedSecs.length > 0 ? applySections(baseRecipe, rawTarget100, appliedSecs) : baseRecipe;
-      setAutoBlendState({
-        assetId,
-        actions,
-        chipKey,
-        base: baseRecipe,
-        target100,
-      });
+      if (opts?.preserveExistingBase && existing && existing.assetId === assetId) {
+        const mergedSections = Array.from(new Set([...existing.appliedSections, ...appliedSecs]));
+        setAutoBlendState({
+          ...existing,
+          appliedSections: mergedSections,
+          target100: applySections(existing.target100, target100, appliedSecs),
+        });
+      } else {
+        setAutoBlendState({
+          assetId,
+          actions,
+          chipKey,
+          appliedSections: appliedSecs,
+          base: baseRecipe,
+          target100,
+        });
+      }
       const nextKeys = new Set(activeAutoKeys());
       nextKeys.add(chipKey);
       if (chipKey === 'all') {
@@ -419,7 +452,9 @@ export default function EditPanel(props: {
       }
       setActiveAutoKeys(nextKeys);
       const styleLabel = AUTO_STYLE_OPTIONS.find((s) => s.value === style)?.label ?? style;
-      const blended = blendRecipes(baseRecipe, target100, effectiveStrength / 100, imageAspect());
+      const fullBlended = blendRecipes(baseRecipe, target100, effectiveStrength / 100, imageAspect());
+      const blended =
+        appliedSecs.length > 0 ? applySections(props.recipe, fullBlended, appliedSecs) : props.recipe;
       props.onChangeRecipe(blended, {
         commit: true,
         label: chipKey === 'all' ? `一键优化（${styleLabel}）` : `自动${autoKeyLabel(chipKey)}`,
@@ -453,17 +488,21 @@ export default function EditPanel(props: {
   function handleAutoStrengthInput(nextStrength: number) {
     setAutoStrength(nextStrength);
     const state = autoBlendState();
-    if (state && state.assetId === props.asset.id) {
+    if (state && state.assetId === props.asset.id && state.appliedSections.length > 0) {
       if (nextStrength === 0 && activeAutoKeys().size > 0) {
         setActiveAutoKeys(new Set<string>());
       }
-      props.onChangeRecipe(
-        blendRecipes(state.base, state.target100, nextStrength / 100, imageAspect()),
-        {
-          label: `自动强度（${autoKeyLabel(state.chipKey)}）`,
-          detail: `${Math.round(nextStrength)}%`,
-        },
+      const fullBlended = blendRecipes(
+        state.base,
+        state.target100,
+        nextStrength / 100,
+        imageAspect(),
       );
+      const scoped = applySections(props.recipe, fullBlended, state.appliedSections);
+      props.onChangeRecipe(scoped, {
+        label: `自动强度（${autoKeyLabel(state.chipKey)}）`,
+        detail: `${Math.round(nextStrength)}%`,
+      });
     }
   }
 
@@ -473,14 +512,14 @@ export default function EditPanel(props: {
     const affectsStyle =
       state &&
       state.assetId === props.asset.id &&
-      (state.actions.includes('all') ||
-        state.actions.includes('tone') ||
-        state.actions.includes('color'));
+      (state.appliedSections.includes('tone') || state.appliedSections.includes('color'));
     if (affectsStyle) {
-      void runAutoActions(state.actions, {
+      // Strictly re-run tone + color style without touching manual curve, geometry, WB, denoise, or optics.
+      void runAutoActions(['tone', 'color'], {
         style: nextStyle,
-        chipKey: state.chipKey,
+        chipKey: 'tone_color',
         allowToggleOff: false,
+        preserveExistingBase: true,
       });
     }
   }
@@ -654,8 +693,22 @@ export default function EditPanel(props: {
           <Show
             when={props.saving}
             fallback={
-              <Show when={dirty() || props.sessionDirty}>
-                <span class="edit-save-state">已自动保存</span>
+              <Show
+                when={props.saveError}
+                fallback={
+                  <Show when={dirty() || props.sessionDirty}>
+                    <span class="edit-save-state">已自动保存</span>
+                  </Show>
+                }
+              >
+                <button
+                  type="button"
+                  class="edit-save-state is-error"
+                  title={`${props.saveError}（点击重试保存）`}
+                  onClick={() => props.onRetrySave?.()}
+                >
+                  保存失败 · 重试
+                </button>
               </Show>
             }
           >

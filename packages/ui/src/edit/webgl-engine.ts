@@ -377,6 +377,7 @@ export class EditWebglEngine {
   private texture: WebGLTexture | null = null;
   private curveTexture: WebGLTexture | null = null;
   private lastCurveKey = '';
+  private curveFloatSupported: boolean | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private sourceImage: HTMLImageElement | null = null;
@@ -405,6 +406,7 @@ export class EditWebglEngine {
       this.vao = null;
       this.program = null;
       this.lastCurveKey = '';
+      this.curveFloatSupported = null;
     };
     this.onContextRestoredHandler = () => {
       this.initWebgl();
@@ -491,12 +493,16 @@ export class EditWebglEngine {
     if (!this.texture) {
       this.texture = gl.createTexture();
     }
+    const srcW = Math.max(1, image.naturalWidth || image.width || 1);
+    const srcH = Math.max(1, image.naturalHeight || image.height || 1);
+    this.texWidth = srcW;
+    this.texHeight = srcH;
     const maxTex = Math.max(1024, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 8192);
     let source: TexImageSource = image;
-    if (this.texWidth > maxTex || this.texHeight > maxTex) {
-      const s = maxTex / Math.max(this.texWidth, this.texHeight);
-      const dw = Math.max(1, Math.round(this.texWidth * s));
-      const dh = Math.max(1, Math.round(this.texHeight * s));
+    if (srcW > maxTex || srcH > maxTex) {
+      const s = maxTex / Math.max(srcW, srcH);
+      const dw = Math.max(1, Math.round(srcW * s));
+      const dh = Math.max(1, Math.round(srcH * s));
       const off = document.createElement('canvas');
       off.width = dw;
       off.height = dh;
@@ -716,15 +722,21 @@ export class EditWebglEngine {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         // Core WebGL2 RGBA16F is guaranteed linearly filterable and avoids 8-bit dark-lift banding.
-        const lutFloats = new Float32Array(256 * 4);
-        for (let i = 0; i < 256; i++) {
-          lutFloats[i * 4] = rLut[i];
-          lutFloats[i * 4 + 1] = gLut[i];
-          lutFloats[i * 4 + 2] = bLut[i];
-          lutFloats[i * 4 + 3] = rgbLut[i];
+        // Probe gl.getError() once per context to avoid per-frame pipeline stalls.
+        if (this.curveFloatSupported !== false) {
+          const lutFloats = new Float32Array(256 * 4);
+          for (let i = 0; i < 256; i++) {
+            lutFloats[i * 4] = rLut[i];
+            lutFloats[i * 4 + 1] = gLut[i];
+            lutFloats[i * 4 + 2] = bLut[i];
+            lutFloats[i * 4 + 3] = rgbLut[i];
+          }
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.FLOAT, lutFloats);
+          if (this.curveFloatSupported === null) {
+            this.curveFloatSupported = gl.getError() === gl.NO_ERROR;
+          }
         }
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.FLOAT, lutFloats);
-        if (gl.getError() !== gl.NO_ERROR) {
+        if (this.curveFloatSupported === false) {
           const lutBytes = new Uint8Array(256 * 4);
           for (let i = 0; i < 256; i++) {
             lutBytes[i * 4] = Math.round(rLut[i] * 255);

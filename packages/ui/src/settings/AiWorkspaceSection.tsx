@@ -203,16 +203,14 @@ export default function AiWorkspaceSection() {
           <For each={quickCommands()}>
             {(item) => (
               <div class="ai-code-line">
-                <div class="ai-code-cmd-wrap">
-                  <code>{item.cmd}</code>
-                  <IconButton
-                    size="sm"
-                    icon="copy"
-                    label={`复制命令 ${item.cmd}`}
-                    onClick={() => void copyText(item.cmd, `已复制：${item.cmd}`)}
-                  />
-                </div>
-                <span>{item.desc}</span>
+                <code>{item.cmd}</code>
+                <span class="ai-code-desc">{item.desc}</span>
+                <IconButton
+                  size="sm"
+                  icon="copy"
+                  label={`复制命令 ${item.cmd}`}
+                  onClick={() => void copyText(item.cmd, `已复制：${item.cmd}`)}
+                />
               </div>
             )}
           </For>

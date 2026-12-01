@@ -49,8 +49,7 @@ export function needsCatalogReconcile(
   next: Asset,
 ): boolean {
   if (!change || (options.library_id && next.library_id !== options.library_id)) return false;
-  if (change === 'crop') return false;
-  if (change === 'edit') {
+  if (change === 'edit' || change === 'crop') {
     const prevEdited = Boolean(previous?.has_edits || previous?.edit || previous?.crop);
     const nextEdited = Boolean(next.has_edits || next.edit || next.crop);
     return !previous || prevEdited !== nextEdited;

@@ -41,7 +41,7 @@ import LibrarySidebar, {
 import AppShell from './AppShell';
 import LibrariesOverview from './LibrariesOverview';
 import BatchDock from './BatchDock';
-import { readEditSavePreferences } from './edit-preferences';
+import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
 import { readRecipeClipboard } from './edit/recipe';
 import TaskPill from './TaskPill';
 import { createTaskCenter } from './tasks';
@@ -607,7 +607,40 @@ export default function ManagementApp() {
       dirtyLibraries.delete(id);
       if (!append && !preserveLoaded) clearPicked();
       else if (preserveLoaded && !selection.hasFullOrder()) {
-        selection.pruneTo(new Set(next.map((item) => item.id)));
+        // When paired RAW+JPG promotion switches a card's representative ID (e.g. after batch edit/reset),
+        // remap any selected variant ID to its new representative so BatchDock stays open and targets stay valid.
+        const validSet = new Set(next.map((item) => item.id));
+        const variantToRep = new Map<string, string>();
+        for (const item of next) {
+          if (Array.isArray(item.variants)) {
+            for (const v of item.variants) {
+              if (v.id !== item.id) variantToRep.set(v.id, item.id);
+            }
+          }
+        }
+        const curPicked = selection.picked();
+        if (curPicked.size && variantToRep.size) {
+          let remapped = false;
+          const nextPicked = new Set<string>();
+          for (const pid of curPicked) {
+            if (validSet.has(pid)) {
+              nextPicked.add(pid);
+            } else {
+              const rep = variantToRep.get(pid);
+              if (rep) {
+                nextPicked.add(rep);
+                remapped = true;
+              }
+            }
+          }
+          if (remapped) selection.setPicked(nextPicked);
+        }
+        const curSel = selectedId();
+        if (curSel && !validSet.has(curSel)) {
+          const rep = variantToRep.get(curSel);
+          if (rep) setSelectedId(rep);
+        }
+        selection.pruneTo(validSet);
       }
       if (!selection.hasFullOrder() && !next.some((item) => item.id === selectedId()))
         setSelectedId(next[0]?.id);
@@ -1008,7 +1041,12 @@ export default function ManagementApp() {
       setError(errorMessage(e));
     }
   }
-  async function exportWithRecipe(ids: string[], recipe: ExportRecipe, directory: string) {
+  async function exportWithRecipe(
+    ids: string[],
+    recipe: ExportRecipe,
+    directory: string,
+    createParentDir = false,
+  ) {
     if (!ids.length || tasks.isRunning('export')) return;
     setError('');
     setNotice('');
@@ -1016,7 +1054,7 @@ export default function ManagementApp() {
       const result = await tasks.run(
         {
           kind: 'export',
-          title: `导出 ${ids.length} 张 JPEG`,
+          title: `导出成片 ${ids.length} 张`,
           processed: 0,
           total: ids.length,
         },
@@ -1027,6 +1065,7 @@ export default function ManagementApp() {
             new Map(assets().map((item) => [item.id, item])),
             (done, count) => progress({ processed: done, total: count, detail: `${done} / ${count}` }),
             recipe,
+            createParentDir,
           ),
         (res) =>
           `已导出 ${res.exported} 张${res.failures.length ? `，${res.failures.length} 张失败` : ''}`,
@@ -2560,7 +2599,7 @@ export default function ManagementApp() {
           onSelect: () => void exportSelection(),
         },
         {
-          label: count > 1 ? `导出所选 ${count} 张为 JPEG…` : '导出 JPEG…',
+          label: count > 1 ? `导出所选 ${count} 张成片（JPEG）…` : '导出成片（JPEG）…',
           icon: 'export',
           shortcut: '⌘⇧E',
           disabled: tasks.isRunning('export') || (count === 1 && asset.kind === 'video'),
@@ -3969,15 +4008,25 @@ export default function ManagementApp() {
         )}
       </Show>
       <Show when={exportDialogIds()}>
-        {(ids) => (
-          <ExportDialog
-            count={ids().length}
-            sample={assets().find((item) => item.id === ids()[0])}
-            busy={tasks.isRunning('export')}
-            onClose={() => setExportDialogIds(null)}
-            onConfirm={(recipe, dir) => void exportWithRecipe(ids(), recipe, dir)}
-          />
-        )}
+        {(ids) => {
+          const sample = assets().find((item) => item.id === ids()[0]);
+          const resolved = sample
+            ? resolveSaveDestination(sample, readEditSavePreferences(), desktop)
+            : { directory: '', createParentDir: false };
+          return (
+            <ExportDialog
+              count={ids().length}
+              sample={sample}
+              suggestedDirectory={resolved.directory || undefined}
+              createParentDir={resolved.createParentDir}
+              busy={tasks.isRunning('export')}
+              onClose={() => setExportDialogIds(null)}
+              onConfirm={(recipe, dir, createParentDir) =>
+                void exportWithRecipe(ids(), recipe, dir, createParentDir)
+              }
+            />
+          );
+        }}
       </Show>
       <Show when={overlay()}>
         {(context) => (

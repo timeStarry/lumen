@@ -47,7 +47,7 @@ const BUILTIN_PRESETS: BuiltinPreset[] = [
   {
     id: 'builtin-clean-daylight',
     name: '通透日光',
-    sections: ['tone', 'color'],
+    sections: ['tone', 'curve', 'color'],
     recipe: normalizeRecipe({
       tone: { exposure: 0.2, contrast: 10, highlights: -20, shadows: 18, whites: 12, blacks: -6 },
       color: { vibrance: 14, saturation: 2 },
@@ -66,7 +66,7 @@ const BUILTIN_PRESETS: BuiltinPreset[] = [
   {
     id: 'builtin-warm-dusk',
     name: '暖调黄昏',
-    sections: ['wb', 'tone', 'color'],
+    sections: ['wb', 'tone', 'curve', 'color'],
     recipe: normalizeRecipe({
       wb: { mode: 'custom', temp: 6350, tint: 6 },
       tone: { exposure: 0.05, contrast: 8, highlights: -24, shadows: 16, whites: 4, blacks: -4 },
@@ -105,6 +105,7 @@ export default function EditLeftRail(props: {
   onSetActualScale: (scale: number) => void;
   onNavigateCenter: (nx: number, ny: number) => void;
   onApplyRecipe: (next: EditRecipe, opts?: { commit?: boolean; label?: string; detail?: string }) => void;
+  onSnapshotRestored?: (updated: Asset, name: string) => void;
   onEnsureSaved?: () => Promise<void>;
   onNotify?: (msg: string) => void;
   onError?: (msg: string) => void;
@@ -313,12 +314,18 @@ export default function EditLeftRail(props: {
 
   async function restoreSnapshot(snap: EditSnapshot) {
     try {
+      // Flush any debounced edit before restoring so a stale 450ms timer cannot overwrite the snapshot.
+      await props.onEnsureSaved?.();
       const updated = await execute<Asset>('edit.snapshot.restore', { id: snap.id });
-      props.onApplyRecipe(normalizeRecipe(updated.edit, updated.crop), {
-        commit: true,
-        label: `恢复快照`,
-        detail: snap.name,
-      });
+      if (props.onSnapshotRestored) {
+        props.onSnapshotRestored(updated, snap.name);
+      } else {
+        props.onApplyRecipe(normalizeRecipe(updated.edit, updated.crop), {
+          commit: true,
+          label: `恢复快照`,
+          detail: snap.name,
+        });
+      }
       props.onNotify?.(`已恢复快照「${snap.name}」`);
     } catch (err) {
       const detail = errorMessage(err);

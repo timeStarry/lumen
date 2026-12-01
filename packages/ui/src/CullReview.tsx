@@ -87,7 +87,7 @@ export default function CullReview(props: {
               disabled={!props.picks.length || props.busy}
               onClick={() => props.onExport(props.picks.map((item) => item.id))}
             >
-              导出 JPEG…
+              导出成片（JPEG）…
             </Button>
           </div>
         </div>

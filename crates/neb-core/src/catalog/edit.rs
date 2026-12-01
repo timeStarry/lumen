@@ -692,44 +692,17 @@ impl Core {
             };
             ensure!(!undone, "E_CONFLICT: Edit batch has already been undone");
             let items: Vec<BatchEditItem> = serde_json::from_str(&items_json)?;
-            let mut edited_flag_changed = false;
             for item in &items {
-                let was_edited =
-                    item.after_edit_json.is_some() || item.after_crop_json.is_some();
-                let now_edited =
-                    item.before_edit_json.is_some() || item.before_crop_json.is_some();
-                let changed = tx.execute(
-                    "UPDATE assets SET edit_json=?1, crop_json=?2 WHERE id=?3",
-                    params![
-                        item.before_edit_json.as_deref(),
-                        item.before_crop_json.as_deref(),
-                        item.asset_id
-                    ],
-                )?;
-                if changed == 1 {
+                if persist_asset_edit_tx(
+                    &tx,
+                    &item.asset_id,
+                    item.before_edit_json.as_deref(),
+                    item.before_crop_json.as_deref(),
+                )
+                .is_ok()
+                {
                     restored_ids.push(item.asset_id.clone());
-                    if was_edited != now_edited {
-                        let is_paired_raw: bool = tx
-                            .query_row(
-                                "SELECT (a.kind = 'raw' AND COALESCE(l.pair_raw_jpeg, 0) = 1) \
-                                 FROM assets a LEFT JOIN libraries l ON l.id = a.library_id \
-                                 WHERE a.id=?1",
-                                [&item.asset_id],
-                                |r| Ok(r.get::<_, i64>(0)? != 0),
-                            )
-                            .optional()?
-                            .unwrap_or(false);
-                        if is_paired_raw {
-                            edited_flag_changed = true;
-                        }
-                    }
                 }
-            }
-            if edited_flag_changed {
-                tx.execute(
-                    "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
-                    [],
-                )?;
             }
             tx.execute(
                 "UPDATE edit_batches SET undone=1 WHERE id=?1",
