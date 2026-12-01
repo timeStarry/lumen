@@ -2707,7 +2707,14 @@ export default function Viewer(props: {
             setStraightenActive(false);
             setEyedropperActive(false);
           }}
-          onNotify={(msg) => setNotice(msg)}
+          onNotify={(msg) => {
+            setError('');
+            setNotice(msg);
+          }}
+          onError={(msg) => {
+            setNotice('');
+            setError(msg);
+          }}
         />
       </Show>
       <Show when={info() && asset()}>

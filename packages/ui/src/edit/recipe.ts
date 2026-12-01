@@ -162,7 +162,7 @@ export function defaultRecipe(): EditRecipe {
       luma: 0,
       detail: 50,
       sharpness: 0,
-      sharpness_mask: 25,
+      sharpness_mask: 0,
     },
   };
 }
@@ -227,7 +227,7 @@ export function normalizeRecipe(
       luma: clampNum(raw.detail?.luma, 0, 100, 0),
       detail: clampNum(raw.detail?.detail, 0, 100, 50),
       sharpness: clampNum(raw.detail?.sharpness, 0, 100, 0),
-      sharpness_mask: clampNum(raw.detail?.sharpness_mask, 0, 100, 25),
+      sharpness_mask: clampNum(raw.detail?.sharpness_mask, 0, 100, 0),
     },
   };
 }
@@ -277,59 +277,66 @@ export function isDetailIdentity(d: DetailEdit): boolean {
   return d.chroma < 1e-4 && d.luma < 1e-4 && d.sharpness < 1e-4;
 }
 
-export function isIdentityRecipe(recipe?: EditRecipe | null): boolean {
+export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
   if (!recipe) return true;
+  const r = normalizeRecipe(recipe);
   return (
-    isGeometryIdentity(recipe.geometry) &&
-    isOpticsIdentity(recipe.optics) &&
-    isWbIdentity(recipe.wb) &&
-    isToneIdentity(recipe.tone) &&
-    isColorIdentity(recipe.color) &&
-    isDetailIdentity(recipe.detail)
+    isGeometryIdentity(r.geometry) &&
+    isOpticsIdentity(r.optics) &&
+    isWbIdentity(r.wb) &&
+    isToneIdentity(r.tone) &&
+    isColorIdentity(r.color) &&
+    isDetailIdentity(r.detail)
   );
 }
 
-export function hasNonCropEdits(recipe?: EditRecipe | null): boolean {
+export function hasNonCropEdits(recipe?: Partial<EditRecipe> | null): boolean {
   if (!recipe) return false;
+  const r = normalizeRecipe(recipe);
   return (
-    Math.abs(recipe.geometry.angle) >= 1e-4 ||
-    recipe.geometry.rotate_90 !== 0 ||
-    recipe.geometry.flip_h ||
-    recipe.geometry.flip_v ||
-    !isOpticsIdentity(recipe.optics) ||
-    !isWbIdentity(recipe.wb) ||
-    !isToneIdentity(recipe.tone) ||
-    !isColorIdentity(recipe.color) ||
-    !isDetailIdentity(recipe.detail)
+    Math.abs(r.geometry.angle) >= 1e-4 ||
+    r.geometry.rotate_90 !== 0 ||
+    r.geometry.flip_h ||
+    r.geometry.flip_v ||
+    !isOpticsIdentity(r.optics) ||
+    !isWbIdentity(r.wb) ||
+    !isToneIdentity(r.tone) ||
+    !isColorIdentity(r.color) ||
+    !isDetailIdentity(r.detail)
   );
 }
 
-export function extractSections(recipe: EditRecipe, sections: EditSection[]): EditRecipe {
+export function extractSections(
+  recipe: Partial<EditRecipe> | EditRecipe,
+  sections: EditSection[],
+): EditRecipe {
+  const src = normalizeRecipe(recipe);
   const out = defaultRecipe();
   for (const s of sections) {
-    if (s === 'geometry') out.geometry = { ...recipe.geometry, crop: recipe.geometry.crop ? { ...recipe.geometry.crop } : null };
-    else if (s === 'optics') out.optics = { ...recipe.optics };
-    else if (s === 'wb') out.wb = { ...recipe.wb };
-    else if (s === 'tone') out.tone = { ...recipe.tone };
-    else if (s === 'color') out.color = { ...recipe.color };
-    else if (s === 'detail') out.detail = { ...recipe.detail };
+    if (s === 'geometry') out.geometry = { ...src.geometry, crop: src.geometry.crop ? { ...src.geometry.crop } : null };
+    else if (s === 'optics') out.optics = { ...src.optics };
+    else if (s === 'wb') out.wb = { ...src.wb };
+    else if (s === 'tone') out.tone = { ...src.tone };
+    else if (s === 'color') out.color = { ...src.color };
+    else if (s === 'detail') out.detail = { ...src.detail };
   }
   return out;
 }
 
 export function applySections(
-  target: EditRecipe,
-  source: EditRecipe,
+  target: Partial<EditRecipe> | EditRecipe,
+  source: Partial<EditRecipe> | EditRecipe,
   sections: EditSection[],
 ): EditRecipe {
-  const next = cloneRecipe(target);
+  const next = normalizeRecipe(target);
+  const src = normalizeRecipe(source);
   for (const s of sections) {
-    if (s === 'geometry') next.geometry = { ...source.geometry, crop: source.geometry.crop ? { ...source.geometry.crop } : null };
-    else if (s === 'optics') next.optics = { ...source.optics };
-    else if (s === 'wb') next.wb = { ...source.wb };
-    else if (s === 'tone') next.tone = { ...source.tone };
-    else if (s === 'color') next.color = { ...source.color };
-    else if (s === 'detail') next.detail = { ...source.detail };
+    if (s === 'geometry') next.geometry = { ...src.geometry, crop: src.geometry.crop ? { ...src.geometry.crop } : null };
+    else if (s === 'optics') next.optics = { ...src.optics };
+    else if (s === 'wb') next.wb = { ...src.wb };
+    else if (s === 'tone') next.tone = { ...src.tone };
+    else if (s === 'color') next.color = { ...src.color };
+    else if (s === 'detail') next.detail = { ...src.detail };
   }
   return normalizeRecipe(next);
 }
@@ -401,6 +408,7 @@ export function readRecipeClipboard(): RecipeClipboardPayload | null {
 }
 
 function clampNum(value: unknown, min: number, max: number, fallback: number): number {
+  if (value === null || value === undefined || value === '') return fallback;
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
@@ -454,7 +462,13 @@ export interface AutoEditResult {
 }
 
 /** Smoothly blends between `base` and `target` recipes for 60fps Auto Strength scaling (`factor` in `0..1`). */
-export function blendRecipes(base: EditRecipe, target: EditRecipe, factor: number): EditRecipe {
+export function blendRecipes(
+  baseRaw: Partial<EditRecipe> | EditRecipe | null | undefined,
+  targetRaw: Partial<EditRecipe> | EditRecipe | null | undefined,
+  factor: number,
+): EditRecipe {
+  const base = normalizeRecipe(baseRaw);
+  const target = normalizeRecipe(targetRaw);
   const t = Math.max(0, Math.min(1, factor));
   const lerp = (a: number, b: number) => a + (b - a) * t;
   const angle = Math.round(lerp(base.geometry.angle, target.geometry.angle) * 10) / 10;

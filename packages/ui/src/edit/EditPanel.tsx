@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
 import { execute } from '../api';
 import Icon from '../Icon';
-import type { Asset, Crop, PairVariant } from '../model';
+import { errorMessage, type Asset, type Crop, type PairVariant } from '../model';
 import {
   Badge,
   Button,
@@ -30,6 +30,7 @@ import {
   defaultRecipe,
   extractSections,
   isIdentityRecipe,
+  normalizeRecipe,
   readRecipeClipboard,
   writeRecipeClipboard,
   type AspectPresetKey,
@@ -135,6 +136,7 @@ export default function EditPanel(props: {
   onResetAll: () => void;
   onClose: () => void;
   onNotify?: (msg: string) => void;
+  onError?: (msg: string) => void;
 }) {
   const [cropOpen, setCropOpen] = createSignal(false);
   const [wbOpen, setWbOpen] = createSignal(true);
@@ -273,13 +275,14 @@ export default function EditPanel(props: {
       }
       const effectiveStrength = autoStrength() === 0 ? 80 : autoStrength();
       if (autoStrength() === 0) setAutoStrength(effectiveStrength);
+      const target100 = normalizeRecipe(res.recipe);
       setAutoBlendState({
         assetId,
         actions,
         base: baseRecipe,
-        target100: res.recipe,
+        target100,
       });
-      const blended = blendRecipes(baseRecipe, res.recipe, effectiveStrength / 100);
+      const blended = blendRecipes(baseRecipe, target100, effectiveStrength / 100);
       props.onChangeRecipe(blended);
       if (res.applied_actions.includes('denoise')) setDetailOpen(true);
       if (res.applied_actions.includes('optics')) setOpticsOpen(true);
@@ -295,8 +298,11 @@ export default function EditPanel(props: {
       const skipNote =
         actions.length === 1 && res.skipped?.[actions[0]] ? `（${res.skipped[actions[0]]}）` : '';
       props.onNotify?.(`已完成一键${doneLabels}${skipNote}`);
-    } catch {
-      props.onNotify?.('自动分析未完成，请稍后重试');
+    } catch (err) {
+      const detail = errorMessage(err);
+      (props.onError ?? props.onNotify)?.(
+        detail ? `自动分析失败：${detail}` : '自动分析未完成，请稍后重试',
+      );
     } finally {
       setAutoBusy(false);
     }
@@ -335,7 +341,7 @@ export default function EditPanel(props: {
       if (res.optical) setOpticalInfo(res.optical);
       // Merge only the targeted parameter into the current live recipe so unsaved debounced edits are never clobbered.
       const cur = props.recipe;
-      const solved = res.recipe;
+      const solved = normalizeRecipe(res.recipe);
       let next: EditRecipe = cur;
       if (
         param === 'exposure' ||
@@ -353,8 +359,11 @@ export default function EditPanel(props: {
       }
       props.onChangeRecipe(next);
       props.onNotify?.(`已自动优化「${label}」`);
-    } catch {
-      props.onNotify?.(`无法自动计算「${label}」`);
+    } catch (err) {
+      const detail = errorMessage(err);
+      (props.onError ?? props.onNotify)?.(
+        detail ? `无法自动计算「${label}」：${detail}` : `无法自动计算「${label}」`,
+      );
     } finally {
       setAutoBusy(false);
     }
@@ -363,7 +372,7 @@ export default function EditPanel(props: {
   async function loadPresets() {
     try {
       const list = await execute<EditPreset[]>('edit.preset.list', {});
-      setPresets(list);
+      setPresets(list.map((p) => ({ ...p, recipe: normalizeRecipe(p.recipe) })));
     } catch {
       setPresets([]);
     }
@@ -487,8 +496,9 @@ export default function EditPanel(props: {
       setNewPresetName('');
       await loadPresets();
       props.onNotify?.(`已保存预设「${name}」`);
-    } catch {
-      props.onNotify?.('保存预设失败');
+    } catch (err) {
+      const detail = errorMessage(err);
+      (props.onError ?? props.onNotify)?.(detail ? `保存预设失败：${detail}` : '保存预设失败');
     }
   }
 
@@ -514,19 +524,21 @@ export default function EditPanel(props: {
       setNewSnapshotName('');
       await loadSnapshots();
       props.onNotify?.(`已保存快照「${name}」`);
-    } catch {
-      props.onNotify?.('保存快照失败');
+    } catch (err) {
+      const detail = errorMessage(err);
+      (props.onError ?? props.onNotify)?.(detail ? `保存快照失败：${detail}` : '保存快照失败');
     }
   }
 
   async function restoreSnapshot(snap: EditSnapshot) {
     try {
       const updated = await execute<Asset>('edit.snapshot.restore', { id: snap.id });
-      props.onChangeRecipe(updated.edit ?? defaultRecipe());
+      props.onChangeRecipe(normalizeRecipe(updated.edit, updated.crop));
       setPopover('none');
       props.onNotify?.(`已恢复快照「${snap.name}」`);
-    } catch {
-      props.onNotify?.('恢复快照失败');
+    } catch (err) {
+      const detail = errorMessage(err);
+      (props.onError ?? props.onNotify)?.(detail ? `恢复快照失败：${detail}` : '恢复快照失败');
     }
   }
 

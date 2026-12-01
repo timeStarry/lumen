@@ -97,4 +97,35 @@ describe('EditRecipe helpers', () => {
     expect(at100.tone.contrast).toBe(20);
     expect(at100.optics.vignetting).toBe(80);
   });
+
+  it('handles sparse Rust wire EditRecipe payloads (omitted identity sections and zero fields) without throwing', () => {
+    // Exact shape Rust `neb-core::EditRecipe` emits via `#[serde(skip_serializing_if)]` on an OOC JPEG
+    const sparseWire = {
+      version: 1,
+      wb: { mode: 'custom', temp: 6300 },
+      tone: { exposure: 0.45, shadows: 22 },
+      color: { vibrance: 14 },
+    } as unknown as ReturnType<typeof defaultRecipe>;
+
+    const blended = blendRecipes(defaultRecipe(), sparseWire, 0.8);
+    expect(blended.wb.mode).toBe('custom');
+    expect(blended.wb.temp).toBe(6140);
+    expect(blended.wb.tint).toBe(0);
+    expect(blended.tone.exposure).toBeCloseTo(0.36, 2);
+    expect(blended.tone.shadows).toBe(18);
+    expect(blended.tone.contrast).toBe(0);
+    expect(blended.color.vibrance).toBe(11);
+    expect(blended.optics.enabled).toBe(false);
+    expect(blended.geometry.angle).toBe(0);
+    expect(blended.detail.luma).toBe(0);
+
+    expect(isIdentityRecipe(sparseWire)).toBe(false);
+    expect(hasNonCropEdits(sparseWire)).toBe(true);
+    const extracted = extractSections(sparseWire, ['tone', 'optics']);
+    expect(extracted.tone.exposure).toBeCloseTo(0.45, 2);
+    expect(extracted.optics.enabled).toBe(false);
+    const applied = applySections(defaultRecipe(), sparseWire, ['wb', 'color']);
+    expect(applied.wb.temp).toBe(6300);
+    expect(applied.color.vibrance).toBe(14);
+  });
 });
