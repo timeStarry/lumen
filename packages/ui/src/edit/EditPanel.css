@@ -297,35 +297,70 @@
 
 .edit-clip-tri {
   position: absolute;
-  top: var(--nl-s-1);
-  width: 10px;
-  height: 10px;
-  border: 1px solid var(--nl-line-strong);
-  border-radius: var(--nl-r-thumb);
-  background: var(--nl-raised);
+  top: 0;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--nl-r-xs);
+  background: transparent;
   cursor: pointer;
   z-index: 2;
   padding: 0;
 }
 
 .edit-clip-tri.left {
-  left: var(--nl-s-1);
+  left: 0;
 }
 
 .edit-clip-tri.right {
-  right: var(--nl-s-1);
+  right: 0;
 }
 
-.edit-clip-tri.left.warn,
-.edit-clip-tri.left.active {
-  background: var(--nl-clip-shadow);
-  border-color: var(--nl-clip-shadow);
+.edit-clip-tri svg {
+  display: block;
+  overflow: visible;
 }
 
-.edit-clip-tri.right.warn,
-.edit-clip-tri.right.active {
-  background: var(--nl-clip-highlight);
-  border-color: var(--nl-clip-highlight);
+.edit-clip-tri polygon {
+  fill: transparent;
+  stroke: var(--nl-v-text-3);
+  stroke-width: 1.2;
+  transition: fill var(--nl-d-fast) var(--nl-ease), stroke var(--nl-d-fast) var(--nl-ease);
+}
+
+.edit-clip-tri:hover polygon {
+  stroke: var(--nl-v-text);
+}
+
+.edit-clip-tri.left.warn polygon {
+  fill: var(--nl-clip-shadow);
+  stroke: var(--nl-clip-shadow);
+}
+
+.edit-clip-tri.right.warn polygon {
+  fill: var(--nl-clip-highlight);
+  stroke: var(--nl-clip-highlight);
+}
+
+.edit-clip-tri.left.active polygon {
+  fill: var(--nl-clip-shadow);
+  stroke: var(--nl-v-ring);
+  stroke-width: 1.5;
+}
+
+.edit-clip-tri.right.active polygon {
+  fill: var(--nl-clip-highlight);
+  stroke: var(--nl-v-ring);
+  stroke-width: 1.5;
+}
+
+.edit-panel-scroll .edit-auto-bar {
+  margin: var(--nl-s-2) 0 var(--nl-s-1);
+  padding: var(--nl-s-2) 0 var(--nl-s-3);
+  border-bottom: 1px solid var(--nl-line);
 }
 
 .edit-panel-scroll {
@@ -497,87 +532,6 @@
   background: var(--nl-hover);
 }
 
-/* Auxiliary Popovers */
-.edit-popover {
-  position: absolute;
-  left: var(--nl-s-3);
-  right: var(--nl-s-3);
-  bottom: 120px;
-  background: var(--nl-canvas);
-  border: 1px solid var(--nl-line-strong);
-  border-radius: var(--nl-r-md);
-  padding: var(--nl-s-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--nl-s-2);
-  z-index: 12;
-}
-
-.edit-popover-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: var(--nl-t-12);
-  font-weight: 500;
-  color: var(--nl-text);
-}
-
-.edit-popover-form {
-  display: flex;
-  align-items: center;
-  gap: var(--nl-s-2);
-}
-
-.edit-popover-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.edit-popover-list {
-  max-height: 160px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--nl-s-1);
-}
-
-.edit-list-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--nl-s-2);
-}
-
-.edit-list-main {
-  flex: 1;
-  min-width: 0;
-  text-align: left;
-  background: transparent;
-  border: none;
-  padding: var(--nl-s-1) var(--nl-s-2);
-  border-radius: var(--nl-r-xs);
-  color: var(--nl-text);
-  font: inherit;
-  font-size: var(--nl-t-12);
-  cursor: pointer;
-}
-
-.edit-list-main:hover {
-  background: var(--nl-hover);
-}
-
-.edit-section-checks {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--nl-s-2);
-}
-
-.edit-empty {
-  margin: 0;
-  font-size: var(--nl-t-11);
-  color: var(--nl-text-3);
-}
-
 /* Sticky Bottom Footer */
 .edit-panel-footer {
   display: flex;
@@ -613,4 +567,8 @@
 .edit-footer-tools .nl-btn.is-active {
   background: var(--nl-pressed);
   box-shadow: inset 0 0 0 1px var(--nl-ring);
+}
+
+.edit-reset-all-btn:not(:disabled):hover {
+  color: var(--nl-reject);
 }

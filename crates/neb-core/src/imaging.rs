@@ -2105,7 +2105,11 @@ pub fn export_with_edit(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if options.create_parent_dir && !parent.exists() && parent.parent().is_some_and(Path::is_dir) {
-        std::fs::create_dir(parent).context("E_IO: Cannot create export subfolder")?;
+        if let Err(err) = std::fs::create_dir(parent) {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err).context("E_IO: Cannot create export subfolder");
+            }
+        }
     }
     ensure!(
         parent.is_dir(),
@@ -2161,7 +2165,9 @@ pub fn export_with_edit(
                     ExportColorSpace::AdobeRgb => crate::icc::KnownGamut::AdobeRgb,
                     ExportColorSpace::Preserve => unreachable!(),
                 };
-                if let Some(source_gamut) = crate::icc::detect_gamut(frame.icc.as_deref()) {
+                let source_gamut = crate::icc::detect_gamut(frame.icc.as_deref())
+                    .unwrap_or(crate::icc::KnownGamut::Srgb);
+                if source_gamut != target_gamut {
                     crate::icc::convert_rgb_image(&mut rgb, source_gamut, target_gamut);
                 }
                 Some(match target_gamut {
@@ -2191,8 +2197,9 @@ pub fn export_with_edit(
             e.error
         )
     })?;
+    let display_path = dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
     Ok(json!({
-        "path": dunce::canonicalize(destination)?.to_string_lossy(),
+        "path": display_path.to_string_lossy(),
         "width": width,
         "height": height,
         "quality": options.quality,
@@ -2250,8 +2257,9 @@ pub fn export_original_from_reader(
             e.error
         )
     })?;
+    let display_path = dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
     Ok(json!({
-        "path": dunce::canonicalize(destination)?.to_string_lossy(),
+        "path": display_path.to_string_lossy(),
         "bytes": copied,
     }))
 }

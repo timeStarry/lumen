@@ -1,74 +1,54 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
 import {
-  chooseModelFile,
   chooseSkillExportPath,
-  execute,
   exportCliSkill,
   getCliStatus,
   installCliToPath,
   probeCli,
   uninstallCliFromPath,
-  type AiPackView,
-  type AiPacksSnapshot,
   type CliProbeResult,
   type CliStatus,
 } from '../api';
 import { errorMessage } from '../model';
-import { Badge, Banner, Button, Group, ListRow } from '../ui';
+import { Badge, Banner, Button, Group, IconButton, ListRow } from '../ui';
 import './AiWorkspaceSection.css';
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${bytes} B`;
-}
-
-function engineLabel(engine: string): string {
-  if (engine.startsWith('onnx:')) return `ONNX 加速（${engine.slice(5)}）`;
-  switch (engine) {
-    case 'builtin:lsd':
-      return '内置纯 Rust LSD 调平';
-    case 'builtin:oklab':
-      return '内置 OKLab 感知调色';
-    case 'builtin:haar_mad':
-      return '内置 Haar 小波降噪';
-    default:
-      return engine;
-  }
-}
-
-function packStatusBadge(pack: AiPackView): { tone: 'neutral' | 'pick' | 'reject'; text: string } {
-  if (pack.status === 'installed') return { tone: 'pick', text: '已安装' };
-  if (pack.status === 'corrupted') return { tone: 'reject', text: '校验异常' };
-  return { tone: 'neutral', text: '未安装' };
-}
 
 export default function AiWorkspaceSection() {
   const [cli, setCli] = createSignal<CliStatus | null>(null);
   const [probe, setProbe] = createSignal<CliProbeResult | null>(null);
-  const [packsSnap, setPacksSnap] = createSignal<AiPacksSnapshot | null>(null);
   const [busyKey, setBusyKey] = createSignal<string>('');
   const [notice, setNotice] = createSignal<{ tone: 'info' | 'ok' | 'err'; text: string } | null>(
     null,
   );
 
-  async function refreshAll(verify = false) {
+  const cmdName = () => cli()?.command_name || 'lumen-cli';
+
+  const quickCommands = () => [
+    {
+      cmd: `${cmdName()} skill`,
+      desc: '输出完整 Agent 工作流与安全护栏',
+    },
+    {
+      cmd: `${cmdName()} ai-context --id <id> --profile ai-edit --out-dir ./tmp-ai`,
+      desc: '一次获取元数据、光学诊断与 ~80 KB sRGB 代理图',
+    },
+    {
+      cmd: `${cmdName()} auto --id <id> --style natural --strength 80 --dry-run`,
+      desc: '零落盘试算内置一键智能优化',
+    },
+  ];
+
+  async function refreshAll() {
     try {
-      const [cliRes, packsRes] = await Promise.all([
-        getCliStatus(),
-        execute<AiPacksSnapshot>(verify ? 'ai.packs.verify' : 'ai.packs.list', {}),
-      ]);
+      const cliRes = await getCliStatus();
       setCli(cliRes);
-      setPacksSnap(packsRes);
     } catch (err) {
-      setNotice({ tone: 'err', text: errorMessage(err) || '无法读取智能引擎状态' });
+      setNotice({ tone: 'err', text: errorMessage(err) || '无法读取 CLI 状态' });
     }
   }
 
   onMount(() => {
-    void refreshAll(false);
+    void refreshAll();
   });
 
   async function togglePathInstall() {
@@ -107,18 +87,22 @@ export default function AiWorkspaceSection() {
     }
   }
 
+  async function copyText(text: string, okText: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice({ tone: 'ok', text: okText });
+    } catch {
+      setNotice({ tone: 'info', text: '当前环境禁止写入剪贴板，请手动复制或导出 SKILL.md' });
+    }
+  }
+
   async function copyAgentPrompt() {
     const status = cli();
     if (!status) return;
-    try {
-      await navigator.clipboard.writeText(status.agent_prompt);
-      setNotice({
-        tone: 'ok',
-        text: '已复制 AI Agent 引导指令（可直接粘贴至 Antigravity / Claude Code / Codex）',
-      });
-    } catch {
-      setNotice({ tone: 'info', text: '当前环境禁止写入剪贴板，请使用「导出 SKILL.md」' });
-    }
+    await copyText(
+      status.agent_prompt,
+      '已复制 AI Agent 引导指令（可直接粘贴至 Antigravity / Claude Code / Codex）',
+    );
   }
 
   async function handleExportSkill() {
@@ -132,68 +116,6 @@ export default function AiWorkspaceSection() {
       setNotice({ tone: 'ok', text: `已导出 Agent 技能指南至 ${saved}` });
     } catch (err) {
       setNotice({ tone: 'err', text: errorMessage(err) || '导出 SKILL.md 失败' });
-    } finally {
-      setBusyKey('');
-    }
-  }
-
-  async function handleInstallPack(pack: AiPackView) {
-    if (busyKey()) return;
-    setBusyKey(`install:${pack.id}`);
-    setNotice(null);
-    try {
-      const filePath = await chooseModelFile(pack.display_name);
-      if (!filePath) return;
-      const res = await execute<{ pack: AiPackView; snapshot: AiPacksSnapshot }>(
-        'ai.packs.install',
-        { id: pack.id, path: filePath },
-      );
-      setPacksSnap(res.snapshot);
-      setNotice({
-        tone: 'ok',
-        text: `已导入并校验「${pack.display_name}」（SHA-256 已记录，仅存受管目录）`,
-      });
-    } catch (err) {
-      setNotice({ tone: 'err', text: errorMessage(err) || `导入「${pack.display_name}」失败` });
-    } finally {
-      setBusyKey('');
-    }
-  }
-
-  async function handleRemovePack(pack: AiPackView) {
-    if (busyKey()) return;
-    setBusyKey(`remove:${pack.id}`);
-    setNotice(null);
-    try {
-      const res = await execute<{ pack: AiPackView; snapshot: AiPacksSnapshot }>(
-        'ai.packs.remove',
-        { id: pack.id },
-      );
-      setPacksSnap(res.snapshot);
-      setNotice({ tone: 'ok', text: `已移除「${pack.display_name}」并清理关联受管缓存` });
-    } catch (err) {
-      setNotice({ tone: 'err', text: errorMessage(err) || `移除「${pack.display_name}」失败` });
-    } finally {
-      setBusyKey('');
-    }
-  }
-
-  async function handleVerifyAll() {
-    if (busyKey()) return;
-    setBusyKey('verify-all');
-    setNotice(null);
-    try {
-      const snap = await execute<AiPacksSnapshot>('ai.packs.verify', {});
-      setPacksSnap(snap);
-      const broken = snap.packs.filter((p) => p.status === 'corrupted');
-      setNotice({
-        tone: broken.length ? 'err' : 'ok',
-        text: broken.length
-          ? `检测到 ${broken.length} 个扩展包校验异常，请重新导入或移除`
-          : `全部已安装扩展包校验通过（共 ${snap.runtime.installed_count} 个）`,
-      });
-    } catch (err) {
-      setNotice({ tone: 'err', text: errorMessage(err) || '校验失败' });
     } finally {
       setBusyKey('');
     }
@@ -218,7 +140,7 @@ export default function AiWorkspaceSection() {
             cli()?.binary_path ? (
               <span class="ai-pack-path">{cli()!.binary_path}</span>
             ) : (
-              '随 Lumen 桌面版同目录分发，为多模态 AI Agent 提供低体积 sRGB 视觉代理（~80 KB）、联系表与可回滚批修能力。'
+              '随 Lumen 桌面版同目录分发，为多模态 AI Agent 提供低体积 sRGB 视觉代理（~80 KB）、联系表与可原子回滚的批量调色能力。'
             )
           }
           control={
@@ -278,18 +200,22 @@ export default function AiWorkspaceSection() {
         />
 
         <div class="ai-code-card" aria-label="Agent 自举命令速览">
-          <div class="ai-code-line">
-            <code>neb skill</code>
-            <span>输出完整 Agent 工作流与安全护栏</span>
-          </div>
-          <div class="ai-code-line">
-            <code>neb ai-context --id &lt;id&gt; --profile ai-edit --out-dir ./tmp-ai</code>
-            <span>一次获取元数据、光学诊断与 ~80 KB sRGB 代理图</span>
-          </div>
-          <div class="ai-code-line">
-            <code>neb auto --id &lt;id&gt; --style natural --strength 80 --dry-run</code>
-            <span>零落盘试算内置一键智能优化</span>
-          </div>
+          <For each={quickCommands()}>
+            {(item) => (
+              <div class="ai-code-line">
+                <div class="ai-code-cmd-wrap">
+                  <code>{item.cmd}</code>
+                  <IconButton
+                    size="sm"
+                    icon="copy"
+                    label={`复制命令 ${item.cmd}`}
+                    onClick={() => void copyText(item.cmd, `已复制：${item.cmd}`)}
+                  />
+                </div>
+                <span>{item.desc}</span>
+              </div>
+            )}
+          </For>
           <Show when={probe()}>
             {(p) => (
               <div class="ai-code-line">
@@ -301,99 +227,17 @@ export default function AiWorkspaceSection() {
         </div>
       </Group>
 
-      <Group title="可选本地 AI 增强扩展包（零膨胀按需安装）">
+      <Group title="内置光学与智能引擎">
         <ListRow
-          title="引擎与受管目录"
-          description={
-            packsSnap() ? (
-              <>
-                <span>
-                  主程序始终保持零膨胀轻量体积；未安装可选 ONNX 模型时自动使用内置纯 Rust
-                  光学引擎（LSD / FFCC / OKLab / 小波降噪）。模型与降噪缓存仅存于受管目录，绝不污染照片目录。
-                </span>
-                <div class="ai-pack-meta">
-                  <span class="ai-pack-path">{packsSnap()!.runtime.packs_dir}</span>
-                </div>
-              </>
-            ) : (
-              '正在读取本地扩展包状态…'
-            )
-          }
+          title="纯本地白盒计算引擎"
+          description="所有自动调平（LSD 直线检测）、白平衡（FFCC）、光影色彩（OKLab 感知均衡）、小波降噪与镜头库校正均由内置纯 Rust 引擎在本地离线完成，直接输出可微调的标准滑块参数，绝不上传原片或污染照片目录。"
           control={
             <div class="ai-status-cluster">
-              <Badge tone={packsSnap()?.runtime.runtime_available ? 'pick' : 'neutral'}>
-                {packsSnap()?.runtime.runtime_available ? 'ONNX Runtime 就绪' : '内置纯 Rust 引擎'}
-              </Badge>
-              <Show when={(packsSnap()?.runtime.installed_count ?? 0) > 0}>
-                <Badge tone="neutral">
-                  已用 {formatBytes(packsSnap()!.runtime.total_installed_bytes)}
-                </Badge>
-              </Show>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={Boolean(busyKey())}
-                busy={busyKey() === 'verify-all'}
-                onClick={() => void handleVerifyAll()}
-              >
-                SHA-256 校验
-              </Button>
+              <Badge tone="pick">内置纯 Rust 引擎</Badge>
+              <Badge tone="neutral">完全离线</Badge>
             </div>
           }
         />
-
-        <For each={packsSnap()?.packs ?? []}>
-          {(pack) => {
-            const badge = () => packStatusBadge(pack);
-            return (
-              <ListRow
-                title={pack.display_name}
-                description={
-                  <>
-                    <span>{pack.description}</span>
-                    <div class="ai-pack-meta">
-                      <span>当前生效：{engineLabel(pack.active_engine)}</span>
-                      <span>·</span>
-                      <span>
-                        {pack.installed_bytes
-                          ? `已安装 ${formatBytes(pack.installed_bytes)}`
-                          : `约 ${formatBytes(pack.estimated_bytes)}`}
-                      </span>
-                      <Show when={pack.issue}>
-                        {(issue) => <span>· {issue()}</span>}
-                      </Show>
-                    </div>
-                  </>
-                }
-                control={
-                  <div class="ai-status-cluster">
-                    <Badge tone={badge().tone}>{badge().text}</Badge>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={Boolean(busyKey())}
-                      busy={busyKey() === `install:${pack.id}`}
-                      onClick={() => void handleInstallPack(pack)}
-                    >
-                      {pack.status === 'installed' ? '替换模型…' : '导入本地 .onnx…'}
-                    </Button>
-                    <Show when={pack.status !== 'not_installed'}>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={Boolean(busyKey())}
-                        busy={busyKey() === `remove:${pack.id}`}
-                        onClick={() => void handleRemovePack(pack)}
-                      >
-                        移除
-                      </Button>
-                    </Show>
-                  </div>
-                }
-              />
-            );
-          }}
-        </For>
       </Group>
     </div>
   );

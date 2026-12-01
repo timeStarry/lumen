@@ -41,6 +41,7 @@ import LibrarySidebar, {
 import AppShell from './AppShell';
 import LibrariesOverview from './LibrariesOverview';
 import BatchDock from './BatchDock';
+import { readEditSavePreferences } from './edit-preferences';
 import { readRecipeClipboard } from './edit/recipe';
 import TaskPill from './TaskPill';
 import { createTaskCenter } from './tasks';
@@ -1152,8 +1153,21 @@ export default function ManagementApp() {
     }
   }
   const [batchAutoBusy, setBatchAutoBusy] = createSignal(false);
+  function resolveBatchEditIds(selected: string[]): string[] {
+    const preferRaw = readEditSavePreferences().pairTarget === 'prefer_raw';
+    if (!preferRaw) return selected;
+    const byId = new Map(assets().map((item) => [item.id, item]));
+    return selected.map((assetId) => {
+      const item = byId.get(assetId);
+      if (item && item.kind !== 'raw' && Array.isArray(item.variants) && item.variants.length === 2) {
+        const rawVariant = item.variants.find((v) => v.kind === 'raw');
+        if (rawVariant) return rawVariant.id;
+      }
+      return assetId;
+    });
+  }
   async function batchAutoEdits() {
-    const ids = [...selectedIds()];
+    const ids = resolveBatchEditIds([...selectedIds()]);
     if (!ids.length || batchAutoBusy()) return;
     setBatchAutoBusy(true);
     try {
@@ -1189,7 +1203,7 @@ export default function ManagementApp() {
     }
   }
   async function batchPasteEdits() {
-    const ids = [...selectedIds()];
+    const ids = resolveBatchEditIds([...selectedIds()]);
     if (!ids.length) return;
     const clip = readRecipeClipboard();
     if (!clip) {
@@ -1227,7 +1241,7 @@ export default function ManagementApp() {
   }
 
   async function batchResetEdits() {
-    const ids = [...selectedIds()];
+    const ids = resolveBatchEditIds([...selectedIds()]);
     if (!ids.length) return;
     try {
       const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
@@ -1761,7 +1775,7 @@ export default function ManagementApp() {
       assets().find((item) => item.id === asset.id) ||
       (detail()?.asset?.id === asset.id ? detail()?.asset || undefined : undefined);
     change ||= changedAssetFields(previous, asset) || (!previous ? 'refresh' : undefined);
-    if (change === 'crop' || change === 'refresh')
+    if (change === 'crop' || change === 'edit' || change === 'refresh')
       revisions.set(asset.id, asset.preview_revision || Date.now());
     asset = { ...asset, preview_revision: revisions.get(asset.id) };
     const reconcileList = needsCatalogReconcile(listOptions(), change, previous, asset);

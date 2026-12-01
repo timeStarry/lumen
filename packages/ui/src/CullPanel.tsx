@@ -136,15 +136,6 @@ export function CullBar(props: {
         </Show>
       </div>
       <div class="cull-bar-section cull-bar-end">
-        <Show when={props.hasStrip && props.onToggleStrip}>
-          <IconButton
-            size="sm"
-            icon="photo"
-            label={props.stripVisible ? '隐藏底部胶片条' : '显示底部胶片条'}
-            pressed={props.stripVisible}
-            onClick={() => props.onToggleStrip!()}
-          />
-        </Show>
         <Button size="sm" variant="primary" icon="checks" onClick={() => props.onFinish()}>
           完成选片
         </Button>

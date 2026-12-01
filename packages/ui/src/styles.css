@@ -573,7 +573,7 @@ kbd {
   white-space: nowrap;
 }
 .thumbnail-caption small {
-  color: var(--nl-warn);
+  color: var(--nl-star);
   margin-left: auto;
   letter-spacing: 1px;
   white-space: nowrap;
@@ -1892,6 +1892,10 @@ kbd {
   margin: 0 2px var(--nl-s-2) var(--nl-s-2);
   color: var(--nl-text-3);
   font-size: var(--nl-t-12);
+  white-space: nowrap;
+}
+.library-sidebar-head > * {
+  white-space: nowrap;
 }
 .library-sidebar-head .icon-button {
   width: var(--nl-h-xs);

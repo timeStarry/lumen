@@ -245,6 +245,12 @@
   position: absolute;
   background: var(--nl-v-ring);
   z-index: 7;
+  touch-action: none;
+}
+
+.edit-split-handle::before {
+  content: '';
+  position: absolute;
 }
 
 .edit-split-handle.is-vertical {
@@ -255,12 +261,44 @@
   transform: translateX(-1px);
 }
 
+.edit-split-handle.is-vertical::before {
+  inset: 0 -11px;
+}
+
 .edit-split-handle.is-horizontal {
   left: 0;
   right: 0;
   height: 2px;
   cursor: ns-resize;
   transform: translateY(-1px);
+}
+
+.edit-split-handle.is-horizontal::before {
+  inset: -11px 0;
+}
+
+.edit-split-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--nl-r-pill);
+  border: 1.5px solid var(--nl-v-ring);
+  background: var(--nl-v-overlay);
+  color: var(--nl-v-text);
+  box-shadow: inset 0 0 0 1px var(--nl-v-highlight);
+  transition: transform var(--nl-d-fast) var(--nl-ease);
+  pointer-events: none;
+}
+
+.edit-split-handle:hover .edit-split-knob,
+.edit-split-handle:active .edit-split-knob {
+  transform: translate(-50%, -50%) scale(1.08);
 }
 
 .edit-split-badge {

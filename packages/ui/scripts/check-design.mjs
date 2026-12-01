@@ -151,16 +151,54 @@ function walk(dir, ext, out = []) {
   return out;
 }
 
+/** Extracts all `--nl-*` token definitions from `src/tokens.css`. */
+export function collectDefinedTokens(tokensCss) {
+  const tokens = new Set();
+  for (const match of tokensCss.matchAll(/(--nl-[a-z0-9-]+)\s*:/gi)) {
+    tokens.add(match[1]);
+  }
+  return tokens;
+}
+
+/** Checks that every `var(--nl-*)` referenced in CSS exists in `src/tokens.css`. */
+export function checkUndefinedTokens(path, text, definedTokens) {
+  if (!definedTokens || definedTokens.size === 0) return [];
+  const stripped = text.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '));
+  const findings = [];
+  stripped.split('\n').forEach((lineText, idx) => {
+    for (const match of lineText.matchAll(/var\(\s*(--nl-[a-z0-9-]+)\s*([,)])/gi)) {
+      const token = match[1];
+      const hasFallback = match[2] === ',';
+      if (!hasFallback && !definedTokens.has(token)) {
+        findings.push({
+          line: idx + 1,
+          rule: 'undefined-token',
+          snippet: `var(${token}) is not defined in src/tokens.css`,
+        });
+      }
+    }
+  });
+  return findings;
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const allow = new Set(
     JSON.parse(readFileSync(new URL('./design-allowlist.json', import.meta.url), 'utf8')),
   );
+  const definedTokens = collectDefinedTokens(
+    readFileSync(join(root, 'src', 'tokens.css'), 'utf8'),
+  );
   let failed = 0;
   for (const file of walk(join(root, 'src'), '.css')) {
     const path = relative(root, file).split(sep).join('/');
+    const cssText = readFileSync(file, 'utf8');
+    for (const finding of checkUndefinedTokens(path, cssText, definedTokens)) {
+      failed++;
+      console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
+    }
     if (allow.has(path)) continue;
-    for (const finding of checkCss(path, readFileSync(file, 'utf8'))) {
+    for (const finding of checkCss(path, cssText)) {
       failed++;
       console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
     }

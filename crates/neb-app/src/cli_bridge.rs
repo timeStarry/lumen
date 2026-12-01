@@ -173,18 +173,32 @@ fn run_hidden_powershell(script: &str, extra_env: Option<(&str, &str)>) -> Resul
 }
 
 #[cfg(target_os = "windows")]
-fn read_user_path() -> String {
+fn read_user_path() -> Result<String, String> {
+    // Read raw unexpanded HKCU\Environment\Path directly so `%USERPROFILE%` tokens
+    // are never flattened and we NEVER fall back to the merged Machine+User process PATH.
     run_hidden_powershell(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Environment]::GetEnvironmentVariable('Path','User')",
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+         $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$false); \
+         if ($null -eq $k) { '' } else { \
+           $v=$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+           $k.Close(); \
+           if ($null -eq $v) { '' } else { [string]$v } \
+         }",
         None,
     )
-    .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
 }
 
 #[cfg(target_os = "windows")]
 fn write_user_path(next: &str) -> Result<(), String> {
+    // Preserve REG_EXPAND_SZ when writing back and broadcast WM_SETTINGCHANGE.
     run_hidden_powershell(
-        "[Environment]::SetEnvironmentVariable('Path', $env:LUMEN_NEXT_PATH, 'User')",
+        "$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); \
+         $kind=[Microsoft.Win32.RegistryValueKind]::ExpandString; \
+         $k.SetValue('Path',$env:LUMEN_NEXT_PATH,$kind); \
+         $k.Close(); \
+         Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\",SetLastError=true,CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);'; \
+         $res=[UIntPtr]::Zero; \
+         [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,1000,[ref]$res)",
         Some(("LUMEN_NEXT_PATH", next)),
     )?;
     Ok(())
@@ -204,9 +218,10 @@ fn check_on_path(bin_dir: &Path) -> bool {
     let dir_str = clean_display_path(bin_dir);
     #[cfg(target_os = "windows")]
     {
-        let user_path = read_user_path();
-        if path_contains_dir(&user_path, &dir_str, ';', true) {
-            return true;
+        if let Ok(user_path) = read_user_path() {
+            if path_contains_dir(&user_path, &dir_str, ';', true) {
+                return true;
+            }
         }
         let proc_path = std::env::var("PATH").unwrap_or_default();
         path_contains_dir(&proc_path, &dir_str, ';', true)
@@ -303,7 +318,8 @@ pub async fn cli_install_path(service: State<'_, Arc<Service>>) -> Result<CliSta
         {
             let _ = bin;
             let dir_str = clean_display_path(&dir);
-            let current = read_user_path();
+            let current = read_user_path()
+                .map_err(|m| err("E_OPERATION", format!("读取用户 PATH 失败，已中止写入：{m}")))?;
             let (next, changed) = add_dir_to_path_str(&current, &dir_str, ';', true);
             if changed {
                 write_user_path(&next).map_err(|m| err("E_OPERATION", m))?;
@@ -343,7 +359,8 @@ pub async fn cli_uninstall_path(
         #[cfg(target_os = "windows")]
         {
             let dir_str = clean_display_path(&dir);
-            let current = read_user_path();
+            let current = read_user_path()
+                .map_err(|m| err("E_OPERATION", format!("读取用户 PATH 失败，已中止移出：{m}")))?;
             let (next, changed) = remove_dir_from_path_str(&current, &dir_str, ';', true);
             if changed {
                 write_user_path(&next).map_err(|m| err("E_OPERATION", m))?;
@@ -372,6 +389,20 @@ pub async fn cli_export_skill(path: String) -> Result<String, CommandError> {
     }
     tauri::async_runtime::spawn_blocking(move || -> Result<String, CommandError> {
         let target = PathBuf::from(&trimmed);
+        if !target.is_absolute() {
+            return Err(err("E_INVALID", "导出路径必须是绝对路径"));
+        }
+        if target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(err("E_INVALID", "导出路径不允许包含相对上级目录（..）"));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(err("E_INVALID", "目标路径不能是符号链接或目录"));
+            }
+        }
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)

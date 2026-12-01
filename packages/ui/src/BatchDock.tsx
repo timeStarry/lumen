@@ -1,4 +1,4 @@
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import Icon from './Icon';
 import type { ColorLabel, Flag } from './model';
 import { COLOR_LABEL_NAMES } from './undo';
@@ -9,7 +9,8 @@ const BATCH_COLORS: Array<Exclude<ColorLabel, 'none'>> = ['red', 'yellow', 'gree
 
 /**
  * Floating glass batch-action dock shown when 2+ photos are selected.
- * Replaces the old inline top toolbar so multi-selection never shifts the grid vertically.
+ * Converges edit & export actions into compact upward menus so the dock stays a single
+ * crisp row across 1280px+ desktop viewports without colliding with centered HUD pills.
  */
 export default function BatchDock(props: {
   count: number;
@@ -30,9 +31,41 @@ export default function BatchDock(props: {
   onClear: () => void;
 }) {
   const [hoverRating, setHoverRating] = createSignal(0);
+  const [openMenu, setOpenMenu] = createSignal<'edit' | 'export' | null>(null);
+  let dockRef: HTMLElement | undefined;
+
+  onMount(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (!openMenu()) return;
+      if (dockRef && e.target instanceof Node && !dockRef.contains(e.target)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && openMenu()) {
+        setOpenMenu(null);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    onCleanup(() => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    });
+  });
+
+  const hasEditActions = () => Boolean(props.onAutoEdits || props.onPasteEdits || props.onResetEdits);
+
   return (
     <Show when={props.count > 1}>
       <FloatingDock label="批量操作" class="library-batch batch-dock">
+        <span
+          ref={(el) => {
+            dockRef = el.parentElement ?? el;
+          }}
+          style={{ display: 'none' }}
+          aria-hidden="true"
+        />
         <b class="batch-dock-count">已选 {props.count.toLocaleString()} 张</b>
         <span class="batch-dock-sep" aria-hidden="true" />
         <span
@@ -52,26 +85,16 @@ export default function BatchDock(props: {
                     : (props.sharedRating ?? 0) >= value,
                 }}
                 aria-label={`将所选照片评为 ${value} 星`}
-                title={`${value} 星`}
+                title={props.sharedRating === value ? `${value} 星（再次点击清除）` : `${value} 星`}
                 onMouseEnter={() => setHoverRating(value)}
                 onFocus={() => setHoverRating(value)}
                 onBlur={() => setHoverRating(0)}
-                onClick={() => props.onMark({ rating: value })}
+                onClick={() => props.onMark({ rating: props.sharedRating === value ? 0 : value })}
               >
                 <Icon name="star" size={15} />
               </button>
             )}
           </For>
-          <Button
-            size="sm"
-            variant="ghost"
-            class="batch-compact-btn"
-            aria-label="清除所选照片评级"
-            title="清除评级"
-            onClick={() => props.onMark({ rating: 0 })}
-          >
-            无星
-          </Button>
         </span>
         <span class="batch-dock-sep" aria-hidden="true" />
         <span class="library-batch-group" role="group" aria-label="批量旗标">
@@ -93,15 +116,12 @@ export default function BatchDock(props: {
           >
             淘汰
           </Button>
-          <Button
+          <IconButton
             size="sm"
-            variant="ghost"
             icon="flag-off"
-            class="batch-compact-btn"
+            label="清除旗标"
             onClick={() => props.onMark({ flag: 'none' })}
-          >
-            清除旗标
-          </Button>
+          />
         </span>
         <span class="batch-dock-sep" aria-hidden="true" />
         <span class="library-batch-group" role="group" aria-label="批量色标">
@@ -118,65 +138,89 @@ export default function BatchDock(props: {
               </button>
             )}
           </For>
-          <Button
+          <IconButton
             size="sm"
-            variant="ghost"
-            class="batch-compact-btn"
-            aria-label="清除所选照片色标"
+            icon="close"
+            label="清除色标"
             onClick={() => props.onMark({ color_label: 'none' })}
-          >
-            无色
-          </Button>
+          />
         </span>
-        <Show when={props.onAutoEdits || props.onPasteEdits || props.onResetEdits}>
+
+        <Show when={hasEditActions()}>
           <span class="batch-dock-sep" aria-hidden="true" />
-          <span class="library-batch-group" role="group" aria-label="批量编辑">
-            <Show when={props.onAutoEdits}>
-              <Button
-                size="sm"
-                variant="ghost"
-                class="batch-compact-btn"
-                busy={props.autoBusy}
-                onClick={() => props.onAutoEdits!()}
-              >
-                一键优化
-              </Button>
-            </Show>
-            <Show when={props.onPasteEdits}>
-              <Button
-                size="sm"
-                variant="ghost"
-                class="batch-compact-btn"
-                icon="adjustments-horizontal"
-                onClick={() => props.onPasteEdits!()}
-              >
-                粘贴调色
-              </Button>
-            </Show>
-            <Show when={props.onResetEdits}>
-              <Button
-                size="sm"
-                variant="ghost"
-                class="batch-compact-btn"
-                onClick={() => props.onResetEdits!()}
-              >
-                重置编辑
-              </Button>
-            </Show>
-          </span>
-        </Show>
-        <Show when={props.onCollect || props.onRemoveFromCollection}>
-          <span class="batch-dock-sep" aria-hidden="true" />
-          <Show when={props.onCollect}>
+          <div class="batch-menu-anchor">
             <Button
               size="sm"
               variant="ghost"
+              icon="wand"
               class="batch-compact-btn"
-              icon="folder-plus"
-              onClick={() => props.onCollect!()}
+              busy={props.autoBusy}
+              aria-haspopup="menu"
+              aria-expanded={openMenu() === 'edit'}
+              onClick={() => setOpenMenu((m) => (m === 'edit' ? null : 'edit'))}
             >
-              加入精选集…
+              调色
+              <Icon name="chevron-down" size={12} />
             </Button>
+            <Show when={openMenu() === 'edit'}>
+              <div class="batch-popover-menu" role="menu" aria-label="批量调色操作">
+                <Show when={props.onAutoEdits}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="batch-popover-item"
+                    disabled={props.autoBusy}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      props.onAutoEdits!();
+                    }}
+                  >
+                    <Icon name="wand" size={14} />
+                    <span>一键优化</span>
+                  </button>
+                </Show>
+                <Show when={props.onPasteEdits}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="batch-popover-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      props.onPasteEdits!();
+                    }}
+                  >
+                    <Icon name="clipboard" size={14} />
+                    <span>粘贴调色</span>
+                  </button>
+                </Show>
+                <Show when={props.onResetEdits}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="batch-popover-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      props.onResetEdits!();
+                    }}
+                  >
+                    <Icon name="restore" size={14} />
+                    <span>重置编辑</span>
+                  </button>
+                </Show>
+              </div>
+            </Show>
+          </div>
+        </Show>
+
+        <Show when={props.onCollect || props.onRemoveFromCollection}>
+          <span class="batch-dock-sep" aria-hidden="true" />
+          <Show when={props.onCollect}>
+            <IconButton
+              size="sm"
+              icon="folder-plus"
+              label="加入精选集…"
+              onClick={() => props.onCollect!()}
+            />
           </Show>
           <Show when={props.onRemoveFromCollection}>
             <Button
@@ -189,29 +233,56 @@ export default function BatchDock(props: {
             </Button>
           </Show>
         </Show>
+
         <span class="batch-dock-sep" aria-hidden="true" />
         <span class="library-batch-group batch-action-tail">
-          <Button
-            size="sm"
-            class="batch-compact-btn"
-            icon="download"
-            disabled={props.exportBusy}
-            onClick={() => props.onExport()}
-          >
-            导出原片…
-          </Button>
-          <Show when={props.onExportPreset}>
+          <div class="batch-menu-anchor">
             <Button
               size="sm"
-              variant="ghost"
-              class="batch-compact-btn"
+              variant="secondary"
               icon="export"
+              class="batch-compact-btn"
               disabled={props.exportBusy}
-              onClick={() => props.onExportPreset!()}
+              aria-haspopup="menu"
+              aria-expanded={openMenu() === 'export'}
+              onClick={() => setOpenMenu((m) => (m === 'export' ? null : 'export'))}
             >
-              导出 JPEG…
+              导出
+              <Icon name="chevron-down" size={12} />
             </Button>
-          </Show>
+            <Show when={openMenu() === 'export'}>
+              <div class="batch-popover-menu align-end" role="menu" aria-label="批量导出选项">
+                <Show when={props.onExportPreset}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="batch-popover-item"
+                    disabled={props.exportBusy}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      props.onExportPreset!();
+                    }}
+                  >
+                    <Icon name="export" size={14} />
+                    <span>导出成片（JPEG）…</span>
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="batch-popover-item"
+                  disabled={props.exportBusy}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    props.onExport();
+                  }}
+                >
+                  <Icon name="download" size={14} />
+                  <span>导出原片…</span>
+                </button>
+              </div>
+            </Show>
+          </div>
           <Show when={props.canTrash}>
             <Button
               size="sm"
@@ -221,7 +292,7 @@ export default function BatchDock(props: {
               disabled={props.trashBusy}
               onClick={() => props.onTrash()}
             >
-              移到废纸篓
+              删除
             </Button>
           </Show>
           <IconButton size="sm" icon="close" label="取消选择" onClick={() => props.onClear()} />

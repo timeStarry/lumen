@@ -9,8 +9,10 @@ use crate::{Crop, EditBatchSummary, EditPreset, EditRecipe, EditSnapshot};
 
 use super::{id, parse, Core};
 
-const VALID_SECTIONS: &[&str] = &["all", "geometry", "optics", "wb", "tone", "color", "detail"];
-const DEFAULT_PRESET_SECTIONS: &[&str] = &["wb", "tone", "color", "detail"];
+const VALID_SECTIONS: &[&str] = &[
+    "all", "geometry", "optics", "wb", "tone", "curve", "color", "detail",
+];
+const DEFAULT_PRESET_SECTIONS: &[&str] = &["wb", "tone", "curve", "color", "detail"];
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BatchEditItem {
@@ -94,11 +96,31 @@ fn persist_asset_edit_tx(
     edit_json: Option<&str>,
     crop_json: Option<&str>,
 ) -> Result<()> {
+    let prev: Option<(bool, bool)> = tx
+        .query_row(
+            "SELECT (a.edit_json IS NOT NULL OR a.crop_json IS NOT NULL), \
+                    (a.kind = 'raw' AND COALESCE(l.pair_raw_jpeg, 0) = 1) \
+             FROM assets a LEFT JOIN libraries l ON l.id = a.library_id \
+             WHERE a.id=?1",
+            [asset_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)),
+        )
+        .optional()?;
+    let Some((was_edited, is_paired_raw)) = prev else {
+        bail!("E_NOT_FOUND: Asset does not exist");
+    };
     let changed = tx.execute(
         "UPDATE assets SET edit_json=?1, crop_json=?2 WHERE id=?3",
         params![edit_json, crop_json, asset_id],
     )?;
     ensure!(changed == 1, "E_NOT_FOUND: Asset does not exist");
+    let now_edited = edit_json.is_some() || crop_json.is_some();
+    if is_paired_raw && was_edited != now_edited {
+        tx.execute(
+            "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -157,11 +179,19 @@ impl Core {
     fn edit_get(&self, asset_id: &str) -> Result<Value> {
         let asset = self.asset(asset_id)?;
         let effective = asset.effective_edit();
+        let mut external_xmp_advanced = asset.external_xmp_advanced;
+        if !external_xmp_advanced {
+            if let Ok(path) = self.checked_asset_path(&asset) {
+                if let Ok(Some(sidecar)) = crate::xmp::read_sidecar_for_image(&path) {
+                    external_xmp_advanced = sidecar.has_external_advanced;
+                }
+            }
+        }
         Ok(json!({
             "id": asset.id,
             "edit": effective,
             "has_edits": effective.is_some(),
-            "external_xmp_advanced": asset.external_xmp_advanced,
+            "external_xmp_advanced": external_xmp_advanced,
         }))
     }
 
@@ -662,7 +692,12 @@ impl Core {
             };
             ensure!(!undone, "E_CONFLICT: Edit batch has already been undone");
             let items: Vec<BatchEditItem> = serde_json::from_str(&items_json)?;
+            let mut edited_flag_changed = false;
             for item in &items {
+                let was_edited =
+                    item.after_edit_json.is_some() || item.after_crop_json.is_some();
+                let now_edited =
+                    item.before_edit_json.is_some() || item.before_crop_json.is_some();
                 let changed = tx.execute(
                     "UPDATE assets SET edit_json=?1, crop_json=?2 WHERE id=?3",
                     params![
@@ -673,7 +708,28 @@ impl Core {
                 )?;
                 if changed == 1 {
                     restored_ids.push(item.asset_id.clone());
+                    if was_edited != now_edited {
+                        let is_paired_raw: bool = tx
+                            .query_row(
+                                "SELECT (a.kind = 'raw' AND COALESCE(l.pair_raw_jpeg, 0) = 1) \
+                                 FROM assets a LEFT JOIN libraries l ON l.id = a.library_id \
+                                 WHERE a.id=?1",
+                                [&item.asset_id],
+                                |r| Ok(r.get::<_, i64>(0)? != 0),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if is_paired_raw {
+                            edited_flag_changed = true;
+                        }
+                    }
                 }
+            }
+            if edited_flag_changed {
+                tx.execute(
+                    "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
+                    [],
+                )?;
             }
             tx.execute(
                 "UPDATE edit_batches SET undone=1 WHERE id=?1",
@@ -692,6 +748,7 @@ impl Core {
         Ok(json!({
             "batch_id": args.batch_id,
             "restored": restored_ids.len(),
+            "restored_ids": restored_ids,
         }))
     }
 

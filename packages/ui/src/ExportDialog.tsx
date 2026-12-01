@@ -37,6 +37,7 @@ export default function ExportDialog(props: {
   sample?: { filename: string; captured_at?: string };
   suggestedDirectory?: string;
   createParentDir?: boolean;
+  showQuickSaveOption?: boolean;
   busy?: boolean;
   onClose: () => void;
   onConfirm: (recipe: ExportRecipe, directory: string, createParentDir?: boolean) => void;
@@ -109,7 +110,7 @@ export default function ExportDialog(props: {
       recipe: clean,
       directory: dir,
     });
-    if (silentNextTime() !== !initialPrefs.askBeforeSave) {
+    if (props.showQuickSaveOption && silentNextTime() !== !initialPrefs.askBeforeSave) {
       writeEditSavePreferences({
         askBeforeSave: !silentNextTime(),
         ...(silentNextTime() && initialPrefs.saveMode === 'fixed' && dir ? { fixedDirectory: dir } : {}),
@@ -124,8 +125,8 @@ export default function ExportDialog(props: {
 
   return (
     <Dialog
-      title={props.count > 1 ? `导出 ${props.count} 张照片` : '导出 JPEG 交付件'}
-      subtitle="应用当前裁剪配方、长边缩放与色彩空间转换，绝不修改或覆盖原始照片。"
+      title={props.count > 1 ? `导出 ${props.count} 张成片` : '导出成片（JPEG）'}
+      subtitle="应用当前无损编辑、裁剪配方、长边缩放与色彩空间转换，绝不修改或覆盖原始照片。"
       width={520}
       busy={props.busy}
       onClose={props.onClose}
@@ -142,7 +143,7 @@ export default function ExportDialog(props: {
             disabled={!canConfirm()}
             busy={props.busy}
           >
-            {props.count > 1 ? `导出 ${props.count} 张` : '导出 JPEG'}
+            {props.count > 1 ? `导出 ${props.count} 张` : '导出成片'}
           </Button>
         </>
       }
@@ -317,9 +318,11 @@ export default function ExportDialog(props: {
           <code>{exampleExportName(recipe(), props.sample)}</code>
         </div>
 
-        <Checkbox checked={silentNextTime()} onChange={setSilentNextTime}>
-          下次另存作品直接静默输出到默认位置，不再每次弹窗询问
-        </Checkbox>
+        <Show when={props.showQuickSaveOption}>
+          <Checkbox checked={silentNextTime()} onChange={setSilentNextTime}>
+            下次导出成片直接静默输出到默认位置，不再每次弹窗询问
+          </Checkbox>
+        </Show>
       </form>
     </Dialog>
   );

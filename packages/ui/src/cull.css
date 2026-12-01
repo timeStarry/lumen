@@ -208,64 +208,6 @@
   }
 }
 
-.cull-strip {
-  position: absolute;
-  z-index: 5;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  display: flex;
-  align-items: center;
-  gap: var(--nl-s-1);
-  height: var(--cull-strip-height);
-  padding: 0 var(--nl-s-4);
-  overflow-x: auto;
-  scrollbar-width: none;
-  border-top: 1px solid var(--nl-v-line);
-  background: var(--nl-v-stage);
-}
-.cull-strip::-webkit-scrollbar {
-  display: none;
-}
-.cull-strip-item {
-  position: relative;
-  flex: none;
-  opacity: 0.5;
-  transition: opacity var(--nl-d-fast) var(--nl-ease);
-}
-.cull-strip-item.seen {
-  opacity: 0.8;
-}
-.cull-strip-item.current,
-.cull-strip-item:hover {
-  opacity: 1;
-}
-.cull-strip-item .thumbnail.compact,
-.cull-strip-empty {
-  display: block;
-  width: 84px;
-  height: 60px;
-  padding: 2px;
-  border-radius: var(--nl-r-sm);
-}
-.cull-strip-empty {
-  background: var(--nl-v-panel);
-}
-.cull-strip-mark {
-  position: absolute;
-  left: 2px;
-  right: 2px;
-  bottom: 2px;
-  height: 3px;
-  pointer-events: none;
-}
-.cull-strip-mark.pick {
-  background: var(--nl-pick);
-}
-.cull-strip-mark.reject {
-  background: var(--nl-reject);
-}
-
 .cull-panel {
   position: relative;
   z-index: 7;

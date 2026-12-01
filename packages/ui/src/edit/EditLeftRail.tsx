@@ -26,6 +26,65 @@ import {
 } from './recipe';
 import './EditLeftRail.css';
 
+interface BuiltinPreset {
+  id: string;
+  name: string;
+  sections: EditSection[];
+  recipe: EditRecipe;
+}
+
+const BUILTIN_PRESETS: BuiltinPreset[] = [
+  {
+    id: 'builtin-soft-film',
+    name: '柔和胶片',
+    sections: ['tone', 'curve', 'color'],
+    recipe: normalizeRecipe({
+      tone: { exposure: 0.1, contrast: -8, highlights: -18, shadows: 14, whites: -6, blacks: 8 },
+      curve: { rgb: [[0, 0.04], [0.25, 0.24], [0.75, 0.77], [1, 0.96]], red: [], green: [], blue: [] },
+      color: { vibrance: 8, saturation: -8 },
+    }),
+  },
+  {
+    id: 'builtin-clean-daylight',
+    name: '通透日光',
+    sections: ['tone', 'color'],
+    recipe: normalizeRecipe({
+      tone: { exposure: 0.2, contrast: 10, highlights: -20, shadows: 18, whites: 12, blacks: -6 },
+      color: { vibrance: 14, saturation: 2 },
+    }),
+  },
+  {
+    id: 'builtin-doc-muted',
+    name: '低饱和纪实',
+    sections: ['tone', 'curve', 'color'],
+    recipe: normalizeRecipe({
+      tone: { exposure: 0, contrast: 14, highlights: -14, shadows: 10, whites: 6, blacks: -8 },
+      curve: { rgb: [[0, 0.02], [0.25, 0.22], [0.75, 0.78], [1, 0.98]], red: [], green: [], blue: [] },
+      color: { vibrance: -10, saturation: -24 },
+    }),
+  },
+  {
+    id: 'builtin-warm-dusk',
+    name: '暖调黄昏',
+    sections: ['wb', 'tone', 'color'],
+    recipe: normalizeRecipe({
+      wb: { mode: 'custom', temp: 6350, tint: 6 },
+      tone: { exposure: 0.05, contrast: 8, highlights: -24, shadows: 16, whites: 4, blacks: -4 },
+      color: { vibrance: 16, saturation: 4 },
+    }),
+  },
+  {
+    id: 'builtin-classic-bw',
+    name: '经典黑白',
+    sections: ['tone', 'curve', 'color'],
+    recipe: normalizeRecipe({
+      tone: { exposure: 0.05, contrast: 24, highlights: -12, shadows: 8, whites: 16, blacks: -14 },
+      curve: { rgb: [[0, 0], [0.25, 0.2], [0.75, 0.81], [1, 1]], red: [], green: [], blue: [] },
+      color: { vibrance: 0, saturation: -100 },
+    }),
+  },
+];
+
 function formatStepTime(ts: number): string {
   return new Date(ts).toLocaleTimeString('zh-CN', {
     hour: '2-digit',
@@ -327,7 +386,7 @@ export default function EditLeftRail(props: {
           class="edit-nav-preview"
           classList={{ 'is-pannable': Boolean(props.viewport?.pannable) }}
           onPointerDown={onNavPointerDown}
-          title={props.viewport?.pannable ? '拖动红框平移主画面' : '放大画面后可在此处快速平移'}
+          title={props.viewport?.pannable ? '拖动视口框平移主画面' : '放大画面后可在此处快速平移'}
         >
           <Show when={thumbSrc()}>
             {(src) => (
@@ -533,7 +592,28 @@ export default function EditLeftRail(props: {
                 </Button>
               </div>
               <div class="edit-left-item-list">
-                <Show when={presets().length > 0} fallback={<p class="edit-left-empty">暂无已保存预设</p>}>
+                <div class="edit-left-group-label">内置预设</div>
+                <For each={BUILTIN_PRESETS}>
+                  {(preset) => (
+                    <div class="edit-left-item-row">
+                      <button
+                        type="button"
+                        class="edit-left-item-main"
+                        onClick={() => {
+                          props.onApplyRecipe(
+                            applySections(props.recipe, preset.recipe, preset.sections),
+                            { commit: true, label: '应用预设', detail: preset.name },
+                          );
+                          props.onNotify?.(`已应用预设「${preset.name}」`);
+                        }}
+                      >
+                        {preset.name}
+                      </button>
+                    </div>
+                  )}
+                </For>
+                <Show when={presets().length > 0}>
+                  <div class="edit-left-group-label">我的预设</div>
                   <For each={presets()}>
                     {(preset) => (
                       <div class="edit-left-item-row">

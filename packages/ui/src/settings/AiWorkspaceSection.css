@@ -17,7 +17,7 @@
   gap: var(--nl-s-2);
   padding: var(--nl-s-3) var(--nl-s-4);
   border-top: 1px solid var(--nl-line);
-  background: var(--nl-bg);
+  background: var(--nl-canvas);
 }
 
 .ai-code-line {
@@ -27,6 +27,13 @@
   gap: var(--nl-s-3);
   font-size: var(--nl-t-12);
   color: var(--nl-text-2);
+}
+
+.ai-code-cmd-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+  min-width: 0;
 }
 
 .ai-code-line code {

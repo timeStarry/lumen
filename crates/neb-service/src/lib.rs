@@ -1854,8 +1854,19 @@ impl Service {
             return Ok(value);
         }
         if command == "edit.batch_undo" {
-            let value = self.core.dispatch(command, params)?;
+            let mut value = self.core.dispatch(command, params)?;
             self.previews.clear();
+            if let Some(ids) = value
+                .get("restored_ids")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            {
+                if !ids.is_empty() {
+                    self.enqueue_remote_xmp_if_enabled(&ids, false);
+                }
+            }
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("restored_ids");
+            }
             return Ok(value);
         }
         if command == "edit.snapshot.restore" {

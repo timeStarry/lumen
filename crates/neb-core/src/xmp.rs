@@ -249,6 +249,8 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
     // Camera Raw & Lumen non-destructive edit fields
     let mut neb_edit_recipe: Option<EditRecipe> = None;
     let mut crs_recipe = EditRecipe::default();
+    let mut explicit_wb_mode: Option<String> = None;
+    let mut saw_wb_temp_or_tint = false;
     let mut saw_crs_edit = false;
     let mut has_external_advanced = false;
     let mut element_external_advanced = false;
@@ -314,7 +316,7 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                     _ => None,
                 };
                 if let Some(mode) = mapped {
-                    crs_recipe.wb.mode = mode.to_owned();
+                    explicit_wb_mode = Some(mode.to_owned());
                     if mode != "as_shot" {
                         saw_crs_edit = true;
                     }
@@ -325,16 +327,12 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                     if n.is_finite() {
                         if (1800.0..=25000.0).contains(&n) {
                             crs_recipe.wb.temp = n.clamp(2000.0, 20000.0);
-                            if crs_recipe.wb.mode == "as_shot" {
-                                crs_recipe.wb.mode = "custom".to_owned();
-                            }
+                            saw_wb_temp_or_tint = true;
                             saw_crs_edit = true;
                         } else if (-100.0..=100.0).contains(&n) && n.abs() > 1e-4 {
                             // Lightroom JPEG relative Temperature (-100..+100) maps around 5500K
                             crs_recipe.wb.temp = (5500.0 + n * 35.0).clamp(2000.0, 20000.0);
-                            if crs_recipe.wb.mode == "as_shot" {
-                                crs_recipe.wb.mode = "custom".to_owned();
-                            }
+                            saw_wb_temp_or_tint = true;
                             saw_crs_edit = true;
                         }
                     }
@@ -345,9 +343,7 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                     if n.is_finite() {
                         crs_recipe.wb.tint = n.clamp(-150.0, 150.0);
                         if n.abs() > 1e-4 {
-                            if crs_recipe.wb.mode == "as_shot" {
-                                crs_recipe.wb.mode = "custom".to_owned();
-                            }
+                            saw_wb_temp_or_tint = true;
                             saw_crs_edit = true;
                         }
                     }
@@ -688,9 +684,18 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
             crs_recipe.curve.blue = curve_blue;
             saw_crs_edit = true;
         }
+        if let Some(mode) = explicit_wb_mode {
+            crs_recipe.wb.mode = mode;
+        } else if saw_wb_temp_or_tint {
+            crs_recipe.wb.mode = "custom".to_owned();
+        }
         if saw_crs_edit {
             crs_recipe.canonicalize();
-            (!crs_recipe.is_identity()).then_some(crs_recipe)
+            if crs_recipe.validate().is_ok() && !crs_recipe.is_identity() {
+                Some(crs_recipe)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1003,7 +1008,8 @@ pub fn merge_xmp_str_with_edit(
             Event::Empty(_) | Event::Text(_) | Event::CData(_) if skip_depth > 0 => {}
             Event::Start(ref e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let managed_curve_elem = manage_edit && is_managed_curve_child_element(&name, edit);
+                let managed_curve_elem =
+                    manage_edit && is_managed_curve_child_element(&name, edit, had_lumen_recipe);
                 if managed_curve_elem
                     || is_managed_child_element(
                         &name,
@@ -1051,7 +1057,8 @@ pub fn merge_xmp_str_with_edit(
             }
             Event::Empty(ref e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let managed_curve_elem = manage_edit && is_managed_curve_child_element(&name, edit);
+                let managed_curve_elem =
+                    manage_edit && is_managed_curve_child_element(&name, edit, had_lumen_recipe);
                 if managed_curve_elem
                     || is_managed_child_element(
                         &name,
@@ -1222,7 +1229,29 @@ fn parse_crs_curve_point(raw: &str) -> Option<[f64; 2]> {
     Some([(x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0)])
 }
 
-fn is_managed_curve_child_element(name: &str, edit: Option<&EditRecipe>) -> bool {
+fn is_managed_curve_child_element(
+    name: &str,
+    edit: Option<&EditRecipe>,
+    had_lumen_recipe: bool,
+) -> bool {
+    let is_curve_tag = matches!(
+        local_prop_name(name),
+        (
+            "crs",
+            "ToneCurvePV2012"
+                | "ToneCurvePV2012Red"
+                | "ToneCurvePV2012Green"
+                | "ToneCurvePV2012Blue"
+        )
+    );
+    if !is_curve_tag {
+        return false;
+    }
+    // When Lumen previously authored the recipe (`neb:EditRecipe`), resetting a channel
+    // or the entire recipe must also strip the stale Lumen-written `crs:ToneCurvePV2012*` tags.
+    if had_lumen_recipe {
+        return true;
+    }
     let Some(rec) = edit else {
         return false;
     };

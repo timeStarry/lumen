@@ -50,7 +50,12 @@ export function ParameterSlider(props: {
     }
     props.onInput(def());
   };
-  const dblTitle = () => (props.onShiftDblClick ? '双击复位 · Shift+双击自动' : '双击复位');
+  const dblTitle = () => {
+    const parts = ['双击复位'];
+    if (props.onShiftDblClick) parts.push('Shift+双击自动');
+    if (props.onAltDrag) parts.push('Alt+拖动预览溢出');
+    return parts.join(' · ');
+  };
   const formatted = () =>
     props.format
       ? props.format(props.value)

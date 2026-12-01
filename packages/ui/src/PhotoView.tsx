@@ -747,6 +747,7 @@ export default function PhotoView(props: {
       frame.data.height >= src.height;
     const wantFull =
       !props.cropMode &&
+      !wantUncroppedBase() &&
       showingCurrentFrame() &&
       !pendingLoading() &&
       !alreadyFull &&
@@ -1028,7 +1029,12 @@ export default function PhotoView(props: {
     if (props.eyedropperActive && engine && wrap) {
       const p = point(event);
       if (p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) {
-        const rgb = engine.sampleSourceRgb(p.x, p.y);
+        const rgb = engine.sampleSourceRgb(
+          p.x,
+          p.y,
+          props.editRecipe ?? undefined,
+          Boolean(props.cropMode),
+        );
         if (rgb) {
           const { temp, tint } = wbFromSampledRgb(rgb[0], rgb[1], rgb[2]);
           props.onSampleWb?.(temp, tint);
@@ -1176,7 +1182,7 @@ export default function PhotoView(props: {
                 showingCurrentFrame()
               }
             />
-            <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode}>
+            <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode && !props.showBefore}>
               <div
                 class={`edit-split-handle ${splitAxis() === 'horizontal' ? 'is-horizontal' : 'is-vertical'}`}
                 style={
@@ -1192,6 +1198,9 @@ export default function PhotoView(props: {
                   setSplitAxis((a) => (a === 'vertical' ? 'horizontal' : 'vertical'));
                 }}
               >
+                <span class="edit-split-knob" aria-hidden="true">
+                  <Icon name={splitAxis() === 'horizontal' ? 'arrows-sort' : 'grip-vertical'} size={13} />
+                </span>
                 <span class="edit-split-badge first">{splitSwap() ? '编辑后' : '原图'}</span>
                 <span class="edit-split-badge second">{splitSwap() ? '原图' : '编辑后'}</span>
               </div>
@@ -1257,7 +1266,7 @@ export default function PhotoView(props: {
             正在解析影像…
           </div>
         </Show>
-        <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode}>
+        <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode && !props.showBefore}>
           <div
             class="edit-split-bar"
             role="toolbar"
@@ -1359,7 +1368,14 @@ export default function PhotoView(props: {
               溢出警告
             </button>
           </Show>
-          <Show when={props.asset.kind === 'raw' && props.onTogglePreferRaw && !props.cropMode}>
+          <Show
+            when={
+              props.asset.kind === 'raw' &&
+              props.onTogglePreferRaw &&
+              !props.cropMode &&
+              !useWebglCanvas()
+            }
+          >
             <button
               class={props.preferRaw ? 'active' : ''}
               aria-pressed={!!props.preferRaw}

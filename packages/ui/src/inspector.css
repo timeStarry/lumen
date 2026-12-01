@@ -98,7 +98,7 @@
   background: var(--nl-hover);
 }
 .asset-inspector .rating-stars > button.filled {
-  color: var(--nl-warn);
+  color: var(--nl-star);
 }
 .asset-inspector .rating-stars > button.filled svg {
   fill: currentColor;

@@ -197,12 +197,16 @@ pub fn oklab_to_linear_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {
 
 #[inline]
 fn soft_highlight_rolloff(v: f32) -> f32 {
-    if v <= 0.92 {
+    // C1-continuous highlight shoulder over [0.985, 1.015] -> [0.985, 1.0]:
+    // preserves untouched pure white (1.0 -> 0.99625 lin -> 255 sRGB) and keeps
+    // highlight clipping warnings accurate while smoothly saturating super-white peaks.
+    if v <= 0.985 {
         v.max(0.0)
+    } else if v >= 1.015 {
+        1.0
     } else {
-        // Smooth asymptotic shoulder approaching 1.0
-        let x = v - 0.92;
-        0.92 + 0.08 * (x / (x + 0.08))
+        let u = (v - 0.985) / 0.03;
+        0.985 + 0.015 * (2.0 * u - u * u)
     }
 }
 

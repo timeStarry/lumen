@@ -64,7 +64,7 @@ export default function CullReview(props: {
             <Icon name="flag-check" size={16} />
             留用 {props.picks.length} 张
           </h3>
-          <p>按裁剪导出为 JPEG，原片不变。</p>
+          <p>按当前无损编辑与裁剪配方导出成片（JPEG），原片保持只读。</p>
           <Show
             when={props.picks.length}
             fallback={<p class="review-empty">这一轮没有留用的照片。</p>}

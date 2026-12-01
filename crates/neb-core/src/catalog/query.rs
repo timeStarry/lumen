@@ -76,6 +76,8 @@ pub(super) struct PairVariant {
     pub filename: String,
     pub extension: String,
     pub kind: String,
+    #[serde(default)]
+    pub has_edits: bool,
 }
 
 pub(super) struct QueryParts {
@@ -721,7 +723,8 @@ impl Core {
         // fields are read globally; large metadata blobs are loaded for the page.
         let mut groups: HashMap<(String, String, String), Vec<PairVariant>> = HashMap::new();
         let mut grouping = db.prepare(&format!(
-            "SELECT id,library_id,COALESCE(source_key,path),filename,extension,kind \
+            "SELECT id,library_id,COALESCE(source_key,path),filename,extension,kind,\
+             (edit_json IS NOT NULL OR crop_json IS NOT NULL) AS has_edits \
              FROM assets WHERE {} AND library_id IN (SELECT id FROM libraries WHERE pair_raw_jpeg=1) \
              AND (kind='raw' OR lower(extension) IN ('jpg','jpeg'))",
             parts.scope_sql
@@ -737,6 +740,7 @@ impl Core {
                         filename: row.get(3)?,
                         extension: row.get(4)?,
                         kind: row.get(5)?,
+                        has_edits: row.get::<_, i64>(6)? != 0,
                     },
                 ))
             },
@@ -784,7 +788,18 @@ impl Core {
             .iter()
             .filter(|id| {
                 pairs.get(*id).is_none_or(|pair| {
-                    let representative = if matches.contains(&pair[1].id) {
+                    let raw_matches = matches.contains(&pair[0].id);
+                    let jpg_matches = matches.contains(&pair[1].id);
+                    // Effective Pair Representative: when a paired RAW carries non-destructive edits,
+                    // prefer it as the displayed/exported representative so edits never "disappear"
+                    // behind the unedited companion JPEG. When neither is edited, keep JPEG first.
+                    let representative = if raw_matches && jpg_matches {
+                        if pair[0].has_edits {
+                            &pair[0].id
+                        } else {
+                            &pair[1].id
+                        }
+                    } else if jpg_matches {
                         &pair[1].id
                     } else {
                         &pair[0].id

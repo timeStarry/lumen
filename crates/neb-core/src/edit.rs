@@ -185,7 +185,7 @@ impl OpticsEdit {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WhiteBalanceEdit {
-    /// `as_shot`, `auto`, `custom`, `daylight`, `cloudy`, `shade`, `tungsten`, `fluorescent`.
+    /// `as_shot`, `auto`, `custom`, `daylight`, `cloudy`, `shade`, `tungsten`, `fluorescent`, `flash`.
     #[serde(default = "default_wb_mode")]
     pub mode: String,
     /// Color temperature in Kelvin (`2000.0..=50000.0`), neutral reference `5500.0`.
@@ -223,6 +223,7 @@ impl WhiteBalanceEdit {
                     | "shade"
                     | "tungsten"
                     | "fluorescent"
+                    | "flash"
             ),
             "E_INVALID: Unknown white balance mode"
         );
@@ -250,7 +251,7 @@ impl WhiteBalanceEdit {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ToneEdit {
-    /// Exposure offset in EV (`-4.0..=4.0`).
+    /// Exposure offset in EV (`-5.0..=5.0`).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub exposure: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
@@ -277,8 +278,8 @@ impl ToneEdit {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.exposure.is_finite() && (-4.0..=4.0).contains(&self.exposure),
-            "E_INVALID: tone.exposure must be within -4.0..=4.0 EV"
+            self.exposure.is_finite() && (-5.0..=5.0).contains(&self.exposure),
+            "E_INVALID: tone.exposure must be within -5.0..=5.0 EV"
         );
         for (name, val) in [
             ("contrast", self.contrast),
@@ -812,35 +813,40 @@ fn json_merge_patch(target: &mut Value, patch: &Value) {
 /// `image_aspect = width / height` rotated by `angle_deg` (`-45..=45`).
 pub fn constrain_rotated_crop(crop: Crop, angle_deg: f64, image_aspect: f64) -> Crop {
     let aspect = image_aspect.clamp(0.05, 20.0);
-    let rad = angle_deg.to_radians().abs();
+    let rad_signed = (-angle_deg).to_radians();
+    let rad = rad_signed.abs();
     if rad < 1e-6 {
         return crop;
     }
+    let cos_s = rad_signed.cos();
+    let sin_s = rad_signed.sin();
     let cos_a = rad.cos();
     let sin_a = rad.sin();
 
     // Work in centered metric coordinates where the full image spans [-aspect/2, aspect/2] x [-0.5, 0.5].
     let max_cx = aspect * 0.5;
     let max_cy = 0.5;
-    let mut cx = (crop.x + crop.width * 0.5 - 0.5) * aspect;
-    let mut cy = crop.y + crop.height * 0.5 - 0.5;
+    let cx_crop = (crop.x + crop.width * 0.5 - 0.5) * aspect;
+    let cy_crop = crop.y + crop.height * 0.5 - 0.5;
     let half_w = (crop.width * 0.5) * aspect;
     let half_h = crop.height * 0.5;
 
-    // A rectangle centered at (cx, cy) with half-extents (hw, hh) rotated by `rad`
-    // occupies bounding extents:
-    //   dx = hw * cos + hh * sin
-    //   dy = hw * sin + hh * cos
-    // All 4 corners stay inside the source image iff |cx| + dx <= max_cx and |cy| + dy <= max_cy.
+    // The inverse straighten transform rotates every crop point around the image center (0, 0)
+    // by `rad_signed = -angle_deg`. Rotating the crop center `(cx_crop, cy_crop)` into source space
+    // yields `(rcx, rcy)`; all 4 corners stay strictly inside the source frame iff
+    // `|rcx| + dx <= max_cx` and `|rcy| + dy <= max_cy`.
+    let mut rcx = cx_crop * cos_s - cy_crop * sin_s;
+    let mut rcy = cx_crop * sin_s + cy_crop * cos_s;
+
     let dx = half_w * cos_a + half_h * sin_a;
     let dy = half_w * sin_a + half_h * cos_a;
 
-    // First try shifting center inward if the box already fits at full size.
+    // First try shifting center inward in source space if the box already fits at full size.
     let avail_x = max_cx - dx;
     let avail_y = max_cy - dy;
     let scale = if avail_x >= 0.0 && avail_y >= 0.0 {
-        cx = cx.clamp(-avail_x, avail_x);
-        cy = cy.clamp(-avail_y, avail_y);
+        rcx = rcx.clamp(-avail_x, avail_x);
+        rcy = rcy.clamp(-avail_y, avail_y);
         1.0
     } else {
         // Uniformly shrink the crop box around a clamped center so aspect ratio is preserved.
@@ -849,10 +855,14 @@ pub fn constrain_rotated_crop(crop: Crop, angle_deg: f64, image_aspect: f64) -> 
         let new_dy = dy * s;
         let lim_x = (max_cx - new_dx).max(0.0);
         let lim_y = (max_cy - new_dy).max(0.0);
-        cx = cx.clamp(-lim_x, lim_x);
-        cy = cy.clamp(-lim_y, lim_y);
+        rcx = rcx.clamp(-lim_x, lim_x);
+        rcy = rcy.clamp(-lim_y, lim_y);
         s
     };
+
+    // Rotate the clamped source center back by `+angle_deg` into crop space.
+    let cx = rcx * cos_s + rcy * sin_s;
+    let cy = -rcx * sin_s + rcy * cos_s;
 
     let out_w = ((half_w * 2.0 * scale) / aspect).clamp(0.005, 1.0);
     let out_h = (half_h * 2.0 * scale).clamp(0.005, 1.0);
@@ -941,20 +951,38 @@ mod tests {
         };
         let aspect = 1.5; // 3:2 photo
         for angle in [-15.0_f64, -5.0, 2.5, 10.0, 30.0] {
-            let constrained = constrain_rotated_crop(full, angle, aspect);
-            constrained.validate().unwrap();
-            let rad = angle.to_radians();
-            let cx = (constrained.x + constrained.width * 0.5 - 0.5) * aspect;
-            let cy = constrained.y + constrained.height * 0.5 - 0.5;
-            let hw = constrained.width * 0.5 * aspect;
-            let hh = constrained.height * 0.5;
-            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let rx = cx + sx * hw * rad.cos() - sy * hh * rad.sin();
-                let ry = cy + sx * hw * rad.sin() + sy * hh * rad.cos();
-                assert!(
-                    rx.abs() <= aspect * 0.5 + 1e-6 && ry.abs() <= 0.5 + 1e-6,
-                    "corner ({rx}, {ry}) escaped bounds at angle {angle}"
-                );
+            for base in [
+                full,
+                Crop {
+                    x: 0.45,
+                    y: 0.4,
+                    width: 0.5,
+                    height: 0.5,
+                },
+                Crop {
+                    x: 0.02,
+                    y: 0.02,
+                    width: 0.6,
+                    height: 0.6,
+                },
+            ] {
+                let constrained = constrain_rotated_crop(base, angle, aspect);
+                constrained.validate().unwrap();
+                let rad = (-angle).to_radians();
+                let cx = (constrained.x + constrained.width * 0.5 - 0.5) * aspect;
+                let cy = constrained.y + constrained.height * 0.5 - 0.5;
+                let hw = constrained.width * 0.5 * aspect;
+                let hh = constrained.height * 0.5;
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    let px = cx + sx * hw;
+                    let py = cy + sy * hh;
+                    let rx = px * rad.cos() - py * rad.sin();
+                    let ry = px * rad.sin() + py * rad.cos();
+                    assert!(
+                        rx.abs() <= aspect * 0.5 + 1e-6 && ry.abs() <= 0.5 + 1e-6,
+                        "corner ({rx}, {ry}) escaped bounds at angle {angle} for base {base:?}"
+                    );
+                }
             }
         }
     }

@@ -42,10 +42,6 @@ import type { LiveHistogram, ThresholdMode } from './webgl-engine';
 import './EditPanel.css';
 
 const WB_SELECT_OPTIONS = WB_PRESETS.map((p) => ({ value: p.mode, label: p.label }));
-const DENOISE_MODE_OPTIONS: Array<{ value: 'fast' | 'ai'; label: string }> = [
-  { value: 'fast', label: '快速小波' },
-  { value: 'ai', label: 'AI 深度' },
-];
 const AUTO_STYLE_OPTIONS: Array<{ value: AutoStyle; label: string }> = [
   { value: 'natural', label: '自然' },
   { value: 'vivid', label: '鲜明' },
@@ -124,8 +120,7 @@ export default function EditPanel(props: {
   canUndo?: boolean;
   canRedo?: boolean;
   sessionDirty?: boolean;
-  leftRailOpen?: boolean;
-  onToggleLeftRail?: () => void;
+  autoTriggerSeq?: number;
   variants?: PairVariant[];
   onSwitchVariant?: (variantId: string) => void;
   onChangeRecipe: (
@@ -169,10 +164,21 @@ export default function EditPanel(props: {
   const [autoBlendState, setAutoBlendState] = createSignal<{
     assetId: string;
     actions: string[];
+    chipKey: AutoChipKey;
     base: EditRecipe;
     target100: EditRecipe;
   } | null>(null);
   const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
+
+  // Allow keyboard shortcut Ctrl+U from Viewer to trigger One-Click Auto Optimize.
+  let lastAutoSeq = 0;
+  createEffect(() => {
+    const seq = props.autoTriggerSeq ?? 0;
+    if (seq > lastAutoSeq) {
+      lastAutoSeq = seq;
+      void runAutoActions(['all'], { chipKey: 'all' });
+    }
+  });
 
   // Auto-expand Crop & Straighten section whenever crop mode becomes active (via R or toggle).
   createEffect(() => {
@@ -292,18 +298,32 @@ export default function EditPanel(props: {
     }
   }
 
+  function sectionsForAppliedActions(applied: string[]): EditSection[] {
+    const out = new Set<EditSection>();
+    for (const action of applied) {
+      if (action === 'level') out.add('geometry');
+      else if (action === 'wb') out.add('wb');
+      else if (action === 'tone') out.add('tone');
+      else if (action === 'color') out.add('color');
+      else if (action === 'denoise') out.add('detail');
+      else if (action === 'optics') out.add('optics');
+    }
+    return [...out];
+  }
+
   function revertAutoKey(key: AutoChipKey) {
-    const pre = autoPreSnapshots.get(key);
+    const pre = autoPreSnapshots.get(key) ?? autoPreSnapshots.get('all');
     const nextKeys = new Set(activeAutoKeys());
     nextKeys.delete(key);
     if (key === 'all') {
       nextKeys.clear();
       setAutoBlendState(null);
+      autoPreSnapshots.clear();
     } else {
       nextKeys.delete('all');
+      autoPreSnapshots.delete(key);
     }
     setActiveAutoKeys(nextKeys);
-    autoPreSnapshots.delete(key);
     if (pre) {
       const reverted =
         key === 'all' ? pre : applySections(props.recipe, pre, sectionsForAutoKey(key));
@@ -369,22 +389,33 @@ export default function EditPanel(props: {
       }
       const effectiveStrength = autoStrength() === 0 ? 80 : autoStrength();
       if (autoStrength() === 0) setAutoStrength(effectiveStrength);
-      const target100 = normalizeRecipe(res.recipe);
+      // Scope backend result strictly to applied sections so manual edits in other sections
+      // (such as Tone Curve, manual Crop, or Exposure) are NEVER clobbered by single-chip runs.
+      const rawTarget100 = normalizeRecipe(res.recipe);
+      const appliedSecs = sectionsForAppliedActions(res.applied_actions);
+      const target100 =
+        appliedSecs.length > 0 ? applySections(baseRecipe, rawTarget100, appliedSecs) : baseRecipe;
       setAutoBlendState({
         assetId,
         actions,
+        chipKey,
         base: baseRecipe,
         target100,
       });
       const nextKeys = new Set(activeAutoKeys());
       nextKeys.add(chipKey);
       if (chipKey === 'all') {
-        if (res.applied_actions.includes('level')) nextKeys.add('level');
-        if (res.applied_actions.includes('wb')) nextKeys.add('wb');
+        const subKeys: AutoChipKey[] = [];
+        if (res.applied_actions.includes('level')) subKeys.push('level');
+        if (res.applied_actions.includes('wb')) subKeys.push('wb');
         if (res.applied_actions.includes('tone') || res.applied_actions.includes('color'))
-          nextKeys.add('tone_color');
-        if (res.applied_actions.includes('denoise')) nextKeys.add('denoise');
-        if (res.applied_actions.includes('optics')) nextKeys.add('optics');
+          subKeys.push('tone_color');
+        if (res.applied_actions.includes('denoise')) subKeys.push('denoise');
+        if (res.applied_actions.includes('optics')) subKeys.push('optics');
+        for (const sub of subKeys) {
+          nextKeys.add(sub);
+          autoPreSnapshots.set(sub, baseRecipe);
+        }
       }
       setActiveAutoKeys(nextKeys);
       const styleLabel = AUTO_STYLE_OPTIONS.find((s) => s.value === style)?.label ?? style;
@@ -429,7 +460,7 @@ export default function EditPanel(props: {
       props.onChangeRecipe(
         blendRecipes(state.base, state.target100, nextStrength / 100, imageAspect()),
         {
-          label: '自动强度',
+          label: `自动强度（${autoKeyLabel(state.chipKey)}）`,
           detail: `${Math.round(nextStrength)}%`,
         },
       );
@@ -439,8 +470,18 @@ export default function EditPanel(props: {
   function handleAutoStyleChange(nextStyle: AutoStyle) {
     setAutoStyle(nextStyle);
     const state = autoBlendState();
-    if (state && state.assetId === props.asset.id) {
-      void runAutoActions(state.actions, { style: nextStyle, allowToggleOff: false });
+    const affectsStyle =
+      state &&
+      state.assetId === props.asset.id &&
+      (state.actions.includes('all') ||
+        state.actions.includes('tone') ||
+        state.actions.includes('color'));
+    if (affectsStyle) {
+      void runAutoActions(state.actions, {
+        style: nextStyle,
+        chipKey: state.chipKey,
+        allowToggleOff: false,
+      });
     }
   }
 
@@ -613,15 +654,8 @@ export default function EditPanel(props: {
           <Show
             when={props.saving}
             fallback={
-              <Show
-                when={props.sessionDirty}
-                fallback={
-                  <Show when={dirty()}>
-                    <span class="edit-save-state">已保存</span>
-                  </Show>
-                }
-              >
-                <span class="edit-save-state is-dirty">未保存</span>
+              <Show when={dirty() || props.sessionDirty}>
+                <span class="edit-save-state">已自动保存</span>
               </Show>
             }
           >
@@ -629,15 +663,6 @@ export default function EditPanel(props: {
           </Show>
         </div>
         <div class="edit-header-actions">
-          <Show when={props.onToggleLeftRail}>
-            <IconButton
-              size="sm"
-              icon="layout-sidebar"
-              label={props.leftRailOpen ? '收起导航与历史栏' : '展开导航与历史栏'}
-              pressed={props.leftRailOpen}
-              onClick={() => props.onToggleLeftRail?.()}
-            />
-          </Show>
           <IconButton
             size="sm"
             icon="arrow-back-up"
@@ -658,7 +683,7 @@ export default function EditPanel(props: {
             size="sm"
             icon="close"
             tipAlign="end"
-            label="关闭编辑面板"
+            label="收起编辑面板"
             shortcut="E"
             onClick={props.onClose}
           />
@@ -704,10 +729,21 @@ export default function EditPanel(props: {
               active: props.clippingWarning,
               warn: Boolean(props.histogram?.shadowClipped),
             }}
-            title="切换暗部溢出提示（J）"
+            aria-pressed={props.clippingWarning}
+            title={
+              props.clippingWarning
+                ? '暗部溢出警告已开启（点击或按 J 关闭）'
+                : props.histogram?.shadowClipped
+                  ? '检测到暗部溢出 · 点击或按 J 开启溢出蒙版'
+                  : '切换暗部溢出提示（J）'
+            }
             aria-label="暗部溢出提示"
             onClick={props.onToggleClipping}
-          />
+          >
+            <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+              <polygon points="0,0 8,0 0,8" />
+            </svg>
+          </button>
           <button
             type="button"
             class="edit-clip-tri right"
@@ -715,10 +751,21 @@ export default function EditPanel(props: {
               active: props.clippingWarning,
               warn: Boolean(props.histogram?.highlightClipped),
             }}
-            title="切换高光溢出提示（J）"
+            aria-pressed={props.clippingWarning}
+            title={
+              props.clippingWarning
+                ? '高光溢出警告已开启（点击或按 J 关闭）'
+                : props.histogram?.highlightClipped
+                  ? '检测到高光溢出 · 点击或按 J 开启溢出蒙版'
+                  : '切换高光溢出提示（J）'
+            }
             aria-label="高光溢出提示"
             onClick={props.onToggleClipping}
-          />
+          >
+            <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+              <polygon points="0,0 8,0 8,8" />
+            </svg>
+          </button>
           <svg
             class="edit-hist-svg"
             viewBox="0 0 256 64"
@@ -738,119 +785,119 @@ export default function EditPanel(props: {
         </div>
       </div>
 
-      {/* Intelligent Auto Bar (Explicit Auto Header + Reversible Toggle Chips + 60fps Strength) */}
-      <div class="edit-auto-bar" role="region" aria-label="一键智能优化" data-testid="edit-auto-bar">
-        <div class="edit-auto-head">
-          <span class="edit-auto-label">
-            <Icon name="sparkles" size={13} />
-            <span>智能自动</span>
-          </span>
-          <Segmented
-            size="sm"
-            role="radiogroup"
-            label="自动风格"
-            value={autoStyle()}
-            options={AUTO_STYLE_OPTIONS}
-            onChange={(style) => handleAutoStyleChange(style)}
-          />
-        </div>
-        <div class="edit-auto-top">
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={activeAutoKeys().has('all') ? 'check' : 'wand'}
-            class={activeAutoKeys().has('all') ? 'edit-auto-primary is-active' : 'edit-auto-primary'}
-            aria-pressed={activeAutoKeys().has('all')}
-            busy={autoBusy()}
-            title={
-              activeAutoKeys().has('all')
-                ? '已应用一键优化，再次点击可撤销'
-                : '智能分析画面并一键自动优化光影、白平衡与降噪'
-            }
-            onClick={() => void runAutoActions(['all'], { chipKey: 'all' })}
-          >
-            {activeAutoKeys().has('all') ? '已一键优化' : '一键优化'}
-          </Button>
-        </div>
-        <div class="edit-auto-chips" role="group" aria-label="单项智能工具">
-          <button
-            type="button"
-            class="edit-auto-chip"
-            classList={{ active: activeAutoKeys().has('level') }}
-            aria-pressed={activeAutoKeys().has('level')}
-            disabled={autoBusy()}
-            title={activeAutoKeys().has('level') ? '点击撤销自动调平' : 'LSD 自动检测水平与垂直线调平'}
-            onClick={() => void runAutoActions(['level'], { chipKey: 'level' })}
-          >
-            <Icon name="ruler" size={13} />
-            <span>调平</span>
-          </button>
-          <button
-            type="button"
-            class="edit-auto-chip"
-            classList={{ active: activeAutoKeys().has('wb') }}
-            aria-pressed={activeAutoKeys().has('wb')}
-            disabled={autoBusy()}
-            title={activeAutoKeys().has('wb') ? '点击撤销自动白平衡' : 'FFCC 智能估计光源白平衡'}
-            onClick={() => void runAutoActions(['wb'], { chipKey: 'wb' })}
-          >
-            <Icon name="temperature" size={13} />
-            <span>白平衡</span>
-          </button>
-          <button
-            type="button"
-            class="edit-auto-chip"
-            classList={{ active: activeAutoKeys().has('tone_color') }}
-            aria-pressed={activeAutoKeys().has('tone_color')}
-            disabled={autoBusy()}
-            title={activeAutoKeys().has('tone_color') ? '点击撤销自动调色' : 'OKLab 自动光影与色彩均衡'}
-            onClick={() => void runAutoActions(['tone', 'color'], { chipKey: 'tone_color' })}
-          >
-            <Icon name="sun" size={13} />
-            <span>调色</span>
-          </button>
-          <button
-            type="button"
-            class="edit-auto-chip"
-            classList={{ active: activeAutoKeys().has('denoise') }}
-            aria-pressed={activeAutoKeys().has('denoise')}
-            disabled={autoBusy()}
-            title={activeAutoKeys().has('denoise') ? '点击撤销自动降噪' : '等效 ISO + 小波噪声实测自动降噪'}
-            onClick={() => void runAutoActions(['denoise'], { chipKey: 'denoise' })}
-          >
-            <Icon name="grain" size={13} />
-            <span>降噪</span>
-          </button>
-          <button
-            type="button"
-            class="edit-auto-chip"
-            classList={{ active: activeAutoKeys().has('optics') }}
-            aria-pressed={activeAutoKeys().has('optics')}
-            disabled={autoBusy()}
-            title={activeAutoKeys().has('optics') ? '点击撤销自动镜头校正' : '匹配内置镜头库校正畸变、暗角与色差'}
-            onClick={() => void runAutoActions(['optics'], { forceOptics: true, chipKey: 'optics' })}
-          >
-            <Icon name="aperture" size={13} />
-            <span>镜头</span>
-          </button>
-        </div>
-        <Show when={autoBlendState() && autoBlendState()!.assetId === props.asset.id}>
-          <div class="edit-auto-strength">
-            <ParameterSlider
-              label="自动强度"
-              value={autoStrength()}
-              min={0}
-              max={100}
-              step={1}
-              defaultValue={80}
-              format={(v) => `${Math.round(v)}%`}
-              onInput={handleAutoStrengthInput}
+      <div class="edit-panel-scroll">
+        {/* Intelligent Auto Bar (Inside scroll viewport so 720p notebooks retain 450px+ slider room) */}
+        <div class="edit-auto-bar" role="region" aria-label="一键智能优化" data-testid="edit-auto-bar">
+          <div class="edit-auto-head">
+            <span class="edit-auto-label">
+              <Icon name="sparkles" size={13} />
+              <span>智能自动</span>
+            </span>
+            <Segmented
+              size="sm"
+              role="radiogroup"
+              label="自动风格"
+              value={autoStyle()}
+              options={AUTO_STYLE_OPTIONS}
+              onChange={(style) => handleAutoStyleChange(style)}
             />
           </div>
-        </Show>
-      </div>
+          <div class="edit-auto-top">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={activeAutoKeys().has('all') ? 'check' : 'wand'}
+              class={activeAutoKeys().has('all') ? 'edit-auto-primary is-active' : 'edit-auto-primary'}
+              aria-pressed={activeAutoKeys().has('all')}
+              busy={autoBusy()}
+              title={
+                activeAutoKeys().has('all')
+                  ? '已应用一键优化，再次点击可撤销（Ctrl+U）'
+                  : '智能分析画面并一键自动优化光影、白平衡与降噪（Ctrl+U）'
+              }
+              onClick={() => void runAutoActions(['all'], { chipKey: 'all' })}
+            >
+              {activeAutoKeys().has('all') ? '已一键优化' : '一键优化'}
+            </Button>
+          </div>
+          <div class="edit-auto-chips" role="group" aria-label="单项智能工具">
+            <button
+              type="button"
+              class="edit-auto-chip"
+              classList={{ active: activeAutoKeys().has('level') }}
+              aria-pressed={activeAutoKeys().has('level')}
+              disabled={autoBusy()}
+              title={activeAutoKeys().has('level') ? '点击撤销自动调平' : 'LSD 自动检测水平与垂直线调平'}
+              onClick={() => void runAutoActions(['level'], { chipKey: 'level' })}
+            >
+              <Icon name="ruler" size={13} />
+              <span>调平</span>
+            </button>
+            <button
+              type="button"
+              class="edit-auto-chip"
+              classList={{ active: activeAutoKeys().has('wb') }}
+              aria-pressed={activeAutoKeys().has('wb')}
+              disabled={autoBusy()}
+              title={activeAutoKeys().has('wb') ? '点击撤销自动白平衡' : 'FFCC 智能估计光源白平衡'}
+              onClick={() => void runAutoActions(['wb'], { chipKey: 'wb' })}
+            >
+              <Icon name="temperature" size={13} />
+              <span>白平衡</span>
+            </button>
+            <button
+              type="button"
+              class="edit-auto-chip"
+              classList={{ active: activeAutoKeys().has('tone_color') }}
+              aria-pressed={activeAutoKeys().has('tone_color')}
+              disabled={autoBusy()}
+              title={activeAutoKeys().has('tone_color') ? '点击撤销自动调色' : 'OKLab 自动光影与色彩均衡'}
+              onClick={() => void runAutoActions(['tone', 'color'], { chipKey: 'tone_color' })}
+            >
+              <Icon name="sun" size={13} />
+              <span>调色</span>
+            </button>
+            <button
+              type="button"
+              class="edit-auto-chip"
+              classList={{ active: activeAutoKeys().has('denoise') }}
+              aria-pressed={activeAutoKeys().has('denoise')}
+              disabled={autoBusy()}
+              title={activeAutoKeys().has('denoise') ? '点击撤销自动降噪' : '等效 ISO + 小波噪声实测自动降噪'}
+              onClick={() => void runAutoActions(['denoise'], { chipKey: 'denoise' })}
+            >
+              <Icon name="grain" size={13} />
+              <span>降噪</span>
+            </button>
+            <button
+              type="button"
+              class="edit-auto-chip"
+              classList={{ active: activeAutoKeys().has('optics') }}
+              aria-pressed={activeAutoKeys().has('optics')}
+              disabled={autoBusy()}
+              title={activeAutoKeys().has('optics') ? '点击撤销自动镜头校正' : '匹配内置镜头库校正畸变、暗角与色差'}
+              onClick={() => void runAutoActions(['optics'], { forceOptics: true, chipKey: 'optics' })}
+            >
+              <Icon name="aperture" size={13} />
+              <span>镜头</span>
+            </button>
+          </div>
+          <Show when={autoBlendState() && autoBlendState()!.assetId === props.asset.id}>
+            <div class="edit-auto-strength">
+              <ParameterSlider
+                label={`自动强度（${autoKeyLabel(autoBlendState()!.chipKey)}）`}
+                value={autoStrength()}
+                min={0}
+                max={100}
+                step={1}
+                defaultValue={80}
+                format={(v) => `${Math.round(v)}%`}
+                onInput={handleAutoStrengthInput}
+              />
+            </div>
+          </Show>
+        </div>
 
-      <div class="edit-panel-scroll">
         {/* Geometry / Crop & Straighten (compact by default; auto-expands when Crop mode starts) */}
         <EditAccordion
           title="裁剪与旋转"
@@ -992,7 +1039,8 @@ export default function EditPanel(props: {
           }
           actions={
             <Toggle pressed={props.eyedropperActive} onChange={() => props.onToggleEyedropper()}>
-              吸管（W）
+              <Icon name="color-picker" size={13} />
+              <span>吸管（W）</span>
             </Toggle>
           }
         >
@@ -1206,26 +1254,6 @@ export default function EditPanel(props: {
             })
           }
         >
-          <div class="edit-row-between">
-            <span class="edit-field-label">降噪引擎</span>
-            <Segmented
-              size="sm"
-              role="radiogroup"
-              label="降噪引擎模式"
-              value={props.recipe.detail.denoise_mode}
-              options={DENOISE_MODE_OPTIONS}
-              onChange={(mode) =>
-                updateRecipe((d) => {
-                  d.detail.denoise_mode = mode;
-                })
-              }
-            />
-          </div>
-          <Show when={props.recipe.detail.denoise_mode === 'ai'}>
-            <div class="edit-lens-profile-meta">
-              <span>可在「设置 → 智能与 AI」导入 NAFNet 模型包；未安装时自动回退内置小波降噪</span>
-            </div>
-          </Show>
           <ParameterSlider
             label="去杂色（彩噪）"
             value={props.recipe.detail.chroma}
@@ -1308,7 +1336,7 @@ export default function EditPanel(props: {
         >
           <Show when={opticalInfo()?.lens_profile}>
             {(profile) => (
-              <div class="edit-lens-profile-meta">
+              <div class="edit-lens-profile-meta" title={`已匹配：${profile().display_name}`}>
                 <span>已匹配：{profile().display_name}</span>
               </div>
             )}
@@ -1370,16 +1398,18 @@ export default function EditPanel(props: {
             icon="layout-columns"
             class={props.splitBeforeAfter ? 'is-active' : undefined}
             aria-pressed={props.splitBeforeAfter}
-            title="分屏前后对比（按住 \ 快速看原图）"
+            title="分屏前后对比（Y · 按住 \ 快速看原图）"
             onClick={props.onToggleSplit}
           >
             前后对比
           </Button>
           <Button
             size="sm"
-            variant="danger"
+            variant="ghost"
             icon="restore"
+            class="edit-reset-all-btn"
             disabled={!dirty()}
+            title="将全部调色与几何参数归零至原始状态"
             onClick={() => {
               setActiveAutoKeys(new Set<string>());
               autoPreSnapshots.clear();
@@ -1396,7 +1426,7 @@ export default function EditPanel(props: {
             variant="ghost"
             icon="arrow-back-up"
             disabled={!props.sessionDirty}
-            title="放弃本次修改并还原至进入编辑前的状态"
+            title="还原至进入本次编辑前的状态"
             onClick={() => {
               setActiveAutoKeys(new Set<string>());
               autoPreSnapshots.clear();
@@ -1404,22 +1434,22 @@ export default function EditPanel(props: {
               props.onDiscardSession?.();
             }}
           >
-            放弃
+            还原本次
           </Button>
           <Button
             size="sm"
             variant="secondary"
             icon="export"
-            title="另存作品（Ctrl+Shift+E）"
+            title="导出成片（Ctrl+Shift+E）"
             onClick={() => props.onSaveWork?.()}
           >
-            另存作品
+            导出成片
           </Button>
           <Button
             size="sm"
             variant="primary"
             icon="check"
-            title="保存编辑并退出（Ctrl+S 仅保存）"
+            title="收起编辑面板（已自动保存 · E）"
             onClick={() => (props.onFinish ? props.onFinish() : props.onClose())}
           >
             完成

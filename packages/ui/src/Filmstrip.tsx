@@ -94,13 +94,14 @@ export default function Filmstrip(props: {
                       </Show>
                     </Show>
 
-                    {/* Edit mode: unsaved draft indicator + format tag + subtle flag dot */}
+                    {/* Edit mode: saving indicator + compact star badge + subtle flag icon */}
                     <Show when={props.mode === 'edit'}>
                       <Show when={isDirtyDraft()}>
                         <span
                           class="filmstrip-draft-dot"
-                          title="当前有未保存的编辑草稿"
-                          aria-label="未保存草稿"
+                          classList={{ 'has-color': Boolean(loaded().color_label && loaded().color_label !== 'none') }}
+                          title="正在同步无损编辑"
+                          aria-label="正在同步"
                         />
                       </Show>
                       <Show when={loaded().flag === 'pick' || loaded().flag === 'reject'}>
@@ -109,6 +110,15 @@ export default function Filmstrip(props: {
                             name={loaded().flag === 'pick' ? 'flag-check' : 'flag-x'}
                             size={10}
                           />
+                        </span>
+                      </Show>
+                      <Show when={loaded().rating > 0}>
+                        <span
+                          class="filmstrip-edit-star"
+                          classList={{ 'offset-flag': loaded().flag === 'pick' || loaded().flag === 'reject' }}
+                          aria-hidden="true"
+                        >
+                          ★{loaded().rating}
                         </span>
                       </Show>
                     </Show>

@@ -108,8 +108,8 @@
 
 .edit-nav-viewport {
   position: absolute;
-  border: 1.5px solid var(--nl-info);
-  background: var(--nl-tint-info);
+  border: 1.5px solid var(--nl-v-ring);
+  background: var(--nl-v-hover);
   pointer-events: none;
 }
 
@@ -203,7 +203,13 @@
 }
 
 .edit-history-row.is-current .edit-history-dot {
-  background: var(--nl-info);
+  background: var(--nl-v-ring);
+}
+
+.edit-left-group-label {
+  padding: var(--nl-s-1) var(--nl-s-1) 0;
+  font-size: var(--nl-t-11);
+  color: var(--nl-v-text-3);
 }
 
 .edit-history-label {

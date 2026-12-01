@@ -2126,6 +2126,7 @@ impl Core {
             filename: asset.filename.clone(),
             extension: asset.extension.clone(),
             kind: asset.kind.clone(),
+            has_edits: asset.has_edits,
         };
         let pair = if self_entry.kind == "raw" {
             [self_entry, partner]
@@ -2156,7 +2157,8 @@ impl Core {
         }
         let db = self.db()?;
         let mut statement = db.prepare(
-            "SELECT id,COALESCE(source_key,path),filename,extension,kind \
+            "SELECT id,COALESCE(source_key,path),filename,extension,kind,\
+             (edit_json IS NOT NULL OR crop_json IS NOT NULL) AS has_edits \
              FROM assets WHERE library_id=?1 AND id<>?2 AND trashed_at IS NULL \
              AND availability<>'missing' AND filename LIKE ?3 ESCAPE '\\'",
         )?;
@@ -2176,6 +2178,7 @@ impl Core {
                         filename: row.get(2)?,
                         extension: row.get(3)?,
                         kind: row.get(4)?,
+                        has_edits: row.get::<_, i64>(5)? != 0,
                     },
                 ))
             })?

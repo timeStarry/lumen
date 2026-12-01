@@ -84,7 +84,7 @@ export default function ToneCurveEditor(props: {
     );
   }
 
-  function svgCoords(e: PointerEvent): CurvePoint {
+  function svgCoordsRaw(e: PointerEvent): CurvePoint {
     const rect = svgRef.getBoundingClientRect();
     const padPxX = (PAD / (VIEW + PAD * 2)) * rect.width;
     const padPxY = (PAD / (VIEW + PAD * 2)) * rect.height;
@@ -92,6 +92,11 @@ export default function ToneCurveEditor(props: {
     const innerH = Math.max(1, rect.height - padPxY * 2);
     const nx = (e.clientX - rect.left - padPxX) / innerW;
     const ny = 1 - (e.clientY - rect.top - padPxY) / innerH;
+    return [nx, ny];
+  }
+
+  function svgCoords(e: PointerEvent): CurvePoint {
+    const [nx, ny] = svgCoordsRaw(e);
     return [Math.max(0, Math.min(1, nx)), Math.max(0, Math.min(1, ny))];
   }
 
@@ -133,10 +138,16 @@ export default function ToneCurveEditor(props: {
 
   function handlePointerMove(e: PointerEvent) {
     const idx = dragIdx();
-    if (idx === null) return;
-    const rect = svgRef.getBoundingClientRect();
-    const rawX = (e.clientX - rect.left) / Math.max(1, rect.width);
-    const rawY = 1 - (e.clientY - rect.top) / Math.max(1, rect.height);
+    const [rawX, rawY] = svgCoordsRaw(e);
+    if (idx === null) {
+      if (rawX >= 0 && rawX <= 1 && rawY >= 0 && rawY <= 1) {
+        const lutIdx = Math.max(0, Math.min(255, Math.round(rawX * 255)));
+        setHoverPoint([rawX, activeLut()[lutIdx]]);
+      } else {
+        setHoverPoint(null);
+      }
+      return;
+    }
     const pts = activePoints().map((p): CurvePoint => [p[0], p[1]]);
     if (idx >= pts.length) return;
 
@@ -160,6 +171,12 @@ export default function ToneCurveEditor(props: {
     pts[idx] = [nextX, nextY];
     setHoverPoint(pts[idx]);
     updateChannel(pts, false);
+  }
+
+  function handlePointerLeave() {
+    if (dragIdx() === null) {
+      setHoverPoint(null);
+    }
   }
 
   function handlePointerUp(e: PointerEvent) {
@@ -186,6 +203,16 @@ export default function ToneCurveEditor(props: {
   }
 
   const channelDirty = (ch: CurveChannel) => !isCurveChannelIdentity(props.curve[ch]);
+
+  function matchesPreset(presetPts: CurvePoint[]): boolean {
+    const target = canonicalizeCurvePoints(presetPts);
+    const current = props.curve[channel()];
+    if (target.length === 0 && current.length === 0) return true;
+    if (target.length !== current.length) return false;
+    return target.every(
+      (pt, i) => Math.abs(pt[0] - current[i][0]) < 0.008 && Math.abs(pt[1] - current[i][1]) < 0.008,
+    );
+  }
 
   return (
     <div class="tone-curve-wrap" data-testid="tone-curve-editor">
@@ -240,6 +267,7 @@ export default function ToneCurveEditor(props: {
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onPointerLeave={handlePointerLeave}
           onContextMenu={(e) => e.preventDefault()}
         >
           <Show when={histPath()}>
@@ -262,6 +290,15 @@ export default function ToneCurveEditor(props: {
               />
             )}
           </For>
+
+          <Show when={dragIdx() === null ? hoverPoint() : null}>
+            {(pt) => (
+              <g class="tone-curve-crosshair">
+                <line x1={pt()[0] * VIEW} y1={0} x2={pt()[0] * VIEW} y2={VIEW} />
+                <line x1={0} y1={(1 - pt()[1]) * VIEW} x2={VIEW} y2={(1 - pt()[1]) * VIEW} />
+              </g>
+            )}
+          </Show>
 
           <path class={`tone-curve-path ${channel()}`} d={activePath()} />
 
@@ -294,6 +331,8 @@ export default function ToneCurveEditor(props: {
             <button
               type="button"
               class="edit-seg-btn"
+              classList={{ active: matchesPreset(preset.points) }}
+              aria-pressed={matchesPreset(preset.points)}
               onClick={() => updateChannel(preset.points, true)}
             >
               {preset.label}

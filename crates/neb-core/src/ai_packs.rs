@@ -189,17 +189,16 @@ impl AiPackManager {
     fn save_registry(&self, registry: &RegistryFile) -> Result<()> {
         fs::create_dir_all(&self.packs_dir)?;
         let target = self.registry_path();
-        let tmp = self.packs_dir.join("registry.json.tmp");
+        let tmp = self
+            .packs_dir
+            .join(format!("registry.{}.tmp", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(registry)?;
         {
             let mut file = File::create(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-        }
-        fs::rename(&tmp, &target)?;
+        replace_file_atomically(&tmp, &target)?;
         Ok(())
     }
 
@@ -250,7 +249,12 @@ impl AiPackManager {
         let (status, issue, installed_bytes, sha256, installed_at, source_label) = match record {
             None => (AiPackStatus::NotInstalled, None, None, None, None, None),
             Some(rec) => {
-                let model_path = self.packs_dir.join(spec.id).join(&rec.filename);
+                let safe_name = Path::new(&rec.filename)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty() && *n == rec.filename)
+                    .unwrap_or(spec.filename);
+                let model_path = self.packs_dir.join(spec.id).join(safe_name);
                 match fs::metadata(&model_path) {
                     Err(_) => (
                         AiPackStatus::Corrupted,
@@ -313,11 +317,10 @@ impl AiPackManager {
             }
         };
 
-        let active_engine = if status == AiPackStatus::Installed && runtime_available {
-            format!("onnx:{}", spec.id)
-        } else {
-            spec.fallback_engine.to_owned()
-        };
+        // Honest runtime reporting: ONNX inference kernels are not yet wired into the
+        // production pipeline, so always report the actual active pure-Rust engine.
+        let _ = runtime_available;
+        let active_engine = spec.fallback_engine.to_owned();
 
         AiPackView {
             id: spec.id.to_owned(),
@@ -420,9 +423,15 @@ impl AiPackManager {
         let pack_dir = self.packs_dir.join(spec.id);
         fs::create_dir_all(&pack_dir)?;
         let dest = pack_dir.join(spec.filename);
-        let tmp = pack_dir.join(format!("{}.tmp", spec.filename));
+        let tmp = pack_dir.join(format!("{}.{}.tmp", spec.filename, uuid::Uuid::new_v4()));
 
-        let (size_bytes, sha256) = copy_and_hash(source_path, &tmp)?;
+        let (size_bytes, sha256) = match copy_and_hash(source_path, &tmp, MAX_AI_PACK_BYTES) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
         if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
             if !sha256.eq_ignore_ascii_case(expected) {
                 let _ = fs::remove_file(&tmp);
@@ -431,10 +440,7 @@ impl AiPackManager {
                 );
             }
         }
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
-        fs::rename(&tmp, &dest)?;
+        replace_file_atomically(&tmp, &dest)?;
 
         let mut registry = self.load_registry()?;
         let source_label = source_path
@@ -478,8 +484,34 @@ impl AiPackManager {
     }
 }
 
-fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String)> {
-    let mut reader = File::open(src)?;
+fn replace_file_atomically(tmp: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Windows returns AlreadyExists/PermissionDenied when replacing an existing file.
+            // Keep a backup so the destination is never lost if the rename fails mid-way.
+            if dst.exists() {
+                let backup = dst.with_extension(format!("bak.{}", uuid::Uuid::new_v4()));
+                fs::rename(dst, &backup).with_context(|| {
+                    format!("E_IO: Cannot stage backup before replacing {}", dst.display())
+                })?;
+                if let Err(err) = fs::rename(tmp, dst) {
+                    let _ = fs::rename(&backup, dst);
+                    return Err(err)
+                        .with_context(|| format!("E_IO: Cannot replace {}", dst.display()));
+                }
+                let _ = fs::remove_file(&backup);
+                Ok(())
+            } else {
+                Err(first_err).with_context(|| format!("E_IO: Cannot commit {}", dst.display()))
+            }
+        }
+    }
+}
+
+fn copy_and_hash(src: &Path, dst: &Path, max_bytes: u64) -> Result<(u64, String)> {
+    let file = File::open(src)?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
     let mut writer = File::create(dst)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -489,9 +521,13 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String)> {
         if n == 0 {
             break;
         }
+        total = total.saturating_add(n as u64);
+        ensure!(
+            total <= max_bytes,
+            "E_LIMIT: Model file exceeds 256 MiB safety limit"
+        );
         writer.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
-        total += n as u64;
     }
     writer.sync_all()?;
     Ok((total, hex_lower(&hasher.finalize())))

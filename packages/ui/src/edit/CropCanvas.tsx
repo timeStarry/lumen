@@ -232,7 +232,7 @@ export default function CropCanvas(props: {
         </Show>
       </div>
 
-      <Show when={rotating() || Math.abs(props.angle) >= 0.05}>
+      <Show when={!straightenLine() && (rotating() || Math.abs(props.angle) >= 0.05)}>
         <div class="crop-angle-pill" aria-live="polite">
           {props.angle >= 0 ? `+${props.angle.toFixed(1)}°` : `${props.angle.toFixed(1)}°`}
         </div>

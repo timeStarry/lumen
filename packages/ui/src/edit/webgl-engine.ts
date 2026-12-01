@@ -104,9 +104,9 @@ float luma709(vec3 c) {
 }
 vec3 softRolloff(vec3 c) {
   vec3 pos = max(c, vec3(0.0));
-  vec3 x = max(pos - vec3(0.92), vec3(0.0));
-  vec3 shoulder = vec3(0.92) + vec3(0.08) * (x / (x + vec3(0.08)));
-  return mix(pos, shoulder, step(vec3(0.92), pos));
+  vec3 u = clamp((pos - vec3(0.985)) / 0.03, vec3(0.0), vec3(1.0));
+  vec3 shoulder = vec3(0.985) + vec3(0.015) * (2.0 * u - u * u);
+  return mix(pos, shoulder, step(vec3(0.985), pos));
 }
 vec3 linToOklab(vec3 c) {
   float l = 0.41222147 * c.r + 0.53633254 * c.g + 0.05144599 * c.b;
@@ -180,20 +180,6 @@ vec3 sampleLinear(vec2 uv) {
 }
 
 void main() {
-  float splitCoord = (uSplitAxis == 1) ? vUv.y : vUv.x;
-  bool inFirstSide = (uSplitX >= 0.0) && (splitCoord < uSplitX);
-  bool isBefore = (uShowOriginal == 1) || (uSplitX >= 0.0 && (uSplitSwap == 1 ? !inFirstSide : inFirstSide));
-  if (isBefore) {
-    vec2 uv0 = vUv;
-    vec3 orig = texture(uTex, uv0).rgb;
-    if (uSplitX >= 0.0 && abs(splitCoord - uSplitX) < 0.0018) {
-      fragColor = vec4(1.0, 1.0, 1.0, 0.9);
-      return;
-    }
-    fragColor = vec4(orig, 1.0);
-    return;
-  }
-
   vec2 suv = mapToSourceUv(vUv);
   if (suv.x < -0.001 || suv.x > 1.001 || suv.y < -0.001 || suv.y > 1.001) {
     fragColor = vec4(0.106, 0.106, 0.106, 1.0);
@@ -201,7 +187,21 @@ void main() {
   }
   suv = clamp(suv, vec2(0.0), vec2(1.0));
 
+  float splitCoord = (uSplitAxis == 1) ? vUv.y : vUv.x;
+  bool inFirstSide = (uSplitX >= 0.0) && (splitCoord < uSplitX);
+  bool isBefore = (uShowOriginal == 1) || (uSplitX >= 0.0 && (uSplitSwap == 1 ? !inFirstSide : inFirstSide));
+  if (isBefore) {
+    vec3 orig = texture(uTex, suv).rgb;
+    if (uShowOriginal == 0 && uSplitX >= 0.0 && abs(splitCoord - uSplitX) < 0.0015) {
+      fragColor = vec4(1.0, 1.0, 1.0, 0.9);
+      return;
+    }
+    fragColor = vec4(orig, 1.0);
+    return;
+  }
+
   vec3 c = sampleLinear(suv);
+  float origLuma = luma709(c);
   vec2 texel = 1.0 / max(uTexSize, vec2(1.0));
 
   // Lightweight GPU preview of chroma / luma denoise
@@ -275,16 +275,17 @@ void main() {
   }
 
   // Tone Curve (Fritsch-Carlson 256-entry 1D LUT in perceptual gamma 2.2 domain: master RGB -> R/G/B)
+  // Sample at exact texel centers (0.5 + v * 255.0) / 256.0 for lossless endpoint parity with Rust.
   if (uHasCurve == 1) {
     float invG = 1.0 / 2.2;
-    vec3 pc = pow(max(c, vec3(0.0)), vec3(invG));
-    float mr = texture(uCurveLut, vec2(clamp(pc.r, 0.0, 1.0), 0.5)).a;
-    float mg = texture(uCurveLut, vec2(clamp(pc.g, 0.0, 1.0), 0.5)).a;
-    float mb = texture(uCurveLut, vec2(clamp(pc.b, 0.0, 1.0), 0.5)).a;
-    float rr = texture(uCurveLut, vec2(mr, 0.5)).r;
-    float gg = texture(uCurveLut, vec2(mg, 0.5)).g;
-    float bb = texture(uCurveLut, vec2(mb, 0.5)).b;
-    c = pow(vec3(rr, gg, bb), vec3(2.2));
+    vec3 pc = clamp(pow(max(c, vec3(0.0)), vec3(invG)), vec3(0.0), vec3(1.0));
+    float mr = texture(uCurveLut, vec2((0.5 + pc.r * 255.0) / 256.0, 0.5)).a;
+    float mg = texture(uCurveLut, vec2((0.5 + pc.g * 255.0) / 256.0, 0.5)).a;
+    float mb = texture(uCurveLut, vec2((0.5 + pc.b * 255.0) / 256.0, 0.5)).a;
+    float rr = texture(uCurveLut, vec2((0.5 + clamp(mr, 0.0, 1.0) * 255.0) / 256.0, 0.5)).r;
+    float gg = texture(uCurveLut, vec2((0.5 + clamp(mg, 0.0, 1.0) * 255.0) / 256.0, 0.5)).g;
+    float bb = texture(uCurveLut, vec2((0.5 + clamp(mb, 0.0, 1.0) * 255.0) / 256.0, 0.5)).b;
+    c = pow(max(vec3(rr, gg, bb), vec3(0.0)), vec3(2.2));
   }
 
   // OKLab Vibrance (skin-protected) + Saturation
@@ -302,18 +303,23 @@ void main() {
     c = oklabToLin(vec3(lab.x, lab.y * scale, lab.z * scale));
   }
 
-  // Edge-masked sharpness
+  // Edge-masked 9-tap Unsharp Mask sharpness (matches Rust pipeline.rs kernel without DC brightness drift)
   if (uSharpness > 0.001) {
     float yc = luma709(c);
-    float blur = (
-      luma709(sampleLinear(suv + vec2(texel.x, 0.0))) +
-      luma709(sampleLinear(suv - vec2(texel.x, 0.0))) +
-      luma709(sampleLinear(suv + vec2(0.0, texel.y))) +
-      luma709(sampleLinear(suv - vec2(0.0, texel.y)))
-    ) * 0.25 * pow(2.0, uExposure);
-    float hp = yc - blur;
+    float lTL = luma709(sampleLinear(suv + vec2(-texel.x, -texel.y)));
+    float lT  = luma709(sampleLinear(suv + vec2(0.0,      -texel.y)));
+    float lTR = luma709(sampleLinear(suv + vec2( texel.x, -texel.y)));
+    float lL  = luma709(sampleLinear(suv + vec2(-texel.x,  0.0)));
+    float lR  = luma709(sampleLinear(suv + vec2( texel.x,  0.0)));
+    float lBL = luma709(sampleLinear(suv + vec2(-texel.x,  texel.y)));
+    float lB  = luma709(sampleLinear(suv + vec2(0.0,       texel.y)));
+    float lBR = luma709(sampleLinear(suv + vec2( texel.x,  texel.y)));
+    float origBlur = (lTL + 2.0 * lT + lTR + 2.0 * lL + 4.0 * origLuma + 2.0 * lR + lBL + 2.0 * lB + lBR) / 16.0;
+    float hpOrig = origLuma - origBlur;
+    float localGain = clamp(yc / max(origLuma, 0.002), 0.15, 6.0);
+    float hp = hpOrig * localGain;
     float edgeW = uSharpMask > 0.0001 ? smoothstep(uSharpMask * 0.5, uSharpMask * 2.0, abs(hp)) : 1.0;
-    c = max(vec3(0.0), c + vec3(hp * uSharpness * 0.85 * edgeW));
+    c = max(vec3(0.0), c + vec3(hp * uSharpness * 0.9 * edgeW));
   }
 
   vec3 srgb = linToSrgb(softRolloff(c));
@@ -380,6 +386,9 @@ export class EditWebglEngine {
   private sampleCtx: CanvasRenderingContext2D | null;
   private histCanvas: HTMLCanvasElement;
   private histCtx: CanvasRenderingContext2D | null;
+  private lastRenderArgs: { params: RenderParams; width: number; height: number } | null = null;
+  private onContextLostHandler: (e: Event) => void;
+  private onContextRestoredHandler: () => void;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -389,6 +398,29 @@ export class EditWebglEngine {
     this.histCanvas.width = 160;
     this.histCanvas.height = 120;
     this.histCtx = this.histCanvas.getContext('2d', { willReadFrequently: true });
+    this.onContextLostHandler = (e: Event) => {
+      e.preventDefault();
+      this.texture = null;
+      this.curveTexture = null;
+      this.vao = null;
+      this.program = null;
+      this.lastCurveKey = '';
+    };
+    this.onContextRestoredHandler = () => {
+      this.initWebgl();
+      if (this.sourceImage) {
+        this.uploadSourceTexture(this.sourceImage);
+      }
+      if (this.lastRenderArgs) {
+        this.render(
+          this.lastRenderArgs.params,
+          this.lastRenderArgs.width,
+          this.lastRenderArgs.height,
+        );
+      }
+    };
+    this.canvas.addEventListener('webglcontextlost', this.onContextLostHandler);
+    this.canvas.addEventListener('webglcontextrestored', this.onContextRestoredHandler);
     this.initWebgl();
   }
 
@@ -450,26 +482,112 @@ export class EditWebglEngine {
     this.sampleCanvas.height = Math.max(1, Math.round(this.texHeight * scale));
     this.sampleCtx?.drawImage(image, 0, 0, this.sampleCanvas.width, this.sampleCanvas.height);
 
+    this.uploadSourceTexture(image);
+  }
+
+  private uploadSourceTexture(image: HTMLImageElement): void {
     const gl = this.gl;
-    if (!gl) return;
+    if (!gl || gl.isContextLost()) return;
     if (!this.texture) {
       this.texture = gl.createTexture();
+    }
+    const maxTex = Math.max(1024, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 8192);
+    let source: TexImageSource = image;
+    if (this.texWidth > maxTex || this.texHeight > maxTex) {
+      const s = maxTex / Math.max(this.texWidth, this.texHeight);
+      const dw = Math.max(1, Math.round(this.texWidth * s));
+      const dh = Math.max(1, Math.round(this.texHeight * s));
+      const off = document.createElement('canvas');
+      off.width = dw;
+      off.height = dh;
+      const ctx = off.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(image, 0, 0, dw, dh);
+        source = off;
+        this.texWidth = dw;
+        this.texHeight = dh;
+      }
     }
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  }
+
+  /** Maps displayed normalized coordinates through geometry/optics inverse transform into source UV. */
+  private mapDisplayToSourceUv(
+    normX: number,
+    normY: number,
+    recipe?: EditRecipe,
+    cropPreviewMode = false,
+  ): [number, number] {
+    if (!recipe) return [normX, normY];
+    const g = recipe.geometry;
+    const swapped = g.rotate_90 === 90 || g.rotate_90 === 270;
+    const orientAspect = swapped
+      ? this.texHeight / Math.max(this.texWidth, 1)
+      : this.texWidth / Math.max(this.texHeight, 1);
+    const crop = g.crop ?? { x: 0, y: 0, width: 1, height: 1 };
+    let px = cropPreviewMode ? normX : crop.x + normX * crop.width;
+    let py = cropPreviewMode ? normY : crop.y + normY * crop.height;
+
+    const angleRad = (g.angle * Math.PI) / 180;
+    if (Math.abs(angleRad) > 0.0001) {
+      const ca = Math.cos(-angleRad);
+      const sa = Math.sin(-angleRad);
+      const dx = (px - 0.5) * orientAspect;
+      const dy = py - 0.5;
+      const rx = dx * ca - dy * sa;
+      const ry = dx * sa + dy * ca;
+      px = rx / orientAspect + 0.5;
+      py = ry + 0.5;
+    }
+    if (g.flip_h) px = 1 - px;
+    if (g.flip_v) py = 1 - py;
+
+    let sx = px;
+    let sy = py;
+    if (g.rotate_90 === 90) {
+      sx = py;
+      sy = 1 - px;
+    } else if (g.rotate_90 === 180) {
+      sx = 1 - px;
+      sy = 1 - py;
+    } else if (g.rotate_90 === 270) {
+      sx = 1 - py;
+      sy = px;
+    }
+
+    if (recipe.optics.enabled && Math.abs(recipe.optics.distortion) > 0.001) {
+      const k1 = (recipe.optics.distortion / 100) * 0.22;
+      let dcx = sx - 0.5;
+      let dcy = sy - 0.5;
+      if (k1 > 0) {
+        dcx /= 1 + 2 * k1;
+        dcy /= 1 + 2 * k1;
+      }
+      const r2 = dcx * dcx + dcy * dcy;
+      sx = 0.5 + dcx * (1 + k1 * r2 * 4);
+      sy = 0.5 + dcy * (1 + k1 * r2 * 4);
+    }
+    return [Math.max(0, Math.min(1, sx)), Math.max(0, Math.min(1, sy))];
   }
 
   /** Samples a 5x5 average sRGB triplet from the unedited base image for WB eyedropper. */
-  public sampleSourceRgb(normX: number, normY: number): [number, number, number] | null {
+  public sampleSourceRgb(
+    normX: number,
+    normY: number,
+    recipe?: EditRecipe,
+    cropPreviewMode = false,
+  ): [number, number, number] | null {
     if (!this.sampleCtx || !this.sourceImage) return null;
+    const [sx, sy] = this.mapDisplayToSourceUv(normX, normY, recipe, cropPreviewMode);
     const w = this.sampleCanvas.width;
     const h = this.sampleCanvas.height;
-    const cx = Math.max(0, Math.min(w - 1, Math.round(normX * w)));
-    const cy = Math.max(0, Math.min(h - 1, Math.round(normY * h)));
+    const cx = Math.max(0, Math.min(w - 1, Math.round(sx * w)));
+    const cy = Math.max(0, Math.min(h - 1, Math.round(sy * h)));
     const x0 = Math.max(0, cx - 2);
     const y0 = Math.max(0, cy - 2);
     const sw = Math.min(5, w - x0);
@@ -492,6 +610,7 @@ export class EditWebglEngine {
   }
 
   public render(params: RenderParams, displayWidth: number, displayHeight: number): void {
+    this.lastRenderArgs = { params, width: displayWidth, height: displayHeight };
     if (!this.sourceImage) return;
     const gl = this.gl;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -592,18 +711,29 @@ export class EditWebglEngine {
         const rLut = buildCurveLut(r.curve.red);
         const gLut = buildCurveLut(r.curve.green);
         const bLut = buildCurveLut(r.curve.blue);
-        const lutBytes = new Uint8Array(256 * 4);
-        for (let i = 0; i < 256; i++) {
-          lutBytes[i * 4] = Math.round(rLut[i] * 255);
-          lutBytes[i * 4 + 1] = Math.round(gLut[i] * 255);
-          lutBytes[i * 4 + 2] = Math.round(bLut[i] * 255);
-          lutBytes[i * 4 + 3] = Math.round(rgbLut[i] * 255);
-        }
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutBytes);
+        // Core WebGL2 RGBA16F is guaranteed linearly filterable and avoids 8-bit dark-lift banding.
+        const lutFloats = new Float32Array(256 * 4);
+        for (let i = 0; i < 256; i++) {
+          lutFloats[i * 4] = rLut[i];
+          lutFloats[i * 4 + 1] = gLut[i];
+          lutFloats[i * 4 + 2] = bLut[i];
+          lutFloats[i * 4 + 3] = rgbLut[i];
+        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.FLOAT, lutFloats);
+        if (gl.getError() !== gl.NO_ERROR) {
+          const lutBytes = new Uint8Array(256 * 4);
+          for (let i = 0; i < 256; i++) {
+            lutBytes[i * 4] = Math.round(rLut[i] * 255);
+            lutBytes[i * 4 + 1] = Math.round(gLut[i] * 255);
+            lutBytes[i * 4 + 2] = Math.round(bLut[i] * 255);
+            lutBytes[i * 4 + 3] = Math.round(rgbLut[i] * 255);
+          }
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutBytes);
+        }
       }
       gl.uniform1i(this.uniforms.uCurveLut, 1);
       gl.activeTexture(gl.TEXTURE0);
@@ -678,8 +808,10 @@ export class EditWebglEngine {
   }
 
   public dispose(): void {
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLostHandler);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestoredHandler);
     const gl = this.gl;
-    if (gl) {
+    if (gl && !gl.isContextLost()) {
       if (this.texture) gl.deleteTexture(this.texture);
       if (this.curveTexture) gl.deleteTexture(this.curveTexture);
       if (this.vao) gl.deleteVertexArray(this.vao);
@@ -692,6 +824,7 @@ export class EditWebglEngine {
     this.program = null;
     this.gl = null;
     this.sourceImage = null;
+    this.lastRenderArgs = null;
   }
 }
 

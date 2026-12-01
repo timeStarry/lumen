@@ -395,7 +395,7 @@
   padding: var(--nl-s-2) var(--nl-s-3);
   border: 1px solid var(--nl-line);
   border-radius: var(--nl-r-md);
-  background: var(--nl-bg);
+  background: var(--nl-canvas);
   min-width: 0;
 }
 .import-item-card.is-selected {
@@ -425,7 +425,7 @@
   font-weight: 500;
 }
 .import-ext-tag.kind-raw {
-  color: var(--nl-accent);
+  color: var(--nl-info);
 }
 .import-ext-tag.kind-video {
   color: var(--nl-warn);
