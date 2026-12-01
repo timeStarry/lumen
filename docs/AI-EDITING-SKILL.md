@@ -1,8 +1,23 @@
-# Lumen AI Editing CLI Guide (`neb`)
+# Lumen AI Editing & Culling CLI Guide (`neb`)
 
-Lumen exposes a non-destructive, color-managed CLI (`neb`) designed specifically for multimodal AI Agents. Originals are strictly read-only, all edits live in SQLite (`EditRecipe` v1) + optional `.xmp` sidecars, and every batch write supports atomic rollback (`edit.batch_undo`).
+Lumen ships a bundled, non-destructive, color-managed CLI (`neb`) designed for multimodal AI Agents (Antigravity, Claude Code, Codex, OpenCode, scripts). Originals are strictly read-only, all edits live in SQLite (`EditRecipe` v1) + optional `.xmp` sidecars, and every batch write supports atomic rollback (`edit.batch_undo`).
 
-## 1. Token-Efficient Vision Proxy Profiles
+> **Self-Bootstrap**: Any AI Agent can run `neb skill` at any time to print this guide directly from the bundled binary.
+
+## 1. Discover Libraries & Photos
+
+```bash
+# Check Lumen runtime capabilities and data directory
+neb info
+
+# List libraries
+neb run library.list
+
+# Search/filter assets (supports query, flag: pick|reject|none, min_rating, limit, offset)
+neb run asset.list --json '{"library_id":"<lib_id>","flag":"pick","limit":50}'
+```
+
+## 2. Token-Efficient Vision Proxy Profiles
 
 Never feed 20–60 MB camera RAW/JPEG originals directly to a multimodal model. Use `neb`'s sRGB color-managed proxy profiles (Adobe RGB / Display P3 are automatically converted to sRGB):
 
@@ -12,7 +27,7 @@ Never feed 20–60 MB camera RAW/JPEG originals directly to a multimodal model. 
 | `ai-edit` | 1024px long edge (q80) | ~65–110 KB | Exposure, WB, tone, color, crop/straighten |
 | `ai-detail` | 1024px overview + 1:1 512px focus/center crop (q82) | ~130–180 KB | High-ISO noise inspection, sharpness verification |
 
-## 2. Recommended Multimodal Agent Loop
+## 3. Recommended Multimodal Agent Loop
 
 ### Step A: Single-Call Context Bundle (`neb ai-context`)
 Fetch EXIF metadata, current `EditRecipe`, focus point, quantitative tone/noise metrics (`analysis` + rich `optical`: OKLab percentiles, LSD horizon angle + confidence, FFCC WB estimate, HH1 MAD noise, matched Lensfun profile), and sRGB proxy JPEG(s) in one command:
@@ -30,7 +45,7 @@ neb auto --id <asset_id> --actions all --style natural --strength 80 --dry-run
 neb run edit.batch_auto --json '{"ids":["<id1>","<id2>"],"style":"natural","strength":80,"source":"ai"}'
 ```
 
-### Step B: Batch Culling via Contact Sheet (`neb contact-sheet`)
+### Step B: Batch Culling & Consistency Check via Contact Sheet (`neb contact-sheet`)
 Inspect up to 16 photos in a single numbered grid JPEG (`#1`..`#16`) plus JSON manifest:
 ```bash
 neb contact-sheet --ids <id1>,<id2>,<id3>,<id4> --tile 384 --out ./tmp-ai/sheet.jpg
@@ -56,7 +71,15 @@ neb run edit.batch_apply --json '{"ids":["<id1>","<id2>"],"patch":{"color":{"vib
 neb run edit.batch_undo --json '{"batch_id":"<batch_id>"}'
 ```
 
-## 3. Safety Rails
-- Always create a snapshot (`edit.snapshot.create` with `"source":"ai"`) or inspect `batch_id` before large automated adjustments.
-- `edit.set` validates all ranges (`exposure: -5..5`, `angle: -45..45`, `temp: 2000..20000`, etc.) and rejects video assets safely.
+### Step E: Optional Local AI Enhancement Packs (`ai.packs.*`)
+Inspect or manage optional on-demand local ONNX model packs (stored strictly inside Lumen's managed data directory; never bundled in the main installer):
+```bash
+neb run ai.packs.list
+neb run ai.packs.verify
+```
+
+## 4. Safety Rails
+- Always create a snapshot (`edit.snapshot.create` with `"source":"ai"`) or record the returned `batch_id` before large automated adjustments.
+- For batch edits (> 5 photos), visually verify 2–3 representative photos via `--compare-before` before calling `edit.batch_apply`.
+- `edit.set` validates all ranges (`exposure: -5..5`, `angle: -45..45`, `temp: 2000..20000`, `detail.denoise_mode: "fast"|"ai"`) and rejects video assets safely.
 - Use `neb stdio` for high-throughput persistent sessions over newline-delimited JSON without per-command process startup overhead.

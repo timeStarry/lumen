@@ -1,0 +1,521 @@
+//! Optional on-demand local AI Enhancement Pack registry, SHA-256 verifier,
+//! and managed cache lifecycle (`<data_dir>/ai-packs/`).
+//!
+//! Design invariants:
+//! - Main installer stays zero-bloat (`< 1 MB` delta): neural weights are never bundled.
+//! - Installed packs and any AI denoise intermediate cache live exclusively under Lumen's
+//!   managed data/cache directories; user photo directories are strictly untouched.
+//! - Every install computes SHA-256 and commits atomically (`.tmp` -> rename).
+//! - When an optional pack or local ONNX Runtime library is absent, Lumen transparently
+//!   falls back to its built-in pure-Rust engine (`LSD` / `FFCC` / `OKLab` / `HH1 MAD`).
+
+use anyhow::{bail, ensure, Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Hard safety cap per imported ONNX model pack (256 MiB).
+pub const MAX_AI_PACK_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiPackCategory {
+    Level,
+    Tone,
+    Denoise,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiPackStatus {
+    NotInstalled,
+    Installed,
+    Corrupted,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiPackSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub category: AiPackCategory,
+    pub version: &'static str,
+    pub filename: &'static str,
+    pub estimated_bytes: u64,
+    pub fallback_engine: &'static str,
+    pub description: &'static str,
+}
+
+pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
+    AiPackSpec {
+        id: "geocalib-level",
+        display_name: "GeoCalib 重力场调平",
+        category: AiPackCategory::Level,
+        version: "1.0.0",
+        filename: "geocalib_level_v1.onnx",
+        estimated_bytes: 18_400_000,
+        fallback_engine: "builtin:lsd",
+        description: "基于重力场深度学习估计，补充无明显直线或自然风光场景的自动水平与透视调平。",
+    },
+    AiPackSpec {
+        id: "fivek-tone",
+        display_name: "FiveK 白盒色调模型",
+        category: AiPackCategory::Tone,
+        version: "1.0.0",
+        filename: "fivek_tone_v1.onnx",
+        estimated_bytes: 12_600_000,
+        fallback_engine: "builtin:oklab",
+        description: "学习专业摄影师调色偏好，直接输出可微调的白盒曝光/高光/阴影/对比度滑块参数。",
+    },
+    AiPackSpec {
+        id: "nafnet-denoise",
+        display_name: "NAFNet 深度高感降噪",
+        category: AiPackCategory::Denoise,
+        version: "1.0.0",
+        filename: "nafnet_denoise_v1.onnx",
+        estimated_bytes: 28_500_000,
+        fallback_engine: "builtin:haar_mad",
+        description: "针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪，中间产物仅存受管缓存，绝不污染照片目录。",
+    },
+];
+
+pub fn find_pack_spec(pack_id: &str) -> Option<&'static AiPackSpec> {
+    AI_PACK_CATALOG.iter().find(|spec| spec.id == pack_id)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiPackInstallRecord {
+    pub id: String,
+    pub version: String,
+    pub filename: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub installed_at: String,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RegistryFile {
+    #[serde(default = "registry_v1")]
+    version: u32,
+    #[serde(default)]
+    packs: BTreeMap<String, AiPackInstallRecord>,
+}
+
+fn registry_v1() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiRuntimeStatus {
+    pub runtime_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_path: Option<String>,
+    pub packs_dir: String,
+    pub cache_dir: String,
+    pub total_installed_bytes: u64,
+    pub installed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiPackView {
+    pub id: String,
+    pub display_name: String,
+    pub category: AiPackCategory,
+    pub version: String,
+    pub filename: String,
+    pub estimated_bytes: u64,
+    pub description: String,
+    pub fallback_engine: String,
+    pub active_engine: String,
+    pub status: AiPackStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiPacksSnapshot {
+    pub runtime: AiRuntimeStatus,
+    pub packs: Vec<AiPackView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiPackManager {
+    packs_dir: PathBuf,
+    cache_dir: PathBuf,
+}
+
+impl AiPackManager {
+    pub fn open(data_dir: &Path) -> Self {
+        Self {
+            packs_dir: data_dir.join("ai-packs"),
+            cache_dir: data_dir.join("cache").join("ai-denoise"),
+        }
+    }
+
+    pub fn packs_dir(&self) -> &Path {
+        &self.packs_dir
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    fn registry_path(&self) -> PathBuf {
+        self.packs_dir.join("registry.json")
+    }
+
+    fn load_registry(&self) -> Result<RegistryFile> {
+        let path = self.registry_path();
+        if !path.is_file() {
+            return Ok(RegistryFile::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("E_IO: Cannot read {}", path.display()))?;
+        serde_json::from_str(&raw).context("E_CORRUPT: AI pack registry JSON is invalid")
+    }
+
+    fn save_registry(&self, registry: &RegistryFile) -> Result<()> {
+        fs::create_dir_all(&self.packs_dir)?;
+        let target = self.registry_path();
+        let tmp = self.packs_dir.join("registry.json.tmp");
+        let bytes = serde_json::to_vec_pretty(registry)?;
+        {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    }
+
+    /// Detects whether an optional ONNX Runtime shared library is available on this machine
+    /// (in `<data_dir>/ai-packs/runtime/`, beside the binary, or via `LUMEN_ORT_LIB` / `ORT_DYLIB_PATH`).
+    pub fn detect_runtime(&self) -> (bool, Option<String>) {
+        let lib_name = if cfg!(target_os = "windows") {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
+        } else {
+            "libonnxruntime.so"
+        };
+
+        for env_key in ["LUMEN_ORT_LIB", "ORT_DYLIB_PATH"] {
+            if let Some(raw) = std::env::var_os(env_key) {
+                let candidate = PathBuf::from(raw);
+                if candidate.is_file() {
+                    return (true, Some(candidate.to_string_lossy().into_owned()));
+                }
+            }
+        }
+
+        let managed = self.packs_dir.join("runtime").join(lib_name);
+        if managed.is_file() {
+            return (true, Some(managed.to_string_lossy().into_owned()));
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join(lib_name);
+                if sibling.is_file() {
+                    return (true, Some(sibling.to_string_lossy().into_owned()));
+                }
+            }
+        }
+
+        (false, None)
+    }
+
+    fn inspect_pack(
+        &self,
+        spec: &AiPackSpec,
+        record: Option<&AiPackInstallRecord>,
+        runtime_available: bool,
+        verify_hash: bool,
+    ) -> AiPackView {
+        let (status, issue, installed_bytes, sha256, installed_at, source_label) = match record {
+            None => (AiPackStatus::NotInstalled, None, None, None, None, None),
+            Some(rec) => {
+                let model_path = self.packs_dir.join(spec.id).join(&rec.filename);
+                match fs::metadata(&model_path) {
+                    Err(_) => (
+                        AiPackStatus::Corrupted,
+                        Some("模型文件缺失，请重新导入或移除该扩展包".to_owned()),
+                        Some(rec.size_bytes),
+                        Some(rec.sha256.clone()),
+                        Some(rec.installed_at.clone()),
+                        Some(rec.source_label.clone()),
+                    ),
+                    Ok(meta) => {
+                        let size_ok = meta.len() == rec.size_bytes && meta.len() > 0;
+                        if !size_ok {
+                            (
+                                AiPackStatus::Corrupted,
+                                Some("模型文件体积与校验记录不符".to_owned()),
+                                Some(meta.len()),
+                                Some(rec.sha256.clone()),
+                                Some(rec.installed_at.clone()),
+                                Some(rec.source_label.clone()),
+                            )
+                        } else if verify_hash {
+                            match sha256_file(&model_path) {
+                                Ok(actual) if actual == rec.sha256 => (
+                                    AiPackStatus::Installed,
+                                    None,
+                                    Some(rec.size_bytes),
+                                    Some(rec.sha256.clone()),
+                                    Some(rec.installed_at.clone()),
+                                    Some(rec.source_label.clone()),
+                                ),
+                                Ok(_) => (
+                                    AiPackStatus::Corrupted,
+                                    Some("SHA-256 校验失败，模型文件可能已损坏".to_owned()),
+                                    Some(meta.len()),
+                                    Some(rec.sha256.clone()),
+                                    Some(rec.installed_at.clone()),
+                                    Some(rec.source_label.clone()),
+                                ),
+                                Err(err) => (
+                                    AiPackStatus::Corrupted,
+                                    Some(format!("无法读取模型文件：{err}")),
+                                    Some(meta.len()),
+                                    Some(rec.sha256.clone()),
+                                    Some(rec.installed_at.clone()),
+                                    Some(rec.source_label.clone()),
+                                ),
+                            }
+                        } else {
+                            (
+                                AiPackStatus::Installed,
+                                None,
+                                Some(rec.size_bytes),
+                                Some(rec.sha256.clone()),
+                                Some(rec.installed_at.clone()),
+                                Some(rec.source_label.clone()),
+                            )
+                        }
+                    }
+                }
+            }
+        };
+
+        let active_engine = if status == AiPackStatus::Installed && runtime_available {
+            format!("onnx:{}", spec.id)
+        } else {
+            spec.fallback_engine.to_owned()
+        };
+
+        AiPackView {
+            id: spec.id.to_owned(),
+            display_name: spec.display_name.to_owned(),
+            category: spec.category,
+            version: spec.version.to_owned(),
+            filename: spec.filename.to_owned(),
+            estimated_bytes: spec.estimated_bytes,
+            description: spec.description.to_owned(),
+            fallback_engine: spec.fallback_engine.to_owned(),
+            active_engine,
+            status,
+            installed_bytes,
+            sha256,
+            installed_at,
+            source_label,
+            issue,
+        }
+    }
+
+    pub fn snapshot(&self, verify_hashes: bool) -> Result<AiPacksSnapshot> {
+        let registry = self.load_registry()?;
+        let (runtime_available, runtime_path) = self.detect_runtime();
+        let mut packs = Vec::with_capacity(AI_PACK_CATALOG.len());
+        let mut total_installed_bytes = 0u64;
+        let mut installed_count = 0usize;
+        for spec in AI_PACK_CATALOG {
+            let view = self.inspect_pack(
+                spec,
+                registry.packs.get(spec.id),
+                runtime_available,
+                verify_hashes,
+            );
+            if view.status == AiPackStatus::Installed {
+                installed_count += 1;
+                total_installed_bytes =
+                    total_installed_bytes.saturating_add(view.installed_bytes.unwrap_or(0));
+            }
+            packs.push(view);
+        }
+        Ok(AiPacksSnapshot {
+            runtime: AiRuntimeStatus {
+                runtime_available,
+                runtime_path,
+                packs_dir: self.packs_dir.to_string_lossy().into_owned(),
+                cache_dir: self.cache_dir.to_string_lossy().into_owned(),
+                total_installed_bytes,
+                installed_count,
+            },
+            packs,
+        })
+    }
+
+    /// Returns the active engine descriptor (`"onnx:<id>"` or `"builtin:<fallback>"`) for a category.
+    pub fn active_engine_for(&self, category: AiPackCategory) -> String {
+        let fallback = AI_PACK_CATALOG
+            .iter()
+            .find(|s| s.category == category)
+            .map(|s| s.fallback_engine)
+            .unwrap_or("builtin");
+        let Ok(snap) = self.snapshot(false) else {
+            return fallback.to_owned();
+        };
+        snap.packs
+            .into_iter()
+            .find(|p| p.category == category)
+            .map(|p| p.active_engine)
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Installs an optional AI pack from a local `.onnx` / `.nebpack` file into Lumen's
+    /// managed `<data_dir>/ai-packs/<pack_id>/` directory with atomic rename and SHA-256 verification.
+    pub fn install_from_file(
+        &self,
+        pack_id: &str,
+        source_path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<AiPackView> {
+        let spec = find_pack_spec(pack_id)
+            .ok_or_else(|| anyhow::anyhow!("E_INVALID: Unknown AI pack '{pack_id}'"))?;
+        ensure!(
+            source_path.is_file(),
+            "E_NOT_FOUND: Model file does not exist: {}",
+            source_path.display()
+        );
+        let meta = fs::metadata(source_path)?;
+        ensure!(meta.len() > 0, "E_INVALID: Model file is empty");
+        ensure!(
+            meta.len() <= MAX_AI_PACK_BYTES,
+            "E_LIMIT: Model file exceeds 256 MiB safety limit"
+        );
+        if let Some(ext) = source_path.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            ensure!(
+                matches!(lower.as_str(), "onnx" | "nebpack" | "ort" | "bin"),
+                "E_INVALID: Unsupported model extension '.{ext}' (expected .onnx or .nebpack)"
+            );
+        }
+
+        let pack_dir = self.packs_dir.join(spec.id);
+        fs::create_dir_all(&pack_dir)?;
+        let dest = pack_dir.join(spec.filename);
+        let tmp = pack_dir.join(format!("{}.tmp", spec.filename));
+
+        let (size_bytes, sha256) = copy_and_hash(source_path, &tmp)?;
+        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            if !sha256.eq_ignore_ascii_case(expected) {
+                let _ = fs::remove_file(&tmp);
+                bail!(
+                    "E_CHECKSUM: SHA-256 mismatch for {pack_id} (expected {expected}, got {sha256})"
+                );
+            }
+        }
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp, &dest)?;
+
+        let mut registry = self.load_registry()?;
+        let source_label = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("local:{n}"))
+            .unwrap_or_else(|| "local_import".to_owned());
+        let record = AiPackInstallRecord {
+            id: spec.id.to_owned(),
+            version: spec.version.to_owned(),
+            filename: spec.filename.to_owned(),
+            sha256,
+            size_bytes,
+            installed_at: Utc::now().to_rfc3339(),
+            source_label,
+        };
+        registry.packs.insert(spec.id.to_owned(), record.clone());
+        self.save_registry(&registry)?;
+
+        let (runtime_available, _) = self.detect_runtime();
+        Ok(self.inspect_pack(spec, Some(&record), runtime_available, false))
+    }
+
+    /// Removes an installed AI pack and cleans any managed AI denoise intermediate cache.
+    pub fn remove(&self, pack_id: &str) -> Result<AiPackView> {
+        let spec = find_pack_spec(pack_id)
+            .ok_or_else(|| anyhow::anyhow!("E_INVALID: Unknown AI pack '{pack_id}'"))?;
+        let pack_dir = self.packs_dir.join(spec.id);
+        if pack_dir.exists() {
+            fs::remove_dir_all(&pack_dir)?;
+        }
+        if spec.category == AiPackCategory::Denoise && self.cache_dir.exists() {
+            let _ = fs::remove_dir_all(&self.cache_dir);
+        }
+        let mut registry = self.load_registry()?;
+        registry.packs.remove(spec.id);
+        self.save_registry(&registry)?;
+
+        let (runtime_available, _) = self.detect_runtime();
+        Ok(self.inspect_pack(spec, None, runtime_available, false))
+    }
+}
+
+fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String)> {
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    writer.sync_all()?;
+    Ok((total, hex_lower(&hasher.finalize())))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut reader = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}

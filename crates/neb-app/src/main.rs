@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod cli_bridge;
 mod drop;
 mod file_open;
 mod media_server;
@@ -88,7 +89,12 @@ fn main() {
             updates::prepare_for_update,
             drop::classify_dropped,
             pregenerate::pregenerate_previews,
-            watch::watch_libraries
+            watch::watch_libraries,
+            cli_bridge::cli_status,
+            cli_bridge::cli_install_path,
+            cli_bridge::cli_uninstall_path,
+            cli_bridge::cli_export_skill,
+            cli_bridge::cli_probe
         ])
         .build(tauri::generate_context!())
         .expect("Lumen failed to start")

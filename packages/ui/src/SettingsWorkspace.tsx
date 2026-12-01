@@ -52,6 +52,7 @@ import {
 import { setThemePreference, themeNotice, themePreference, type ThemePreference } from './theme';
 import { motionPreference, setMotionPreference, type MotionPreference } from './motion';
 import CacheSettings from './CacheSettings';
+import AiWorkspaceSection from './settings/AiWorkspaceSection';
 import { AboutPanel } from './UpdatePanel';
 import { SHORTCUT_GROUPS } from './keymap';
 import type { WorkspaceSection } from './workspace';
@@ -233,6 +234,7 @@ function CullingSettings() {
 const SETTINGS_SECTIONS = [
   { id: 'settings-appearance', label: '外观与浏览' },
   { id: 'settings-cache', label: '缓存与离线' },
+  { id: 'settings-ai', label: '智能与 AI' },
   { id: 'settings-shortcuts', label: '快捷键' },
   { id: 'settings-about', label: '关于' },
 ] as const;
@@ -323,6 +325,9 @@ export default function Settings(props: {
           <div id="settings-cache" class="settings-group">
             <CacheSettings />
           </div>
+        </Show>
+        <Show when={current() === 'settings-ai'}>
+          <AiWorkspaceSection />
         </Show>
         <Show when={current() === 'settings-shortcuts'}>
           <div id="settings-shortcuts" class="settings-group">

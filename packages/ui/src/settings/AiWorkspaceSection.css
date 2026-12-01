@@ -1,0 +1,54 @@
+.ai-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-5);
+}
+
+.ai-status-cluster {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--nl-s-2);
+}
+
+.ai-code-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-2);
+  padding: var(--nl-s-3) var(--nl-s-4);
+  border-top: 1px solid var(--nl-line);
+  background: var(--nl-bg);
+}
+
+.ai-code-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-3);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-2);
+}
+
+.ai-code-line code {
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text);
+  overflow-wrap: anywhere;
+}
+
+.ai-pack-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nl-s-2);
+  margin-top: var(--nl-s-1);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-3);
+}
+
+.ai-pack-path {
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-2);
+  overflow-wrap: anywhere;
+}

@@ -236,6 +236,7 @@ pub struct Service {
     capture_index: capture_index::CaptureIndexController,
     fingerprints: fingerprint::FingerprintController,
     remote_xmp: remote_xmp::RemoteXmpSyncer,
+    ai_packs: neb_core::AiPackManager,
 }
 
 /// Bounded memory of computed histograms, oldest dropped first.
@@ -388,6 +389,7 @@ impl Service {
             capture_index: capture_index::CaptureIndexController::default(),
             fingerprints: fingerprint::FingerprintController::default(),
             remote_xmp: remote_xmp::RemoteXmpSyncer::new(),
+            ai_packs: neb_core::AiPackManager::open(data_dir),
         };
         service.sync_locations()?;
         if !service.cache.has_other_sessions().unwrap_or(true) {
@@ -1694,8 +1696,48 @@ impl Service {
                     "asset".to_owned(),
                     self.asset_value(&self.core.asset(&asset_id)?)?,
                 );
+                obj.insert(
+                    "engines".to_owned(),
+                    json!({
+                        "level": self.ai_packs.active_engine_for(neb_core::AiPackCategory::Level),
+                        "tone": self.ai_packs.active_engine_for(neb_core::AiPackCategory::Tone),
+                        "denoise": self.ai_packs.active_engine_for(neb_core::AiPackCategory::Denoise),
+                    }),
+                );
             }
             return Ok(result);
+        }
+        if command == "ai.packs.list" {
+            let verify = params
+                .get("verify")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return Ok(serde_json::to_value(self.ai_packs.snapshot(verify)?)?);
+        }
+        if command == "ai.packs.verify" {
+            return Ok(serde_json::to_value(self.ai_packs.snapshot(true)?)?);
+        }
+        if command == "ai.packs.install" {
+            let pack_id = string(&params, "id")?;
+            let path = PathBuf::from(string(&params, "path")?);
+            let expected_sha256 = params.get("expected_sha256").and_then(Value::as_str);
+            let pack = self
+                .ai_packs
+                .install_from_file(pack_id, &path, expected_sha256)?;
+            let snapshot = self.ai_packs.snapshot(false)?;
+            return Ok(json!({
+                "pack": pack,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "ai.packs.remove" {
+            let pack_id = string(&params, "id")?;
+            let pack = self.ai_packs.remove(pack_id)?;
+            let snapshot = self.ai_packs.snapshot(false)?;
+            return Ok(json!({
+                "pack": pack,
+                "snapshot": snapshot,
+            }));
         }
         if command == "edit.batch_auto" {
             let ids: Vec<String> = params

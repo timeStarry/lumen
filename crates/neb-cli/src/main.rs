@@ -100,7 +100,15 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Print the embedded AI Agent workflow & command guide (SKILL.md) for instant self-bootstrap.
+    Skill {
+        /// Output as JSON `{ "skill": "...", "version": "..." }` instead of raw Markdown.
+        #[arg(long)]
+        json: bool,
+    },
 }
+
+const EMBEDDED_SKILL_MD: &str = include_str!("../../../docs/AI-EDITING-SKILL.md");
 
 /// Renders (or reads from cache) one preview tier and writes its JPEG bytes.
 fn write_preview(
@@ -143,6 +151,21 @@ fn main() {
 }
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Action::Skill { json: as_json } = &cli.action {
+        if *as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "binary": "neb",
+                    "skill": EMBEDDED_SKILL_MD,
+                }))?
+            );
+        } else {
+            print!("{EMBEDDED_SKILL_MD}");
+        }
+        return Ok(());
+    }
     let data_dir = cli
         .data_dir
         .or_else(|| dirs::data_local_dir().map(|d| d.join("app.nebulume.desktop")))
@@ -295,7 +318,8 @@ fn run() -> anyhow::Result<()> {
         Action::Stdio
         | Action::Preview { .. }
         | Action::ContactSheet { .. }
-        | Action::AiContext { .. } => unreachable!(),
+        | Action::AiContext { .. }
+        | Action::Skill { .. } => unreachable!(),
     };
     match service.execute(&command, params) {
         Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),

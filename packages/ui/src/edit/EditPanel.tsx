@@ -47,6 +47,10 @@ import type { LiveHistogram, ThresholdMode } from './webgl-engine';
 import './EditPanel.css';
 
 const WB_SELECT_OPTIONS = WB_PRESETS.map((p) => ({ value: p.mode, label: p.label }));
+const DENOISE_MODE_OPTIONS: Array<{ value: 'fast' | 'ai'; label: string }> = [
+  { value: 'fast', label: '快速小波' },
+  { value: 'ai', label: 'AI 深度' },
+];
 const AUTO_STYLE_OPTIONS: Array<{ value: AutoStyle; label: string }> = [
   { value: 'natural', label: '自然' },
   { value: 'vivid', label: '鲜明' },
@@ -1056,6 +1060,26 @@ export default function EditPanel(props: {
             })
           }
         >
+          <div class="edit-row-between">
+            <span class="edit-field-label">降噪引擎</span>
+            <Segmented
+              size="sm"
+              role="radiogroup"
+              label="降噪引擎模式"
+              value={props.recipe.detail.denoise_mode}
+              options={DENOISE_MODE_OPTIONS}
+              onChange={(mode) =>
+                updateRecipe((d) => {
+                  d.detail.denoise_mode = mode;
+                })
+              }
+            />
+          </div>
+          <Show when={props.recipe.detail.denoise_mode === 'ai'}>
+            <div class="edit-lens-profile-meta">
+              <span>可在「设置 → 智能与 AI」导入 NAFNet 模型包；未安装时自动回退内置小波降噪</span>
+            </div>
+          </Show>
           <ParameterSlider
             label="去杂色（彩噪）"
             value={props.recipe.detail.chroma}
@@ -1113,7 +1137,7 @@ export default function EditPanel(props: {
             value={props.recipe.detail.sharpness_mask}
             min={0}
             max={100}
-            defaultValue={25}
+            defaultValue={0}
             format={(v) => `${Math.round(v)}`}
             onInput={(v) =>
               updateRecipe((d) => {

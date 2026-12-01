@@ -16,6 +16,7 @@ import {
   type SmartCollectionRules,
 } from './model';
 import { browserAssetFacets, browserAssetList } from './workspace';
+import type { AiPacksSnapshot, AiPackView } from './api';
 import {
   applySections,
   defaultRecipe,
@@ -47,6 +48,60 @@ const demoBatches = new Map<
     items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }>;
   }
 >();
+
+const demoAiPacks: AiPackView[] = [
+  {
+    id: 'geocalib-level',
+    display_name: 'GeoCalib 重力场调平',
+    category: 'level',
+    version: '1.0.0',
+    filename: 'geocalib_level_v1.onnx',
+    estimated_bytes: 18_400_000,
+    description: '基于重力场深度学习估计，补充无明显直线或自然风光场景的自动水平与透视调平。',
+    fallback_engine: 'builtin:lsd',
+    active_engine: 'builtin:lsd',
+    status: 'not_installed',
+  },
+  {
+    id: 'fivek-tone',
+    display_name: 'FiveK 白盒色调模型',
+    category: 'tone',
+    version: '1.0.0',
+    filename: 'fivek_tone_v1.onnx',
+    estimated_bytes: 12_600_000,
+    description: '学习专业摄影师调色偏好，直接输出可微调的白盒曝光/高光/阴影/对比度滑块参数。',
+    fallback_engine: 'builtin:oklab',
+    active_engine: 'builtin:oklab',
+    status: 'not_installed',
+  },
+  {
+    id: 'nafnet-denoise',
+    display_name: 'NAFNet 深度高感降噪',
+    category: 'denoise',
+    version: '1.0.0',
+    filename: 'nafnet_denoise_v1.onnx',
+    estimated_bytes: 28_500_000,
+    description: '针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪，中间产物仅存受管缓存，绝不污染照片目录。',
+    fallback_engine: 'builtin:haar_mad',
+    active_engine: 'builtin:haar_mad',
+    status: 'not_installed',
+  },
+];
+
+function demoAiPacksSnapshot(): AiPacksSnapshot {
+  const installed = demoAiPacks.filter((p) => p.status === 'installed');
+  return {
+    runtime: {
+      runtime_available: false,
+      runtime_path: null,
+      packs_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop\\ai-packs',
+      cache_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop\\cache\\ai-denoise',
+      installed_count: installed.length,
+      total_installed_bytes: installed.reduce((sum, p) => sum + (p.installed_bytes || 0), 0),
+    },
+    packs: demoAiPacks.map((p) => ({ ...p })),
+  };
+}
 const previewCache = new Map<string, Promise<{ url: string; width: number; height: number }>>();
 const mediaUrlCache = new Map<string, string>();
 const videoPosterCache = new Map<string, HTMLCanvasElement>();
@@ -886,6 +941,37 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         });
       }
       result = { batch_id: items.length ? batchId : null, updated: items.length, skipped };
+      break;
+    }
+    case 'ai.packs.list':
+    case 'ai.packs.verify': {
+      result = demoAiPacksSnapshot();
+      break;
+    }
+    case 'ai.packs.install': {
+      const packId = String(params.id || '');
+      const pack = demoAiPacks.find((p) => p.id === packId);
+      if (!pack) throw new Error(`未知扩展包：${packId}`);
+      pack.status = 'installed';
+      pack.installed_bytes = pack.estimated_bytes;
+      pack.sha256 = 'a'.repeat(64);
+      pack.installed_at = new Date().toISOString();
+      pack.source_label = `local:${String(params.path || pack.filename)}`;
+      pack.issue = null;
+      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot() };
+      break;
+    }
+    case 'ai.packs.remove': {
+      const packId = String(params.id || '');
+      const pack = demoAiPacks.find((p) => p.id === packId);
+      if (!pack) throw new Error(`未知扩展包：${packId}`);
+      pack.status = 'not_installed';
+      pack.installed_bytes = null;
+      pack.sha256 = null;
+      pack.installed_at = null;
+      pack.source_label = null;
+      pack.issue = null;
+      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot() };
       break;
     }
     case 'edit.batch_undo': {

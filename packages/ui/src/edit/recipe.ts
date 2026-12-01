@@ -53,7 +53,7 @@ export interface ColorEdit {
 }
 
 export interface DetailEdit {
-  denoise_mode: 'fast' | 'ai_hq';
+  denoise_mode: 'fast' | 'ai';
   chroma: number;
   luma: number;
   detail: number;
@@ -222,7 +222,10 @@ export function normalizeRecipe(
       saturation: clampNum(raw.color?.saturation, -100, 100, 0),
     },
     detail: {
-      denoise_mode: raw.detail?.denoise_mode ?? 'fast',
+      denoise_mode:
+        raw.detail?.denoise_mode === 'ai' || (raw.detail?.denoise_mode as string) === 'ai_hq'
+          ? 'ai'
+          : 'fast',
       chroma: clampNum(raw.detail?.chroma, 0, 100, 0),
       luma: clampNum(raw.detail?.luma, 0, 100, 0),
       detail: clampNum(raw.detail?.detail, 0, 100, 50),

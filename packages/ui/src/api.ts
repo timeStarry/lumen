@@ -181,3 +181,145 @@ export function watchLibraries(enabled = readWatchLibraries()): Promise<string[]
   if (!desktop) return Promise.resolve([]);
   return invoke('watch_libraries', { enabled });
 }
+
+export interface CliStatus {
+  bundled: boolean;
+  binary_path: string | null;
+  bin_dir: string | null;
+  on_path: boolean;
+  version: string | null;
+  command_name: string;
+  data_dir: string;
+  skill_markdown: string;
+  agent_prompt: string;
+}
+
+export interface CliProbeResult {
+  ok: boolean;
+  binary_path: string;
+  latency_ms: number;
+  version: string | null;
+  summary: string;
+}
+
+export type AiPackCategory = 'level' | 'tone' | 'denoise';
+export type AiPackStatus = 'not_installed' | 'installed' | 'corrupted';
+
+export interface AiRuntimeStatus {
+  runtime_available: boolean;
+  runtime_path?: string | null;
+  packs_dir: string;
+  cache_dir: string;
+  total_installed_bytes: number;
+  installed_count: number;
+}
+
+export interface AiPackView {
+  id: string;
+  display_name: string;
+  category: AiPackCategory;
+  version: string;
+  filename: string;
+  estimated_bytes: number;
+  description: string;
+  fallback_engine: string;
+  active_engine: string;
+  status: AiPackStatus;
+  installed_bytes?: number | null;
+  sha256?: string | null;
+  installed_at?: string | null;
+  source_label?: string | null;
+  issue?: string | null;
+}
+
+export interface AiPacksSnapshot {
+  runtime: AiRuntimeStatus;
+  packs: AiPackView[];
+}
+
+const DEMO_SKILL_MD = `# Lumen AI Editing & Culling CLI Guide (\`neb\`)
+
+> Self-Bootstrap: Run \`neb skill\` anytime to print the full embedded workflow guide.
+
+- \`neb info\` — Inspect runtime capabilities
+- \`neb ai-context --id <id> --profile ai-edit --out-dir ./tmp-ai\` — Metadata + optical diagnostics + ~80KB sRGB proxy
+- \`neb auto --id <id> --actions all --style natural --strength 80 --dry-run\` — Built-in intelligent auto-edit baseline
+- \`neb contact-sheet --ids <id1,id2,...> --tile 384 --out ./tmp-ai/sheet.jpg\` — Up to 16 numbered sRGB tiles
+- \`neb preview --id <id> --profile ai-edit --recipe '<json>' --compare-before --out ./tmp-ai/verify.jpg\` — Zero-side-effect sandbox preview
+- \`neb run edit.batch_apply --json '{"ids":[...],"patch":{...},"source":"ai"}'\` — Atomic batch edit (undoable via \`edit.batch_undo\`)
+`;
+
+let demoCliOnPath = false;
+
+function buildDemoCliStatus(): CliStatus {
+  const cmd = demoCliOnPath ? 'neb' : '"C:\\Users\\demo\\AppData\\Local\\Lumen\\neb.exe"';
+  return {
+    bundled: true,
+    binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\neb.exe',
+    bin_dir: 'C:\\Users\\demo\\AppData\\Local\\Lumen',
+    on_path: demoCliOnPath,
+    version: 'neb 0.2.7',
+    command_name: 'neb',
+    data_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop',
+    skill_markdown: DEMO_SKILL_MD,
+    agent_prompt: `请使用 Lumen 内置的无损修图 CLI（\`${cmd}\`）协助我管理、选片或无损调色。开始前请先运行 \`${cmd} skill\` 读取完整命令规范。`,
+  };
+}
+
+export function getCliStatus(): Promise<CliStatus> {
+  if (!desktop) return Promise.resolve(buildDemoCliStatus());
+  return invoke<CliStatus>('cli_status');
+}
+
+export function installCliToPath(): Promise<CliStatus> {
+  if (!desktop) {
+    demoCliOnPath = true;
+    return Promise.resolve(buildDemoCliStatus());
+  }
+  return invoke<CliStatus>('cli_install_path');
+}
+
+export function uninstallCliFromPath(): Promise<CliStatus> {
+  if (!desktop) {
+    demoCliOnPath = false;
+    return Promise.resolve(buildDemoCliStatus());
+  }
+  return invoke<CliStatus>('cli_uninstall_path');
+}
+
+export function probeCli(): Promise<CliProbeResult> {
+  if (!desktop) {
+    return Promise.resolve({
+      ok: true,
+      binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\neb.exe',
+      latency_ms: 14,
+      version: 'neb 0.2.7',
+      summary: 'CLI 通道正常（响应 14 ms）',
+    });
+  }
+  return invoke<CliProbeResult>('cli_probe');
+}
+
+export async function chooseSkillExportPath(): Promise<string | null> {
+  if (!desktop) return 'LUMEN-SKILL.md';
+  return save({
+    title: '导出 Lumen Agent Skill 指南',
+    defaultPath: 'LUMEN-SKILL.md',
+    filters: [{ name: 'Markdown', extensions: ['md'] }],
+  });
+}
+
+export function exportCliSkill(path: string): Promise<string> {
+  if (!desktop) return Promise.resolve(path);
+  return invoke<string>('cli_export_skill', { path });
+}
+
+export async function chooseModelFile(packName: string): Promise<string | null> {
+  if (!desktop) return `${packName}.onnx`;
+  const selected = await open({
+    title: `导入本地模型文件（${packName}）`,
+    multiple: false,
+    filters: [{ name: 'ONNX 模型包', extensions: ['onnx', 'nebpack', 'ort'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}

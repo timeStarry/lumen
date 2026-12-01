@@ -247,3 +247,44 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
 
   expect(errors).toEqual([]);
 });
+
+test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe, and optional ONNX pack lifecycle', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  await page.goto('/#settings-ai');
+  // Navigate to Settings workspace from sidebar
+  await page.getByRole('button', { name: '设置' }).click();
+  await page.getByRole('tab', { name: '智能与 AI' }).click();
+
+  const section = page.getByTestId('settings-ai-section');
+  await expect(section).toBeVisible();
+  await expect(section).toContainText('端内附带 CLI（neb）与 AI Agent 集成');
+  await expect(section).toContainText('neb skill');
+
+  // Toggle PATH registration and run CLI self-probe
+  await expect(section).toContainText('未加入 PATH');
+  await section.getByRole('button', { name: '加入系统 PATH' }).click();
+  await expect(section).toContainText('已加入 PATH');
+  await section.getByRole('button', { name: '通道自检' }).click();
+  await expect(section).toContainText('CLI 通道正常');
+
+  // Install, verify, and remove NAFNet optional AI pack
+  await expect(section).toContainText('GeoCalib 重力场调平');
+  await expect(section).toContainText('FiveK 白盒色调模型');
+  await expect(section).toContainText('NAFNet 深度高感降噪');
+
+  const nafRow = section.locator('.nl-row', { hasText: 'NAFNet 深度高感降噪' });
+  await nafRow.getByRole('button', { name: '导入本地 .onnx…' }).click();
+  await expect(nafRow).toContainText('已安装');
+
+  await section.getByRole('button', { name: 'SHA-256 校验' }).click();
+  await expect(section).toContainText('全部已安装扩展包校验通过（共 1 个）');
+
+  await nafRow.getByRole('button', { name: '移除' }).click();
+  await expect(nafRow).toContainText('未安装');
+
+  expect(errors).toEqual([]);
+});

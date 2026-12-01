@@ -3,6 +3,7 @@
 //! Originals are read-only. Editing stores normalized recipes in SQLite; only
 //! explicit exports create a new file. A catalog remains usable offline.
 
+pub mod ai_packs;
 pub mod auto_edit;
 pub mod cache;
 pub mod capture_time;
@@ -28,6 +29,10 @@ mod remote_exif;
 pub mod video;
 pub mod xmp;
 
+pub use ai_packs::{
+    find_pack_spec, AiPackCategory, AiPackManager, AiPackSpec, AiPackStatus, AiPackView,
+    AiPacksSnapshot, AiRuntimeStatus, AI_PACK_CATALOG,
+};
 pub use auto_edit::{
     analyze_optical_image, match_lens_profile, run_auto_edit, AutoEditOptions, AutoEditReport,
     AutoLevelEstimate, AutoStyle, AutoWbEstimate, LensProfileMatch, OklabPercentiles,
@@ -118,8 +123,20 @@ pub fn capabilities() -> serde_json::Value {
             "atomic_edit_batch_undo",
             "reset_crop",
             "jpeg_export_no_overwrite",
-            "xmp_sidecar_sync"
+            "xmp_sidecar_sync",
+            "auto_edit_builtin",
+            "optional_ai_packs"
         ],
+        "ai_packs": {
+            "managed_only": true,
+            "catalog_ids": ai_packs::AI_PACK_CATALOG.iter().map(|p| p.id).collect::<Vec<_>>(),
+            "fallback": "builtin_pure_rust"
+        },
+        "cli": {
+            "binary": "neb",
+            "skill_command": "neb skill",
+            "vision_profiles": ["ai-triage", "ai-edit", "ai-detail"]
+        },
         "export": {
             "formats": ["jpeg"],
             "color_spaces": ["preserve", "srgb", "display_p3", "adobe_rgb"],
