@@ -548,16 +548,16 @@ kbd {
   color: var(--nl-v-text);
 }
 .filetype--pair.has-pair-edits {
-  border-color: var(--nl-recipe);
+  border-color: var(--nl-v-recipe);
 }
 .filetype-side {
   color: var(--nl-v-text);
 }
 .filetype-side.is-muted {
-  color: var(--nl-v-text-3);
+  color: var(--nl-v-text-2);
 }
 .filetype-side.is-edited {
-  color: var(--nl-recipe);
+  color: var(--nl-v-recipe);
 }
 .filetype-sep {
   color: var(--nl-v-text-3);
@@ -569,7 +569,7 @@ kbd {
   display: flex;
 }
 .crop-badge.is-recipe {
-  color: var(--nl-recipe);
+  color: var(--nl-v-recipe);
 }
 .video-badge {
   position: absolute;

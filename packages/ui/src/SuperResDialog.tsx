@@ -33,7 +33,9 @@ export default function SuperResDialog(props: {
   const [format, setFormat] = createSignal<SuperResFormat>('jpg');
   const [outputMode, setOutputMode] = createSignal<SuperResOutputMode>('alongside');
   const [packs, setPacks] = createSignal<AiPacksSnapshot | null>(null);
+  const [resolvedAsset, setResolvedAsset] = createSignal<Asset>(props.asset);
   const [running, setRunning] = createSignal(false);
+  const [cancelling, setCancelling] = createSignal(false);
   const [progress, setProgress] = createSignal<SuperResProgressEvent | null>(null);
   const [error, setError] = createSignal('');
   let activeJobId = '';
@@ -42,16 +44,23 @@ export default function SuperResDialog(props: {
     void execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true })
       .then((snap) => setPacks(snap))
       .catch(() => undefined);
+    // Fetch full dimensions if opened from Gallery on an uninspected photo
+    if (!props.asset.width || !props.asset.height) {
+      void execute<Asset>('asset.get', { id: props.asset.id })
+        .then((fresh) => setResolvedAsset(fresh))
+        .catch(() => undefined);
+    }
   });
 
   const effectiveSourceDims = createMemo(() => {
-    const rawW = props.asset.width || 0;
-    const rawH = props.asset.height || 0;
+    const src = resolvedAsset();
+    const rawW = src.width || 0;
+    const rawH = src.height || 0;
     if (!rawW || !rawH) return { w: 0, h: 0 };
-    const rot = props.asset.edit?.geometry?.rotate_90 ?? 0;
+    const rot = src.edit?.geometry?.rotate_90 ?? 0;
     const baseW = rot === 90 || rot === 270 ? rawH : rawW;
     const baseH = rot === 90 || rot === 270 ? rawW : rawH;
-    const crop = props.asset.edit?.geometry?.crop ?? props.asset.crop;
+    const crop = src.edit?.geometry?.crop ?? src.crop;
     if (crop) {
       return {
         w: Math.max(1, Math.round(baseW * crop.width)),
@@ -151,12 +160,15 @@ export default function SuperResDialog(props: {
       }
     } finally {
       activeJobId = '';
+      setCancelling(false);
       setRunning(false);
     }
   }
 
   function handleCancel() {
     if (running() && activeJobId) {
+      if (cancelling()) return;
+      setCancelling(true);
       void cancelSuperRes(activeJobId);
       return;
     }
@@ -172,8 +184,12 @@ export default function SuperResDialog(props: {
       onClose={handleCancel}
       footer={
         <>
-          <Button variant={running() ? 'secondary' : 'ghost'} onClick={handleCancel}>
-            {running() ? '取消处理' : '取消'}
+          <Button
+            variant={running() ? 'secondary' : 'ghost'}
+            disabled={cancelling()}
+            onClick={handleCancel}
+          >
+            {cancelling() ? '正在取消…' : running() ? '取消处理' : '取消'}
           </Button>
           <Button
             type="submit"

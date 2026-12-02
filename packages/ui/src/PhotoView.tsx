@@ -404,15 +404,14 @@ export function Thumbnail(props: {
             <span class="tile-stars">{'★'.repeat(props.asset.rating)}</span>
           </span>
         </Show>
-        <Show when={props.asset.has_edits || props.asset.crop}>
+        <Show when={props.asset.has_edits || props.asset.crop || describePairBadge(props.asset).anyEdited}>
           <span
-            class="crop-badge"
-            classList={{ 'is-recipe': Boolean(props.asset.has_edits || props.asset.crop) }}
-            title={hasNonCropEdits(props.asset.edit) ? '已编辑调色/裁剪' : '含裁剪配方'}
+            class="crop-badge is-recipe"
+            title={hasNonCropEdits(props.asset.edit) ? '已编辑调色/裁剪' : '含无损编辑/裁剪配方'}
             data-testid="edited-badge"
           >
             <Icon
-              name={hasNonCropEdits(props.asset.edit) ? 'adjustments-horizontal' : 'crop'}
+              name={hasNonCropEdits(props.asset.edit) || describePairBadge(props.asset).anyEdited ? 'adjustments-horizontal' : 'crop'}
               size={props.compact ? 11 : 13}
             />
           </span>

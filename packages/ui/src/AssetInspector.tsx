@@ -195,6 +195,7 @@ export default function AssetInspector(props: {
       video_slate: '无内嵌封面',
     })[source] || source.replace(' · 显示 RGB', '');
   const metadataGroups = createMemo(() => inspectorMetadataGroups(inspectedAsset().metadata));
+  const pairBadge = createMemo(() => describePairBadge(props.asset));
   const hasExif = createMemo(
     () =>
       metadataGroups().length > 0 ||
@@ -223,11 +224,20 @@ export default function AssetInspector(props: {
         </h2>
         <span
           class="inspector-filetype"
-          title={describePairBadge(props.asset).tooltip}
+          title={pairBadge().tooltip}
         >
-          {describePairBadge(props.asset).isPair
-            ? `${describePairBadge(props.asset).rawExt}+J`
-            : props.asset.extension.toUpperCase()}
+          <Show
+            when={pairBadge().isPair}
+            fallback={props.asset.extension.toUpperCase()}
+          >
+            <span class="filetype-side" classList={{ 'is-edited': pairBadge().rawEdited }}>
+              {pairBadge().rawExt}
+            </span>
+            <span class="filetype-sep">+</span>
+            <span class="filetype-side" classList={{ 'is-edited': pairBadge().jpgEdited }}>
+              J
+            </span>
+          </Show>
         </span>
       </div>
       <div class="inspector-file">

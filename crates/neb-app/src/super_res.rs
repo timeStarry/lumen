@@ -16,14 +16,19 @@ pub struct SuperResJobs {
 }
 
 impl SuperResJobs {
-    fn start(&self, job_id: String, cancel: Arc<AtomicBool>) {
-        let prev = match self.current.lock() {
-            Ok(mut guard) => std::mem::replace(&mut *guard, Some((job_id, cancel))),
-            Err(_) => None,
-        };
-        if let Some((_, old_flag)) = prev {
-            old_flag.store(true, Ordering::Release);
+    fn try_start(&self, job_id: String, cancel: Arc<AtomicBool>) -> Result<(), CommandError> {
+        let mut guard = self.current.lock().map_err(|_| CommandError {
+            code: "E_OPERATION",
+            message: "超分辨率任务队列状态异常".into(),
+        })?;
+        if guard.is_some() {
+            return Err(CommandError {
+                code: "E_IN_USE",
+                message: "E_IN_USE: 已有超分辨率任务正在运行，请等待完成或先取消当前任务".into(),
+            });
         }
+        *guard = Some((job_id, cancel));
+        Ok(())
     }
 
     fn finish(&self, job_id: &str) {
@@ -44,6 +49,17 @@ impl SuperResJobs {
             }
         }
         false
+    }
+}
+
+struct FinishJobGuard<'a> {
+    jobs: &'a SuperResJobs,
+    job_id: String,
+}
+
+impl Drop for FinishJobGuard<'_> {
+    fn drop(&mut self) {
+        self.jobs.finish(&self.job_id);
     }
 }
 
@@ -126,7 +142,11 @@ pub async fn super_res_asset(
     let job_id = request.job_id.clone();
     let asset_id = request.id.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    jobs.start(job_id.clone(), Arc::clone(&cancel));
+    jobs.try_start(job_id.clone(), Arc::clone(&cancel))?;
+    let _finish_guard = FinishJobGuard {
+        jobs: jobs.inner(),
+        job_id: job_id.clone(),
+    };
 
     let service = Arc::clone(service.inner());
     let app_for_progress = app.clone();
@@ -155,8 +175,6 @@ pub async fn super_res_asset(
         code: "E_WORKER",
         message: "超分辨率后台任务意外中断".into(),
     })?;
-
-    jobs.finish(&job_id);
 
     if let Ok(ref payload) = res {
         if let Some(lib_id) = payload

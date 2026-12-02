@@ -68,6 +68,11 @@
   padding: 2px;
 }
 
+/* Cull mode lifts edited badge above the 3px pick/reject bottom stripe */
+.filmstrip--cull .filmstrip-item .thumbnail.compact .crop-badge {
+  bottom: 6px;
+}
+
 /* Cull mode hides format badge on compact filmstrip tiles so bottom-left star ratings never collide. */
 .filmstrip--cull .filmstrip-item .thumbnail.compact .filetype {
   display: none;

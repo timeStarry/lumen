@@ -174,9 +174,12 @@ export default function EditPanel(props: {
   const [autoStrengthPref, setAutoStrengthPref] = createSignal(80);
   const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
 
-  const currentAutoMeta = createMemo<AutoHistoryMeta | null>(
-    () => props.historyEntry?.autoMeta ?? null,
-  );
+  const currentAutoMeta = createMemo<AutoHistoryMeta | null>(() => {
+    const meta = props.historyEntry?.autoMeta ?? null;
+    if (!meta) return null;
+    if (meta.blend && meta.blend.assetId !== props.asset.id) return null;
+    return meta;
+  });
   const activeAutoKeys = createMemo<Set<AutoChipKey>>(
     () => new Set<AutoChipKey>(currentAutoMeta()?.activeKeys ?? []),
   );
@@ -368,7 +371,13 @@ export default function EditPanel(props: {
     }
     const reverted = pre
       ? key === 'all'
-        ? pre
+        ? applySections(
+            props.recipe,
+            pre,
+            prevMeta?.blend?.appliedSections.length
+              ? prevMeta.blend.appliedSections
+              : sectionsForAutoKey('all'),
+          )
         : applySections(props.recipe, pre, sectionsForAutoKey(key))
       : props.recipe;
     props.onChangeRecipe(reverted, {
@@ -533,13 +542,22 @@ export default function EditPanel(props: {
     const state = autoBlendState();
     if (prevMeta && state && state.assetId === props.asset.id && state.appliedSections.length > 0) {
       const paused = nextStrength === 0;
-      const rememberedKeys =
-        prevMeta.activeKeys.length > 0 ? prevMeta.activeKeys : prevMeta.pausedKeys ?? [];
+      const blendSectionSet = new Set<EditSection>(state.appliedSections);
+      const belongsToBlend = (key: AutoChipKey): boolean =>
+        key === 'all' || sectionsForAutoKey(key).some((sec) => blendSectionSet.has(sec));
+
+      const affectedActive = prevMeta.activeKeys.filter(belongsToBlend);
+      const unaffectedActive = prevMeta.activeKeys.filter((k) => !belongsToBlend(k));
+      const rememberedAffected =
+        affectedActive.length > 0 ? affectedActive : (prevMeta.pausedKeys ?? []);
+
       const nextMeta: AutoHistoryMeta = {
         ...prevMeta,
         strength: nextStrength,
-        activeKeys: paused ? [] : rememberedKeys,
-        pausedKeys: paused ? rememberedKeys : undefined,
+        activeKeys: paused
+          ? unaffectedActive
+          : Array.from(new Set([...unaffectedActive, ...rememberedAffected])),
+        pausedKeys: paused ? rememberedAffected : undefined,
       };
       const fullBlended = blendRecipes(
         state.base,
@@ -549,11 +567,23 @@ export default function EditPanel(props: {
       );
       const scoped = applySections(props.recipe, fullBlended, state.appliedSections);
       props.onChangeRecipe(scoped, {
-        label: `自动强度（${autoKeyLabel(state.chipKey)}）`,
+        label: `自动强度（${autoStrengthLabel()}）`,
         detail: paused ? '0%（已暂停）' : `${Math.round(nextStrength)}%`,
         autoMeta: nextMeta,
       });
     }
+  }
+
+  function autoStrengthLabel(): string {
+    const state = autoBlendState();
+    if (!state) return '自动';
+    if (activeAutoKeys().has('all') || currentAutoMeta()?.pausedKeys?.includes('all')) {
+      return '一键优化';
+    }
+    const keys = Array.from(activeAutoKeys()).filter((k) => k !== 'all');
+    if (keys.length === 1) return autoKeyLabel(keys[0]!);
+    if (keys.length > 1) return '多项自动';
+    return autoKeyLabel(state.chipKey);
   }
 
   function handleAutoStyleChange(nextStyle: AutoStyle) {
@@ -564,12 +594,13 @@ export default function EditPanel(props: {
       state.assetId === props.asset.id &&
       (state.appliedSections.includes('tone') || state.appliedSections.includes('color'));
     if (affectsStyle) {
-      // Strictly re-run tone + color style without touching manual curve, geometry, WB, denoise, or optics.
+      // If strength was paused at 0%, start a clean tone+color blend (do not carry stale 0% sections).
+      const wasPaused = autoStrength() === 0;
       void runAutoActions(['tone', 'color'], {
         style: nextStyle,
         chipKey: 'tone_color',
         allowToggleOff: false,
-        preserveExistingBase: true,
+        preserveExistingBase: !wasPaused,
       });
     }
   }
@@ -966,7 +997,7 @@ export default function EditPanel(props: {
               classList={{ 'is-paused': autoStrength() === 0 }}
             >
               <ParameterSlider
-                label={`自动强度（${autoKeyLabel(autoBlendState()!.chipKey)}）`}
+                label={`自动强度（${autoStrengthLabel()}）`}
                 value={autoStrength()}
                 min={0}
                 max={100}

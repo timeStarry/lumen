@@ -205,14 +205,32 @@ describe('EditRecipe helpers', () => {
     const afterCurve = pruneAutoMetaForDiff(autoMeta, afterAuto, withCurve);
     expect(afterCurve?.activeKeys).toEqual(['all', 'wb', 'tone_color']);
 
-    // Tweaking Exposure manually deactivates 'all' and 'tone_color', keeping 'wb' active
+    // Tweaking Exposure manually deactivates 'all' and 'tone_color' (dropping both tone & color
+    // from blend.appliedSections so style switches cannot clobber manual Exposure), keeping 'wb' active.
     const tweakedTone = normalizeRecipe({
       ...afterAuto,
       tone: { ...afterAuto.tone, exposure: 0.75 },
     });
     const pruned = pruneAutoMetaForDiff(autoMeta, afterAuto, tweakedTone);
     expect(pruned?.activeKeys).toEqual(['wb']);
-    expect(pruned?.blend?.appliedSections).toEqual(['wb', 'color']);
+    expect(pruned?.blend?.appliedSections).toEqual(['wb']);
+
+    // Standalone tone_color auto -> manual Exposure clears autoMeta completely (no ghost strength slider)
+    const toneOnlyMeta: AutoHistoryMeta = {
+      activeKeys: ['tone_color'],
+      strength: 80,
+      style: 'natural',
+      blend: {
+        assetId: 'a1',
+        actions: ['tone', 'color'],
+        chipKey: 'tone_color',
+        appliedSections: ['tone', 'color'],
+        base,
+        target100: afterAuto,
+      },
+      preSnapshots: { tone_color: base },
+    };
+    expect(pruneAutoMetaForDiff(toneOnlyMeta, afterAuto, tweakedTone)).toBeUndefined();
   });
 
   it('describes RAW+JPEG pair badges consistently without flipping extensions', () => {

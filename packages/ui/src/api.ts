@@ -207,6 +207,7 @@ export type AiPackStatus = 'not_installed' | 'installed' | 'corrupted';
 
 export interface AiRuntimeStatus {
   runtime_available: boolean;
+  runtime_managed?: boolean;
   runtime_path?: string | null;
   runtime_version?: string | null;
   provider?: string;

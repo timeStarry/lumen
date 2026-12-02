@@ -99,14 +99,14 @@ fn persist_asset_edit_tx(
     let prev: Option<(bool, bool)> = tx
         .query_row(
             "SELECT (a.edit_json IS NOT NULL OR a.crop_json IS NOT NULL), \
-                    (a.kind = 'raw' AND COALESCE(l.pair_raw_jpeg, 0) = 1) \
+                    (COALESCE(l.pair_raw_jpeg, 0) = 1 AND (a.kind = 'raw' OR lower(a.extension) IN ('jpg', 'jpeg'))) \
              FROM assets a LEFT JOIN libraries l ON l.id = a.library_id \
              WHERE a.id=?1",
             [asset_id],
             |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)),
         )
         .optional()?;
-    let Some((was_edited, is_paired_raw)) = prev else {
+    let Some((was_edited, is_pair_member)) = prev else {
         bail!("E_NOT_FOUND: Asset does not exist");
     };
     let changed = tx.execute(
@@ -115,7 +115,7 @@ fn persist_asset_edit_tx(
     )?;
     ensure!(changed == 1, "E_NOT_FOUND: Asset does not exist");
     let now_edited = edit_json.is_some() || crop_json.is_some();
-    if is_paired_raw && was_edited != now_edited {
+    if is_pair_member && was_edited != now_edited {
         tx.execute(
             "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
             [],

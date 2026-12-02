@@ -51,7 +51,7 @@
   flex: none;
 }
 .nl-viewer-bar .viewer-filename > .viewer-pair-pill.has-pair-edits {
-  border-color: var(--nl-recipe);
+  border-color: var(--nl-v-recipe);
 }
 .nl-viewer-bar .viewer-toolbar-actions {
   gap: var(--nl-s-1);

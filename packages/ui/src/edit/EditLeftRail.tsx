@@ -196,9 +196,9 @@ export default function EditLeftRail(props: {
         },
         () => undefined,
       );
-      return () => {
+      onCleanup(() => {
         alive = false;
-      };
+      });
     }),
   );
 

@@ -1094,38 +1094,74 @@ impl Core {
 
         if let Some(source_id) = inherit_capture_from {
             let db = self.db()?;
-            let current_cap: String = db
+            let current_row: Option<(String, String)> = db
                 .query_row(
-                    "SELECT COALESCE(captured_at, '') FROM assets WHERE id=?1",
+                    "SELECT COALESCE(captured_at, ''), COALESCE(metadata_json, '{}') FROM assets WHERE id=?1",
                     [&asset_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .unwrap_or_default();
-            if current_cap.trim().is_empty() {
-                if let Ok(source_cap) = db.query_row(
-                    "SELECT COALESCE(captured_at, '') FROM assets WHERE id=?1",
+                .ok();
+            let source_row: Option<(String, String)> = db
+                .query_row(
+                    "SELECT COALESCE(captured_at, ''), COALESCE(metadata_json, '{}') FROM assets WHERE id=?1",
                     [source_id],
-                    |row| row.get::<_, String>(0),
-                ) {
-                    if !source_cap.trim().is_empty() {
-                        let _ = db.execute(
-                            "UPDATE assets SET captured_at=?1, captured_at_checked=1 WHERE id=?2",
-                            params![source_cap, asset_id],
-                        );
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok();
+            if let (Some((cur_cap, cur_meta_raw)), Some((src_cap, src_meta_raw))) =
+                (current_row, source_row)
+            {
+                let next_cap = if cur_cap.trim().is_empty() && !src_cap.trim().is_empty() {
+                    Some(src_cap)
+                } else {
+                    None
+                };
+                // Inherit non-geometric EXIF display tags (camera/lens/exposure) when derived image
+                // has no embedded EXIF so Inspector & Camera/Lens filters remain complete.
+                let mut cur_meta: std::collections::BTreeMap<String, String> =
+                    serde_json::from_str(&cur_meta_raw).unwrap_or_default();
+                let src_meta: std::collections::BTreeMap<String, String> =
+                    serde_json::from_str(&src_meta_raw).unwrap_or_default();
+                let mut meta_changed = false;
+                for key in [
+                    "EXIF Make",
+                    "EXIF Model",
+                    "EXIF LensModel",
+                    "EXIF LensMake",
+                    "EXIF DateTimeOriginal",
+                    "EXIF ExposureTime",
+                    "EXIF FNumber",
+                    "EXIF PhotographicSensitivity",
+                    "EXIF FocalLength",
+                    "EXIF FocalLengthIn35mmFilm",
+                ] {
+                    if !cur_meta.contains_key(key) {
+                        if let Some(val) = src_meta.get(key) {
+                            cur_meta.insert(key.to_owned(), val.clone());
+                            meta_changed = true;
+                        }
                     }
+                }
+                if next_cap.is_some() || meta_changed {
+                    let meta_json = if meta_changed {
+                        serde_json::to_string(&cur_meta).ok()
+                    } else {
+                        None
+                    };
+                    let _ = db.execute(
+                        "UPDATE assets SET captured_at=COALESCE(?1, captured_at), \
+                         captured_at_checked=CASE WHEN ?1 IS NOT NULL THEN 1 ELSE captured_at_checked END, \
+                         metadata_json=COALESCE(?2, metadata_json) WHERE id=?3",
+                        params![next_cap, meta_json, asset_id],
+                    );
                 }
             }
         }
 
-        // Update directory mtime watermark for the parent directory so the next quick scan stays a 0ms no-op.
-        if let Some(parent) = canonical.parent() {
-            if let (Some(parent_str), Ok(meta)) = (parent.to_str(), fs::metadata(parent)) {
-                let _ = self.db()?.execute(
-                    "INSERT OR REPLACE INTO library_dir_watermarks(library_id,dir_key,mtime_nanos) VALUES(?1,?2,?3)",
-                    params![library.id, path_key(parent_str), dir_mtime_nanos(&meta)],
-                );
-            }
-        }
+        // Intentionally do NOT overwrite `library_dir_watermarks` here: leaving the watermark
+        // untouched guarantees any external photos dropped into the folder before the SR run
+        // are still discovered on the next `scan_quick` (while this already-indexed SR file
+        // is skipped in O(1) via matching size & modified_stamp).
 
         self.asset(&asset_id)
     }

@@ -133,6 +133,7 @@ function demoAiPacksSnapshot(implementedOnly = true): AiPacksSnapshot {
   return {
     runtime: {
       runtime_available: demoRuntimeAvailable,
+      runtime_managed: demoRuntimeAvailable,
       runtime_path: demoRuntimePath,
       runtime_version: demoRuntimeAvailable ? '1.19.2' : null,
       provider: demoRuntimeAvailable ? 'DirectML' : 'builtin',

@@ -380,7 +380,7 @@ export default function AiWorkspaceSection() {
               >
                 导入运行库…
               </Button>
-              <Show when={packs()?.runtime.runtime_available}>
+              <Show when={packs()?.runtime.runtime_managed}>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -455,16 +455,30 @@ export default function AiWorkspaceSection() {
                     <Show
                       when={pack.status === 'installed'}
                       fallback={
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon="upload"
-                          disabled={Boolean(busyKey())}
-                          busy={busyKey() === `install:${pack.id}`}
-                          onClick={() => void handleImportPack(pack)}
-                        >
-                          导入 .onnx…
-                        </Button>
+                        <>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon="upload"
+                            disabled={Boolean(busyKey())}
+                            busy={busyKey() === `install:${pack.id}`}
+                            onClick={() => void handleImportPack(pack)}
+                          >
+                            导入 .onnx…
+                          </Button>
+                          <Show when={pack.status === 'corrupted'}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              class="ai-pack-remove-btn"
+                              disabled={Boolean(busyKey())}
+                              busy={busyKey() === `remove:${pack.id}`}
+                              onClick={() => void handleRemovePack(pack)}
+                            >
+                              移除
+                            </Button>
+                          </Show>
+                        </>
                       }
                     >
                       <Button

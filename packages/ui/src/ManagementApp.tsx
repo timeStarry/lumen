@@ -1822,7 +1822,9 @@ export default function ManagementApp() {
     const reconcileList = needsCatalogReconcile(listOptions(), change, previous, asset);
     recentUpdates.set(asset.id, { sequence: ++updateSequence, asset });
     setAssets((items) =>
-      items.map((item) => (item.id === asset.id ? { ...asset, variants: item.variants } : item)),
+      items.map((item) =>
+        item.id === asset.id ? { ...asset, variants: asset.variants ?? item.variants } : item,
+      ),
     );
     if (asset.id === selectedId()) mutateDetail({ asset, error: '' });
     return reconcileList;
@@ -4078,14 +4080,23 @@ export default function ManagementApp() {
               const created = resp.asset ?? null;
               const engineText = resp.result.engine.startsWith('onnx:')
                 ? `ONNX AI · ${resp.result.execution_provider}`
-                : '内置高精度引擎';
+                : resp.result.fallback_reason?.includes('ONNX 初始化失败')
+                  ? `内置高精度引擎（${resp.result.fallback_reason}）`
+                  : '内置高精度引擎';
               const filename = resp.result.path.split(/[\\/]/).pop() || resp.result.path;
               setNotice(
                 `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
               );
               void loadAssets(false, true).then(() => {
                 if (created) {
-                  selection.reset(created.id);
+                  const visible = assets().some((a) => a.id === created.id);
+                  if (visible) {
+                    selection.reset(created.id);
+                  } else {
+                    // When an active filter (e.g. RAW / 留用) hides the newly derived JPEG/PNG/TIFF,
+                    // open it directly in the Viewer so the user can inspect it immediately.
+                    setOverlay({ id: created.id, ids: [created.id] });
+                  }
                 }
               });
               void refreshFolders();

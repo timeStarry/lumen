@@ -276,6 +276,11 @@ impl From<anyhow::Error> for CommandError {
             "E_INVALID",
             "E_OFFLINE",
             "E_LIMIT",
+            "E_CANCELLED",
+            "E_ONNX",
+            "E_CHECKSUM",
+            "E_EXISTS_OR_IO",
+            "E_EXISTS",
             "E_DOWNLOAD_REQUIRED",
             // Longer codes first: matching is by prefix.
             "E_RANGE_UNSATISFIABLE",
@@ -2542,7 +2547,7 @@ impl Service {
             );
             PathBuf::from(&asset.path)
         } else {
-            PathBuf::from(&asset.path)
+            self.core.local_original_path(&asset.id)?
         };
         ensure!(
             source_path.is_file(),
@@ -2564,20 +2569,26 @@ impl Service {
         )?;
 
         // Immediately register the derived file in the catalog when it resides inside the local library root.
-        let indexed_asset = if asset.source_key.is_none()
+        let (indexed_asset, index_warning) = if asset.source_key.is_none()
             && !asset.library_id.is_empty()
             && options.output_mode != neb_core::SuperResOutputMode::Custom
         {
-            self.core
-                .index_single_file(&asset.library_id, Path::new(&render.path), Some(&asset.id))
-                .ok()
+            match self.core.index_single_file(
+                &asset.library_id,
+                Path::new(&render.path),
+                Some(&asset.id),
+            ) {
+                Ok(a) => (Some(a), None),
+                Err(err) => (None, Some(format!("{err:#}"))),
+            }
         } else {
-            None
+            (None, None)
         };
 
         Ok(json!({
             "result": render,
             "asset": indexed_asset,
+            "index_warning": index_warning,
         }))
     }
 }

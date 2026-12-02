@@ -3,18 +3,25 @@
 //! Design invariants:
 //! - Loaded dynamically at runtime via `libloading` (`onnxruntime.dll` / `libonnxruntime.dylib` /
 //!   `libonnxruntime.so`) so the main Lumen installer stays zero-bloat and offline builds never fail.
+//! - Uses canonical ORT v1.17+ `OrtApi` vtable slot indices (`extern "system"` / `ORT_API_CALL`),
+//!   with null-pointer checks on every vtable entry and returned C pointer.
 //! - Uses strict RAII wrappers for every `OrtStatus*`, `OrtEnv*`, `OrtSession*`, `OrtValue*`,
-//!   `OrtTypeInfo*`, and `OrtAllocator` allocation to prevent memory leaks.
+//!   `OrtTypeInfo*`, and `OrtAllocator` allocation, ensuring `SessionOptions` is dropped BEFORE
+//!   the library handle is moved or unloaded.
+//! - Caches `probe_runtime_cached` per `(canonical_path, len, mtime_nanos)` so repeated status
+//!   queries never repeatedly `LoadLibrary`/`FreeLibrary` C++ `onnxruntime.dll`.
 //! - Probes hardware execution providers gracefully (Windows DirectML, macOS CoreML) and falls back
 //!   to CPU execution if unavailable or if EP initialization returns a non-null `OrtStatus*`.
-//! - Validates model tensor rank (4D NCHW), channel count (`3`), element type (`FLOAT`/`FLOAT16`),
-//!   and output scale dimensions before committing any pixel output.
 
 use anyhow::{anyhow, bail, ensure, Result};
 use libloading::Library;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs;
 use std::path::Path;
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 pub const ORT_API_VERSION: u32 = 17;
 
@@ -32,8 +39,8 @@ const ORT_MEM_TYPE_DEFAULT: i32 = 0;
 
 #[repr(C)]
 struct OrtApiBase {
-    get_api: Option<unsafe extern "C" fn(version: u32) -> *const c_void>,
-    get_version_string: Option<unsafe extern "C" fn() -> *const c_char>,
+    get_api: Option<unsafe extern "system" fn(version: u32) -> *const c_void>,
+    get_version_string: Option<unsafe extern "system" fn() -> *const c_char>,
 }
 
 // Opaque ORT C handles
@@ -83,32 +90,33 @@ type OrtPathChar = u16;
 #[cfg(not(windows))]
 type OrtPathChar = c_char;
 
-/// Exact 0-based function-pointer table indices in `struct OrtApi` (stable across ORT 1.17–1.22+
-/// because ORT only appends new entries at the end of `OrtApi` and never reorders existing slots).
+/// Exact 0-based function-pointer table indices in canonical ORT v1.17+ `struct OrtApi`
+/// (verified against `onnxruntime_c_api.h` / `ort-sys` v2 api-17; ORT strictly appends
+/// new entries to the tail of `OrtApi` and never reorders existing slots).
 mod api_slot {
     pub const GET_ERROR_MESSAGE: usize = 2;
     pub const CREATE_ENV: usize = 3;
     pub const CREATE_SESSION: usize = 7;
     pub const RUN: usize = 9;
     pub const CREATE_SESSION_OPTIONS: usize = 10;
-    pub const SET_INTRA_OP_NUM_THREADS: usize = 16;
-    pub const SET_SESSION_EXECUTION_MODE: usize = 18;
-    pub const DISABLE_MEM_PATTERN: usize = 20;
+    pub const SET_SESSION_EXECUTION_MODE: usize = 13;
+    pub const DISABLE_MEM_PATTERN: usize = 17;
+    pub const SET_INTRA_OP_NUM_THREADS: usize = 24;
     pub const SESSION_GET_INPUT_COUNT: usize = 30;
     pub const SESSION_GET_OUTPUT_COUNT: usize = 31;
     pub const SESSION_GET_INPUT_TYPE_INFO: usize = 33;
     pub const SESSION_GET_INPUT_NAME: usize = 36;
     pub const SESSION_GET_OUTPUT_NAME: usize = 37;
-    pub const ALLOCATOR_FREE: usize = 40;
     pub const CREATE_TENSOR_WITH_DATA_AS_ORT_VALUE: usize = 49;
     pub const GET_TENSOR_MUTABLE_DATA: usize = 51;
     pub const CAST_TYPE_INFO_TO_TENSOR_INFO: usize = 55;
-    pub const GET_TENSOR_ELEMENT_TYPE: usize = 57;
-    pub const GET_DIMENSIONS_COUNT: usize = 60;
-    pub const GET_DIMENSIONS: usize = 61;
+    pub const GET_TENSOR_ELEMENT_TYPE: usize = 60;
+    pub const GET_DIMENSIONS_COUNT: usize = 61;
+    pub const GET_DIMENSIONS: usize = 62;
     pub const GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
     pub const CREATE_CPU_MEMORY_INFO: usize = 69;
-    pub const GET_ALLOCATOR_WITH_DEFAULT_OPTIONS: usize = 77;
+    pub const ALLOCATOR_FREE: usize = 76;
+    pub const GET_ALLOCATOR_WITH_DEFAULT_OPTIONS: usize = 78;
     pub const RELEASE_ENV: usize = 92;
     pub const RELEASE_STATUS: usize = 93;
     pub const RELEASE_MEMORY_INFO: usize = 94;
@@ -129,25 +137,44 @@ unsafe impl Sync for OrtApiTable {}
 
 impl OrtApiTable {
     #[inline]
-    unsafe fn slot<T: Copy>(&self, index: usize) -> T {
+    unsafe fn slot<T: Copy>(&self, index: usize) -> Result<T> {
         let p = *self.ptrs.add(index);
-        std::mem::transmute_copy(&p)
+        ensure!(!p.is_null(), "E_ONNX: OrtApi vtable slot {index} is null");
+        Ok(std::mem::transmute_copy(&p))
+    }
+
+    #[inline]
+    unsafe fn slot_unchecked<T: Copy>(&self, index: usize) -> Option<T> {
+        let p = *self.ptrs.add(index);
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&p))
+        }
     }
 
     unsafe fn check(&self, status: *mut OrtStatus) -> Result<()> {
         if status.is_null() {
             return Ok(());
         }
-        let get_msg: unsafe extern "C" fn(*const OrtStatus) -> *const c_char =
-            self.slot(api_slot::GET_ERROR_MESSAGE);
-        let release: unsafe extern "C" fn(*mut OrtStatus) = self.slot(api_slot::RELEASE_STATUS);
-        let msg_ptr = get_msg(status);
-        let msg = if msg_ptr.is_null() {
-            "Unknown ONNX Runtime error".to_owned()
+        let msg = if let Some(get_msg) =
+            self.slot_unchecked::<unsafe extern "system" fn(*const OrtStatus) -> *const c_char>(
+                api_slot::GET_ERROR_MESSAGE,
+            ) {
+            let msg_ptr = get_msg(status);
+            if msg_ptr.is_null() {
+                "Unknown ONNX Runtime error".to_owned()
+            } else {
+                CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
+            }
         } else {
-            CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
+            "Unknown ONNX Runtime error".to_owned()
         };
-        release(status);
+        if let Some(release) =
+            self.slot_unchecked::<unsafe extern "system" fn(*mut OrtStatus)>(api_slot::RELEASE_STATUS)
+        {
+            release(status);
+        }
         Err(anyhow!("E_ONNX: {msg}"))
     }
 }
@@ -160,21 +187,36 @@ pub struct RuntimeProbe {
     pub provider: String,
 }
 
-fn load_ort_library(path: &Path) -> Result<Library> {
+type ProbeCacheKey = (String, u64, u128);
+static PROBE_CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, std::result::Result<RuntimeProbe, String>>>> =
+    OnceLock::new();
+
+fn load_ort_library(path: &Path, search_sibling_dir: bool) -> Result<Library> {
     #[cfg(windows)]
     {
         // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x0100) | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)
-        // ensures sibling DirectML.dll / providers in <data_dir>/ai-packs/runtime/ resolve cleanly.
-        const FLAGS: u32 = 0x0000_0100 | 0x0000_1000;
+        // is used ONLY for trusted/managed directories so sibling DirectML.dll resolves cleanly.
+        let flags: u32 = if search_sibling_dir {
+            0x0000_0100 | 0x0000_1000
+        } else {
+            0x0000_1000
+        };
         unsafe {
-            libloading::os::windows::Library::load_with_flags(path, FLAGS)
+            libloading::os::windows::Library::load_with_flags(path, flags)
                 .map(Library::from)
-                .or_else(|_| Library::new(path))
+                .or_else(|err| {
+                    if search_sibling_dir {
+                        Library::new(path)
+                    } else {
+                        Err(err)
+                    }
+                })
                 .map_err(|e| anyhow!("E_ONNX: 无法加载 ONNX Runtime ({}): {e}", path.display()))
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = search_sibling_dir;
         unsafe {
             Library::new(path)
                 .map_err(|e| anyhow!("E_ONNX: 无法加载 ONNX Runtime ({}): {e}", path.display()))
@@ -184,9 +226,10 @@ fn load_ort_library(path: &Path) -> Result<Library> {
 
 fn resolve_api_table(lib: &Library) -> Result<(OrtApiTable, String)> {
     unsafe {
-        let get_api_base: libloading::Symbol<unsafe extern "C" fn() -> *const OrtApiBase> = lib
-            .get(b"OrtGetApiBase\0")
-            .map_err(|e| anyhow!("E_ONNX: 缺少 OrtGetApiBase 符号（非有效 ONNX Runtime）: {e}"))?;
+        let get_api_base: libloading::Symbol<unsafe extern "system" fn() -> *const OrtApiBase> =
+            lib.get(b"OrtGetApiBase\0").map_err(|e| {
+                anyhow!("E_ONNX: 缺少 OrtGetApiBase 符号（非有效 ONNX Runtime）: {e}")
+            })?;
         let base = get_api_base();
         ensure!(!base.is_null(), "E_ONNX: OrtGetApiBase 返回空指针");
         let version = (*base)
@@ -220,7 +263,7 @@ fn resolve_api_table(lib: &Library) -> Result<(OrtApiTable, String)> {
 /// Probes an ONNX Runtime shared library candidate without running inference.
 /// Verifies `OrtGetApiBase`, API v17+ compatibility, version string, and available hardware EP.
 pub fn probe_runtime_lib(path: &Path) -> Result<RuntimeProbe> {
-    let lib = load_ort_library(path)?;
+    let lib = load_ort_library(path, true)?;
     let (_api, version) = resolve_api_table(&lib)?;
     let provider = detect_available_provider(&lib);
     Ok(RuntimeProbe {
@@ -231,11 +274,50 @@ pub fn probe_runtime_lib(path: &Path) -> Result<RuntimeProbe> {
     })
 }
 
+/// Process-cached runtime probe keyed by `(canonical_path, file_len, mtime_nanos)` so repeated
+/// `ai.packs.list` calls never repeatedly `LoadLibrary` / `FreeLibrary` C++ `onnxruntime.dll`.
+pub fn probe_runtime_cached(path: &Path) -> Result<RuntimeProbe> {
+    let meta = fs::metadata(path)
+        .map_err(|e| anyhow!("E_NOT_FOUND: 无法读取 ONNX Runtime ({}): {e}", path.display()))?;
+    let canon = dunce::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key: ProbeCacheKey = (canon, meta.len(), mtime);
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return match cached {
+                Ok(probe) => Ok(probe.clone()),
+                Err(msg) => Err(anyhow!("{msg}")),
+            };
+        }
+    }
+    let result = probe_runtime_lib(path);
+    if let Ok(mut guard) = cache.lock() {
+        match &result {
+            Ok(probe) => {
+                guard.insert(key, Ok(probe.clone()));
+            }
+            Err(err) => {
+                guard.insert(key, Err(format!("{err:#}")));
+            }
+        }
+    }
+    result
+}
+
 fn detect_available_provider(lib: &Library) -> String {
     #[cfg(target_os = "windows")]
     unsafe {
         if lib
-            .get::<unsafe extern "C" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus>(
+            .get::<unsafe extern "system" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus>(
                 b"OrtSessionOptionsAppendExecutionProvider_DML\0",
             )
             .is_ok()
@@ -246,7 +328,7 @@ fn detect_available_provider(lib: &Library) -> String {
     #[cfg(target_os = "macos")]
     unsafe {
         if lib
-            .get::<unsafe extern "C" fn(*mut OrtSessionOptions, u32) -> *mut OrtStatus>(
+            .get::<unsafe extern "system" fn(*mut OrtSessionOptions, u32) -> *mut OrtStatus>(
                 b"OrtSessionOptionsAppendExecutionProvider_CoreML\0",
             )
             .is_ok()
@@ -266,8 +348,14 @@ impl Drop for ValueGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let rel: unsafe extern "C" fn(*mut OrtValue) = self.api.slot(api_slot::RELEASE_VALUE);
-                rel(self.ptr);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtValue)>(
+                        api_slot::RELEASE_VALUE,
+                    )
+                {
+                    rel(self.ptr);
+                }
             }
         }
     }
@@ -281,9 +369,14 @@ impl Drop for SessionOptionsGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let rel: unsafe extern "C" fn(*mut OrtSessionOptions) =
-                    self.api.slot(api_slot::RELEASE_SESSION_OPTIONS);
-                rel(self.ptr);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtSessionOptions)>(
+                        api_slot::RELEASE_SESSION_OPTIONS,
+                    )
+                {
+                    rel(self.ptr);
+                }
             }
         }
     }
@@ -297,9 +390,14 @@ impl Drop for TypeInfoGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let rel: unsafe extern "C" fn(*mut OrtTypeInfo) =
-                    self.api.slot(api_slot::RELEASE_TYPE_INFO);
-                rel(self.ptr);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtTypeInfo)>(
+                        api_slot::RELEASE_TYPE_INFO,
+                    )
+                {
+                    rel(self.ptr);
+                }
             }
         }
     }
@@ -313,16 +411,22 @@ impl Drop for TensorShapeGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let rel: unsafe extern "C" fn(*mut OrtTensorTypeAndShapeInfo) =
-                    self.api.slot(api_slot::RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
-                rel(self.ptr);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtTensorTypeAndShapeInfo)>(
+                        api_slot::RELEASE_TENSOR_TYPE_AND_SHAPE_INFO,
+                    )
+                {
+                    rel(self.ptr);
+                }
             }
         }
     }
 }
 
 pub struct OrtSuperResSession {
-    _lib: Library,
+    // Field drop order: Drop::drop runs FIRST releasing session/mem_info/env while `_lib` is alive,
+    // and Rust drops `_lib` LAST so DLL code is never unloaded before ORT release calls finish.
     api: OrtApiTable,
     env: *mut OrtEnv,
     session: *mut OrtSession,
@@ -333,24 +437,44 @@ pub struct OrtSuperResSession {
     fixed_hw: Option<(u32, u32)>,
     provider: String,
     runtime_version: String,
+    _lib: Library,
 }
 
 impl Drop for OrtSuperResSession {
     fn drop(&mut self) {
         unsafe {
             if !self.session.is_null() {
-                let rel: unsafe extern "C" fn(*mut OrtSession) =
-                    self.api.slot(api_slot::RELEASE_SESSION);
-                rel(self.session);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
+                        api_slot::RELEASE_SESSION,
+                    )
+                {
+                    rel(self.session);
+                }
+                self.session = ptr::null_mut();
             }
             if !self.mem_info.is_null() {
-                let rel: unsafe extern "C" fn(*mut OrtMemoryInfo) =
-                    self.api.slot(api_slot::RELEASE_MEMORY_INFO);
-                rel(self.mem_info);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtMemoryInfo)>(
+                        api_slot::RELEASE_MEMORY_INFO,
+                    )
+                {
+                    rel(self.mem_info);
+                }
+                self.mem_info = ptr::null_mut();
             }
             if !self.env.is_null() {
-                let rel: unsafe extern "C" fn(*mut OrtEnv) = self.api.slot(api_slot::RELEASE_ENV);
-                rel(self.env);
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtEnv)>(
+                        api_slot::RELEASE_ENV,
+                    )
+                {
+                    rel(self.env);
+                }
+                self.env = ptr::null_mut();
             }
         }
     }
@@ -358,29 +482,34 @@ impl Drop for OrtSuperResSession {
 
 impl OrtSuperResSession {
     pub fn open(runtime_lib_path: &Path, model_path: &Path) -> Result<Self> {
-        let lib = load_ort_library(runtime_lib_path)?;
+        let lib = load_ort_library(runtime_lib_path, true)?;
         let (api, runtime_version) = resolve_api_table(&lib)?;
 
         unsafe {
             // 1. Create OrtEnv
-            let create_env: unsafe extern "C" fn(
+            let create_env: unsafe extern "system" fn(
                 c_int,
                 *const c_char,
                 *mut *mut OrtEnv,
-            ) -> *mut OrtStatus = api.slot(api_slot::CREATE_ENV);
+            ) -> *mut OrtStatus = api.slot(api_slot::CREATE_ENV)?;
             let log_id = CString::new("lumen-sr")?;
             let mut env: *mut OrtEnv = ptr::null_mut();
             api.check(create_env(ORT_LOGGING_LEVEL_WARNING, log_id.as_ptr(), &mut env))?;
+            ensure!(!env.is_null(), "E_ONNX: CreateEnv returned null");
 
-            // Ensure env is cleaned up on any early error below
             struct EnvCleanup(OrtApiTable, *mut OrtEnv);
             impl Drop for EnvCleanup {
                 fn drop(&mut self) {
                     if !self.1.is_null() {
                         unsafe {
-                            let rel: unsafe extern "C" fn(*mut OrtEnv) =
-                                self.0.slot(api_slot::RELEASE_ENV);
-                            rel(self.1);
+                            if let Some(rel) = self
+                                .0
+                                .slot_unchecked::<unsafe extern "system" fn(*mut OrtEnv)>(
+                                    api_slot::RELEASE_ENV,
+                                )
+                            {
+                                rel(self.1);
+                            }
                         }
                     }
                 }
@@ -388,102 +517,118 @@ impl OrtSuperResSession {
             let mut env_cleanup = EnvCleanup(api, env);
 
             // 2. Create SessionOptions & try hardware EP (DirectML / CoreML), fallback to CPU
-            let create_opts: unsafe extern "C" fn(*mut *mut OrtSessionOptions) -> *mut OrtStatus =
-                api.slot(api_slot::CREATE_SESSION_OPTIONS);
-            let mut opts_ptr: *mut OrtSessionOptions = ptr::null_mut();
-            api.check(create_opts(&mut opts_ptr))?;
-            let opts = SessionOptionsGuard { api, ptr: opts_ptr };
+            let (session, provider) = {
+                let create_opts: unsafe extern "system" fn(
+                    *mut *mut OrtSessionOptions,
+                ) -> *mut OrtStatus = api.slot(api_slot::CREATE_SESSION_OPTIONS)?;
+                let mut opts_ptr: *mut OrtSessionOptions = ptr::null_mut();
+                api.check(create_opts(&mut opts_ptr))?;
+                let opts = SessionOptionsGuard { api, ptr: opts_ptr };
 
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 8) as c_int)
-                .unwrap_or(4);
-            let set_threads: unsafe extern "C" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus =
-                api.slot(api_slot::SET_INTRA_OP_NUM_THREADS);
-            let _ = api.check(set_threads(opts.ptr, threads));
-
-            let mut provider = "CPU".to_owned();
-            #[cfg(target_os = "windows")]
-            {
-                if let Ok(append_dml) = lib.get::<unsafe extern "C" fn(
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 8) as c_int)
+                    .unwrap_or(4);
+                let set_threads: unsafe extern "system" fn(
                     *mut OrtSessionOptions,
                     c_int,
-                ) -> *mut OrtStatus>(
-                    b"OrtSessionOptionsAppendExecutionProvider_DML\0",
-                ) {
-                    // DirectML requires sequential execution & disabled mem pattern
-                    let disable_mem: unsafe extern "C" fn(*mut OrtSessionOptions) -> *mut OrtStatus =
-                        api.slot(api_slot::DISABLE_MEM_PATTERN);
-                    let set_mode: unsafe extern "C" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus =
-                        api.slot(api_slot::SET_SESSION_EXECUTION_MODE);
-                    let _ = api.check(disable_mem(opts.ptr));
-                    let _ = api.check(set_mode(opts.ptr, ORT_SEQUENTIAL));
-                    if api.check(append_dml(opts.ptr, 0)).is_ok() {
-                        provider = "DirectML".to_owned();
+                ) -> *mut OrtStatus = api.slot(api_slot::SET_INTRA_OP_NUM_THREADS)?;
+                let _ = api.check(set_threads(opts.ptr, threads));
+
+                let mut provider = "CPU".to_owned();
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok(append_dml) = lib.get::<unsafe extern "system" fn(
+                        *mut OrtSessionOptions,
+                        c_int,
+                    ) -> *mut OrtStatus>(
+                        b"OrtSessionOptionsAppendExecutionProvider_DML\0",
+                    ) {
+                        let disable_mem: unsafe extern "system" fn(
+                            *mut OrtSessionOptions,
+                        ) -> *mut OrtStatus = api.slot(api_slot::DISABLE_MEM_PATTERN)?;
+                        let set_mode: unsafe extern "system" fn(
+                            *mut OrtSessionOptions,
+                            c_int,
+                        ) -> *mut OrtStatus = api.slot(api_slot::SET_SESSION_EXECUTION_MODE)?;
+                        let _ = api.check(disable_mem(opts.ptr));
+                        let _ = api.check(set_mode(opts.ptr, ORT_SEQUENTIAL));
+                        if api.check(append_dml(opts.ptr, 0)).is_ok() {
+                            provider = "DirectML".to_owned();
+                        }
                     }
                 }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Ok(append_coreml) = lib.get::<unsafe extern "C" fn(
-                    *mut OrtSessionOptions,
-                    u32,
-                ) -> *mut OrtStatus>(
-                    b"OrtSessionOptionsAppendExecutionProvider_CoreML\0",
-                ) {
-                    if api.check(append_coreml(opts.ptr, 0)).is_ok() {
-                        provider = "CoreML".to_owned();
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(append_coreml) = lib.get::<unsafe extern "system" fn(
+                        *mut OrtSessionOptions,
+                        u32,
+                    ) -> *mut OrtStatus>(
+                        b"OrtSessionOptionsAppendExecutionProvider_CoreML\0",
+                    ) {
+                        if api.check(append_coreml(opts.ptr, 0)).is_ok() {
+                            provider = "CoreML".to_owned();
+                        }
                     }
                 }
-            }
 
-            // 3. Create Session from model path (UTF-16 on Windows, UTF-8 on Unix)
-            let create_session: unsafe extern "C" fn(
-                *const OrtEnv,
-                *const OrtPathChar,
-                *const OrtSessionOptions,
-                *mut *mut OrtSession,
-            ) -> *mut OrtStatus = api.slot(api_slot::CREATE_SESSION);
-            let mut session: *mut OrtSession = ptr::null_mut();
+                // 3. Create Session from model path (UTF-16 on Windows, raw OsStr bytes on Unix)
+                let create_session: unsafe extern "system" fn(
+                    *const OrtEnv,
+                    *const OrtPathChar,
+                    *const OrtSessionOptions,
+                    *mut *mut OrtSession,
+                ) -> *mut OrtStatus = api.slot(api_slot::CREATE_SESSION)?;
+                let mut session: *mut OrtSession = ptr::null_mut();
 
-            #[cfg(windows)]
-            let session_res = {
-                use std::os::windows::ffi::OsStrExt;
-                let wide: Vec<u16> = model_path
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                api.check(create_session(env, wide.as_ptr(), opts.ptr, &mut session))
+                #[cfg(windows)]
+                let session_res = {
+                    use std::os::windows::ffi::OsStrExt;
+                    let wide: Vec<u16> = model_path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    api.check(create_session(env, wide.as_ptr(), opts.ptr, &mut session))
+                };
+                #[cfg(not(windows))]
+                let session_res = {
+                    use std::os::unix::ffi::OsStrExt;
+                    let cpath = CString::new(model_path.as_os_str().as_bytes())?;
+                    api.check(create_session(env, cpath.as_ptr(), opts.ptr, &mut session))
+                };
+                // Explicitly drop `opts` BEFORE `lib` is ever moved into `Self` (prevents DLL-unload UAF)
+                drop(opts);
+                session_res?;
+                ensure!(!session.is_null(), "E_ONNX: CreateSession returned null");
+                (session, provider)
             };
-            #[cfg(not(windows))]
-            let session_res = {
-                let cpath = CString::new(model_path.to_string_lossy().as_bytes())?;
-                api.check(create_session(env, cpath.as_ptr(), opts.ptr, &mut session))
-            };
-            session_res?;
 
             // Create CPU memory info
-            let create_mem_info: unsafe extern "C" fn(
+            let create_mem_info: unsafe extern "system" fn(
                 c_int,
                 c_int,
                 *mut *mut OrtMemoryInfo,
-            ) -> *mut OrtStatus = api.slot(api_slot::CREATE_CPU_MEMORY_INFO);
+            ) -> *mut OrtStatus = api.slot(api_slot::CREATE_CPU_MEMORY_INFO)?;
             let mut mem_info: *mut OrtMemoryInfo = ptr::null_mut();
             if let Err(e) = api.check(create_mem_info(
                 ORT_ARENA_ALLOCATOR,
                 ORT_MEM_TYPE_DEFAULT,
                 &mut mem_info,
             )) {
-                let rel: unsafe extern "C" fn(*mut OrtSession) =
-                    api.slot(api_slot::RELEASE_SESSION);
-                rel(session);
+                if let Some(rel) = api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
+                        api_slot::RELEASE_SESSION,
+                    )
+                {
+                    rel(session);
+                }
                 return Err(e);
             }
+            ensure!(!mem_info.is_null(), "E_ONNX: CreateCpuMemoryInfo returned null");
 
             // Ownership transferred to Self; disable early-error env cleanup
             env_cleanup.1 = ptr::null_mut();
             let mut this = Self {
-                _lib: lib,
                 api,
                 env,
                 session,
@@ -494,6 +639,7 @@ impl OrtSuperResSession {
                 fixed_hw: None,
                 provider,
                 runtime_version,
+                _lib: lib,
             };
             this.inspect_and_validate_io()?;
             Ok(this)
@@ -513,10 +659,14 @@ impl OrtSuperResSession {
     }
 
     unsafe fn inspect_and_validate_io(&mut self) -> Result<()> {
-        let get_in_count: unsafe extern "C" fn(*const OrtSession, *mut usize) -> *mut OrtStatus =
-            self.api.slot(api_slot::SESSION_GET_INPUT_COUNT);
-        let get_out_count: unsafe extern "C" fn(*const OrtSession, *mut usize) -> *mut OrtStatus =
-            self.api.slot(api_slot::SESSION_GET_OUTPUT_COUNT);
+        let get_in_count: unsafe extern "system" fn(
+            *const OrtSession,
+            *mut usize,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_COUNT)?;
+        let get_out_count: unsafe extern "system" fn(
+            *const OrtSession,
+            *mut usize,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_OUTPUT_COUNT)?;
         let mut in_count = 0usize;
         let mut out_count = 0usize;
         self.api.check(get_in_count(self.session, &mut in_count))?;
@@ -527,36 +677,41 @@ impl OrtSuperResSession {
             "E_INVALID: ONNX 超分模型至少需要 1 个输入和 1 个输出张量"
         );
 
-        let get_alloc: unsafe extern "C" fn(*mut *mut OrtAllocator) -> *mut OrtStatus =
-            self.api.slot(api_slot::GET_ALLOCATOR_WITH_DEFAULT_OPTIONS);
+        let get_alloc: unsafe extern "system" fn(*mut *mut OrtAllocator) -> *mut OrtStatus =
+            self.api.slot(api_slot::GET_ALLOCATOR_WITH_DEFAULT_OPTIONS)?;
         let mut alloc: *mut OrtAllocator = ptr::null_mut();
         self.api.check(get_alloc(&mut alloc))?;
+        ensure!(!alloc.is_null(), "E_ONNX: Default allocator is null");
 
-        let alloc_free: unsafe extern "C" fn(*mut OrtAllocator, *mut c_void) -> *mut OrtStatus =
-            self.api.slot(api_slot::ALLOCATOR_FREE);
+        let alloc_free: unsafe extern "system" fn(
+            *mut OrtAllocator,
+            *mut c_void,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::ALLOCATOR_FREE)?;
 
-        let get_in_name: unsafe extern "C" fn(
+        let get_in_name: unsafe extern "system" fn(
             *const OrtSession,
             usize,
             *mut OrtAllocator,
             *mut *mut c_char,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_NAME);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_NAME)?;
         let mut raw_in_name: *mut c_char = ptr::null_mut();
         self.api
             .check(get_in_name(self.session, 0, alloc, &mut raw_in_name))?;
+        ensure!(!raw_in_name.is_null(), "E_ONNX: Input tensor name is null");
         let in_str = CStr::from_ptr(raw_in_name).to_string_lossy().into_owned();
         let _ = self.api.check(alloc_free(alloc, raw_in_name as *mut c_void));
         self.input_name = CString::new(in_str)?;
 
-        let get_out_name: unsafe extern "C" fn(
+        let get_out_name: unsafe extern "system" fn(
             *const OrtSession,
             usize,
             *mut OrtAllocator,
             *mut *mut c_char,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_OUTPUT_NAME);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_OUTPUT_NAME)?;
         let mut raw_out_name: *mut c_char = ptr::null_mut();
         self.api
             .check(get_out_name(self.session, 0, alloc, &mut raw_out_name))?;
+        ensure!(!raw_out_name.is_null(), "E_ONNX: Output tensor name is null");
         let out_str = CStr::from_ptr(raw_out_name).to_string_lossy().into_owned();
         let _ = self
             .api
@@ -564,23 +719,24 @@ impl OrtSuperResSession {
         self.output_name = CString::new(out_str)?;
 
         // Inspect input tensor type & shape: require 4D NCHW with C == 3, FLOAT or FLOAT16
-        let get_in_type: unsafe extern "C" fn(
+        let get_in_type: unsafe extern "system" fn(
             *const OrtSession,
             usize,
             *mut *mut OrtTypeInfo,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_TYPE_INFO);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_TYPE_INFO)?;
         let mut type_info_ptr: *mut OrtTypeInfo = ptr::null_mut();
         self.api
             .check(get_in_type(self.session, 0, &mut type_info_ptr))?;
+        ensure!(!type_info_ptr.is_null(), "E_ONNX: Input type info is null");
         let type_info = TypeInfoGuard {
             api: self.api,
             ptr: type_info_ptr,
         };
 
-        let cast_tensor: unsafe extern "C" fn(
+        let cast_tensor: unsafe extern "system" fn(
             *const OrtTypeInfo,
             *mut *const OrtTensorTypeAndShapeInfo,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::CAST_TYPE_INFO_TO_TENSOR_INFO);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::CAST_TYPE_INFO_TO_TENSOR_INFO)?;
         let mut tensor_info: *const OrtTensorTypeAndShapeInfo = ptr::null();
         self.api.check(cast_tensor(type_info.ptr, &mut tensor_info))?;
         ensure!(
@@ -588,10 +744,10 @@ impl OrtSuperResSession {
             "E_INVALID: ONNX 超分模型输入不是张量类型"
         );
 
-        let get_elem_type: unsafe extern "C" fn(
+        let get_elem_type: unsafe extern "system" fn(
             *const OrtTensorTypeAndShapeInfo,
             *mut i32,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE)?;
         let mut elem_type: i32 = 0;
         self.api.check(get_elem_type(tensor_info, &mut elem_type))?;
         self.is_fp16 = match elem_type {
@@ -600,10 +756,10 @@ impl OrtSuperResSession {
             other => bail!("E_INVALID: 不支持的 ONNX 输入数据类型 ({other})，仅支持 FP32 / FP16"),
         };
 
-        let get_dim_count: unsafe extern "C" fn(
+        let get_dim_count: unsafe extern "system" fn(
             *const OrtTensorTypeAndShapeInfo,
             *mut usize,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS_COUNT);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS_COUNT)?;
         let mut rank = 0usize;
         self.api.check(get_dim_count(tensor_info, &mut rank))?;
         ensure!(
@@ -611,11 +767,11 @@ impl OrtSuperResSession {
             "E_INVALID: ONNX 超分模型输入维度应为 4D NCHW（实际为 {rank}D）"
         );
 
-        let get_dims: unsafe extern "C" fn(
+        let get_dims: unsafe extern "system" fn(
             *const OrtTensorTypeAndShapeInfo,
             *mut i64,
             usize,
-        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS);
+        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS)?;
         let mut dims = [0i64; 4];
         self.api.check(get_dims(tensor_info, dims.as_mut_ptr(), 4))?;
         ensure!(
@@ -629,9 +785,13 @@ impl OrtSuperResSession {
             dims[1]
         );
         if dims[2] > 0 && dims[3] > 0 {
-            let h = u32::try_from(dims[2]).unwrap_or(512).clamp(32, 1024);
-            let w = u32::try_from(dims[3]).unwrap_or(512).clamp(32, 1024);
-            self.fixed_hw = Some((h, w));
+            ensure!(
+                (32..=1024).contains(&dims[2]) && (32..=1024).contains(&dims[3]),
+                "E_INVALID: 静态尺寸 ONNX 模型分块边长需在 32..=1024 px 之间（实际 {}×{}）",
+                dims[3],
+                dims[2]
+            );
+            self.fixed_hw = Some((dims[2] as u32, dims[3] as u32));
         }
         Ok(())
     }
@@ -646,6 +806,10 @@ impl OrtSuperResSession {
         expected_scale: u32,
     ) -> Result<Vec<u8>> {
         let (in_h, in_w, padded_rgb) = if let Some((fh, fw)) = self.fixed_hw {
+            ensure!(
+                tile_h <= fh && tile_w <= fw,
+                "E_INVALID: 分块尺寸 ({tile_w}×{tile_h}) 超过静态模型输入上限 ({fw}×{fh})"
+            );
             if tile_h != fh || tile_w != fw {
                 (fh, fw, reflect_pad_rgb(tile_rgb, tile_w, tile_h, fw, fh))
             } else {
@@ -679,7 +843,7 @@ impl OrtSuperResSession {
         }
 
         unsafe {
-            let create_tensor: unsafe extern "C" fn(
+            let create_tensor: unsafe extern "system" fn(
                 *const OrtMemoryInfo,
                 *mut c_void,
                 usize,
@@ -689,7 +853,7 @@ impl OrtSuperResSession {
                 *mut *mut OrtValue,
             ) -> *mut OrtStatus = self
                 .api
-                .slot(api_slot::CREATE_TENSOR_WITH_DATA_AS_ORT_VALUE);
+                .slot(api_slot::CREATE_TENSOR_WITH_DATA_AS_ORT_VALUE)?;
 
             let (data_ptr, byte_len, elem_type) = if self.is_fp16 {
                 (
@@ -715,12 +879,13 @@ impl OrtSuperResSession {
                 elem_type,
                 &mut input_val_ptr,
             ))?;
+            ensure!(!input_val_ptr.is_null(), "E_ONNX: Input OrtValue is null");
             let _input_val = ValueGuard {
                 api: self.api,
                 ptr: input_val_ptr,
             };
 
-            let run_fn: unsafe extern "C" fn(
+            let run_fn: unsafe extern "system" fn(
                 *mut OrtSession,
                 *const OrtRunOptions,
                 *const *const c_char,
@@ -729,7 +894,7 @@ impl OrtSuperResSession {
                 *const *const c_char,
                 usize,
                 *mut *mut OrtValue,
-            ) -> *mut OrtStatus = self.api.slot(api_slot::RUN);
+            ) -> *mut OrtStatus = self.api.slot(api_slot::RUN)?;
 
             let in_names = [self.input_name.as_ptr()];
             let in_vals = [input_val_ptr as *const OrtValue];
@@ -745,35 +910,37 @@ impl OrtSuperResSession {
                 1,
                 &mut out_val_ptr,
             ))?;
+            ensure!(!out_val_ptr.is_null(), "E_ONNX: Output OrtValue is null");
             let out_val = ValueGuard {
                 api: self.api,
                 ptr: out_val_ptr,
             };
 
             // Validate output tensor shape & type
-            let get_shape_fn: unsafe extern "C" fn(
+            let get_shape_fn: unsafe extern "system" fn(
                 *const OrtValue,
                 *mut *mut OrtTensorTypeAndShapeInfo,
-            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_TYPE_AND_SHAPE);
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_TYPE_AND_SHAPE)?;
             let mut out_shape_ptr: *mut OrtTensorTypeAndShapeInfo = ptr::null_mut();
             self.api
                 .check(get_shape_fn(out_val.ptr, &mut out_shape_ptr))?;
+            ensure!(!out_shape_ptr.is_null(), "E_ONNX: Output shape info is null");
             let out_shape = TensorShapeGuard {
                 api: self.api,
                 ptr: out_shape_ptr,
             };
 
-            let get_elem_type: unsafe extern "C" fn(
+            let get_elem_type: unsafe extern "system" fn(
                 *const OrtTensorTypeAndShapeInfo,
                 *mut i32,
-            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE);
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE)?;
             let mut out_elem = 0i32;
             self.api.check(get_elem_type(out_shape.ptr, &mut out_elem))?;
 
-            let get_rank: unsafe extern "C" fn(
+            let get_rank: unsafe extern "system" fn(
                 *const OrtTensorTypeAndShapeInfo,
                 *mut usize,
-            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS_COUNT);
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS_COUNT)?;
             let mut out_rank = 0usize;
             self.api.check(get_rank(out_shape.ptr, &mut out_rank))?;
             ensure!(
@@ -781,30 +948,35 @@ impl OrtSuperResSession {
                 "E_INVALID: ONNX 模型输出维度必须为 4D NCHW（实际 {out_rank}D）"
             );
 
-            let get_dims: unsafe extern "C" fn(
+            let get_dims: unsafe extern "system" fn(
                 *const OrtTensorTypeAndShapeInfo,
                 *mut i64,
                 usize,
-            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS);
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS)?;
             let mut out_dims = [0i64; 4];
             self.api
                 .check(get_dims(out_shape.ptr, out_dims.as_mut_ptr(), 4))?;
             let exp_h = (in_h * expected_scale) as i64;
             let exp_w = (in_w * expected_scale) as i64;
             ensure!(
-                out_dims[1] == 3 && out_dims[2] == exp_h && out_dims[3] == exp_w,
-                "E_INVALID: 模型输出倍率与当前所选 {}× 不匹配（期望 {}×{}，实际 {}×{}）",
+                out_dims[0] == 1 && out_dims[1] == 3 && out_dims[2] == exp_h && out_dims[3] == exp_w,
+                "E_INVALID: 模型输出尺寸与当前所选 {}× 不匹配（期望 1×3×{}×{}，实际 {}×{}×{}×{}）",
                 expected_scale,
-                exp_w,
                 exp_h,
-                out_dims[3],
-                out_dims[2]
+                exp_w,
+                out_dims[0],
+                out_dims[1],
+                out_dims[2],
+                out_dims[3]
             );
 
-            let get_data: unsafe extern "C" fn(*mut OrtValue, *mut *mut c_void) -> *mut OrtStatus =
-                self.api.slot(api_slot::GET_TENSOR_MUTABLE_DATA);
+            let get_data: unsafe extern "system" fn(
+                *mut OrtValue,
+                *mut *mut c_void,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_MUTABLE_DATA)?;
             let mut out_data_ptr: *mut c_void = ptr::null_mut();
             self.api.check(get_data(out_val.ptr, &mut out_data_ptr))?;
+            ensure!(!out_data_ptr.is_null(), "E_ONNX: Output tensor buffer is null");
 
             let out_w = (in_w * expected_scale) as usize;
             let out_h = (in_h * expected_scale) as usize;
@@ -881,7 +1053,7 @@ fn reflect_pad_rgb(src: &[u8], w: u32, h: u32, dst_w: u32, dst_h: u32) -> Vec<u8
     out
 }
 
-/// Compact IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even).
+/// Compact IEEE-754 binary32 -> binary16 conversion with proper mantissa carry into exponent.
 #[inline]
 fn f32_to_f16(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -902,7 +1074,9 @@ fn f32_to_f16(value: f32) -> u16 {
         let m = (mant | 0x0080_0000) >> (1 - new_exp);
         return sign | ((m + 0x0000_1000) >> 13) as u16;
     }
-    sign | ((new_exp as u16) << 10) | ((mant + 0x0000_1000) >> 13) as u16
+    // Use `+` (NOT `|`) so mantissa rounding overflow (0x400) carries cleanly into `new_exp`.
+    let rounded_mant = ((mant + 0x0000_1000) >> 13) as u16;
+    sign | (((new_exp as u16) << 10) + rounded_mant)
 }
 
 /// Compact IEEE-754 binary16 -> binary32 conversion.
@@ -937,7 +1111,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn f16_roundtrip_preserves_unit_interval_precision() {
+    fn f16_roundtrip_preserves_unit_interval_and_mantissa_carry_boundaries() {
         for i in 0..=255u8 {
             let v = i as f32 / 255.0;
             let h = f32_to_f16(v);
@@ -945,6 +1119,19 @@ mod tests {
             assert!(
                 (v - back).abs() < 1e-3,
                 "f16 roundtrip drift at {v}: got {back}"
+            );
+        }
+        // Regression test for mantissa-overflow carry across odd exponents (0.4999, 0.9999, 1.9999)
+        for &(val, expected) in &[
+            (0.4999f32, 0.5f32),
+            (0.9999f32, 1.0f32),
+            (1.9999f32, 2.0f32),
+            (65504.0f32, 65504.0f32),
+        ] {
+            let got = f16_to_f32(f32_to_f16(val));
+            assert!(
+                (got - expected).abs() < 1e-2,
+                "f16 carry regression for {val}: expected ~{expected}, got {got}"
             );
         }
     }

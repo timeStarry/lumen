@@ -537,20 +537,20 @@ where
         icc::convert_rgb_image(&mut src_rgb, target_gamut, KnownGamut::Srgb);
     }
 
-    // Determine tile budget (respect fixed spatial dims on static ONNX models)
+    // Determine tile budget (respect fixed spatial dims on static ONNX models without clamping up!)
     let tile_max = onnx_session
         .as_ref()
         .and_then(|s| s.fixed_tile_hw())
-        .map(|(fh, fw)| fh.min(fw).clamp(64, SR_TILE_SIZE))
+        .map(|(fh, fw)| fh.min(fw).min(SR_TILE_SIZE))
         .unwrap_or(SR_TILE_SIZE);
-    let overlap = SR_TILE_OVERLAP.min(tile_max / 4).max(8);
+    let overlap = SR_TILE_OVERLAP.min(tile_max / 4).max(4);
 
-    // 3. Tiled super-resolution (or fallback to built-in if tile 0 rejects mismatched ONNX model)
+    // 3. Tiled super-resolution
     let mut total_tiles_done = 0usize;
     let mut dst_rgb = if let Some(sess) = &onnx_session {
         let eng_clone = engine.clone();
         let ep_clone = execution_provider.clone();
-        let res = upscale_rgb_tiled(
+        upscale_rgb_tiled(
             &src_rgb,
             options.scale,
             tile_max,
@@ -569,8 +569,7 @@ where
                     execution_provider: ep_clone.clone(),
                 });
             },
-        )?;
-        res
+        )?
     } else {
         let eng_clone = engine.clone();
         let ep_clone = execution_provider.clone();
@@ -596,8 +595,18 @@ where
         )?
     };
 
+    // Release source RGB & ONNX session/GPU buffers immediately before encoding to minimize peak RAM.
+    drop(src_rgb);
+    drop(onnx_session);
+
     if onnx_needs_gamut_roundtrip {
         icc::convert_rgb_image(&mut dst_rgb, KnownGamut::Srgb, target_gamut);
+    }
+
+    // `image 0.25.6` TiffEncoder does not support `set_icc_profile`: convert wide-gamut TIFFs
+    // honestly to sRGB so untagged TIFF files never render with shifted colors.
+    if options.format == SuperResFormat::Tiff && target_gamut != KnownGamut::Srgb {
+        icc::convert_rgb_image(&mut dst_rgb, target_gamut, KnownGamut::Srgb);
     }
 
     check_cancelled(cancel)?;
@@ -610,13 +619,14 @@ where
         execution_provider: execution_provider.clone(),
     });
 
-    // 4. Atomic no-clobber write
-    let (destination, _created) = allocate_destination_path(source_path, options)?;
+    // 4. Atomic no-clobber write with collision retry so concurrent writes never waste a full render
+    let (mut destination, _created) = allocate_destination_path(source_path, options)?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
     let (out_w, out_h) = dst_rgb.dimensions();
 
     match options.format {
@@ -644,10 +654,7 @@ where
             )?;
         }
         SuperResFormat::Tiff => {
-            let mut encoder = TiffEncoder::new(temp.as_file_mut());
-            if let Some(icc_bytes) = out_icc {
-                let _ = encoder.set_icc_profile(icc_bytes);
-            }
+            let encoder = TiffEncoder::new(temp.as_file_mut());
             encoder.write_image(
                 dst_rgb.as_raw(),
                 out_w,
@@ -657,15 +664,43 @@ where
         }
     }
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(&destination).map_err(|e| {
-        anyhow!(
-            "E_EXISTS_OR_IO: 无法在不覆盖既有文件的前提下保存超分图：{}",
-            e.error
-        )
-    })?;
+
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("photo");
+    let ext = options.format.extension();
+    let mut persisted_path = destination.clone();
+    let mut pending_temp = Some(temp);
+    for attempt in 1..=999u32 {
+        let candidate = if attempt == 1 {
+            destination.clone()
+        } else {
+            parent.join(format!("{stem}_SR{}x_{attempt}.{ext}", options.scale))
+        };
+        let t = pending_temp.take().unwrap();
+        match t.persist_noclobber(&candidate) {
+            Ok(_) => {
+                persisted_path = candidate;
+                break;
+            }
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 999 => {
+                pending_temp = Some(err.file);
+                destination = candidate;
+                continue;
+            }
+            Err(err) => {
+                return Err(anyhow!(
+                    "E_EXISTS_OR_IO: 无法在不覆盖既有文件的前提下保存超分图：{}",
+                    err.error
+                ));
+            }
+        }
+    }
 
     let display_path =
-        dunce::canonicalize(&destination).unwrap_or_else(|_| destination.to_path_buf());
+        dunce::canonicalize(&persisted_path).unwrap_or_else(|_| persisted_path.clone());
     on_progress(SuperResProgress {
         phase: "done".to_owned(),
         completed_tiles: total_tiles_done,

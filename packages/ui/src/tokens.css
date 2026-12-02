@@ -94,6 +94,7 @@
   --nl-v-dim: rgba(27, 27, 27, 0.6);
   --nl-v-glass: rgba(27, 27, 27, 0.84);
   --nl-v-highlight: rgba(255, 255, 255, 0.08);
+  --nl-v-recipe: #b6a3d6;
 }
 
 :root,

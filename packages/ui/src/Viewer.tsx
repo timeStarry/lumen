@@ -631,6 +631,10 @@ export default function Viewer(props: {
       const immediateNorm = normalizeRecipe(immediate.edit, immediate.crop);
       setEditRecipe(immediateNorm);
       setEditSessionBaseline(immediateNorm);
+      setEditHistory(makeInitialHistory(immediateNorm));
+      setEditHistoryIndex(0);
+      lastEditBurstAt = 0;
+      lastEditBurstKey = '';
       setLoading(false);
     } else {
       setLoading(true);
@@ -785,7 +789,13 @@ export default function Viewer(props: {
         {
           label: '超分辨率放大…',
           icon: 'sparkles',
-          disabled: !target || target.kind === 'video' || !!busy() || cropMode(),
+          disabled:
+            !target ||
+            target.kind === 'video' ||
+            target.availability === 'missing' ||
+            Boolean(target.source_key) ||
+            !!busy() ||
+            cropMode(),
           onSelect: () => void openSuperResDialog(),
         },
         ...(desktop && local
@@ -1597,6 +1607,7 @@ export default function Viewer(props: {
           commit: true,
           label: '粘贴调色参数',
           detail: clip.sourceFilename || `${clip.sections.length} 项`,
+          autoMeta: null,
         });
         setNotice('已粘贴调色参数');
       }
@@ -1896,11 +1907,14 @@ export default function Viewer(props: {
     if (revision) revisions.set(updated.id, revision);
     if (updated.id === id()) setAsset(updated);
     if (items()[updated.id]) remember([updated]);
-    // Effective Pair Representative promotion: when a paired RAW receives edits while its
-    // queue slot was previously held by the unedited companion JPEG, seamlessly promote the
-    // slot to the edited RAW so filmstrip, switching back, and exiting edit all show the edits.
-    if ((change === 'edit' || change === 'crop') && updated.has_edits) {
-      const mappedSlot = variantToSlot()[updated.id];
+    // Keep the queue slot's cached `variants` in sync when editing a companion half (e.g. JPG while RAW is slot)
+    const mappedSlot = variantToSlot()[updated.id];
+    if (mappedSlot && mappedSlot !== updated.id && items()[mappedSlot] && mergedVariants) {
+      remember([{ ...items()[mappedSlot]!, variants: mergedVariants }]);
+    }
+    // Effective Pair Representative promotion: ONLY promote a paired RAW over an unedited companion JPEG
+    // (matching backend RAW-first priority in catalog/query.rs; never demote an edited RAW slot to JPG).
+    if ((change === 'edit' || change === 'crop') && updated.has_edits && updated.kind === 'raw') {
       if (mappedSlot && mappedSlot !== updated.id && ids().includes(mappedSlot)) {
         remember([updated]);
         setIds((list) => list.map((each) => (each === mappedSlot ? updated.id : each)));
@@ -2791,11 +2805,23 @@ export default function Viewer(props: {
                       classList={{ 'has-pair-edits': p().anyEdited }}
                       title={p().tooltip}
                     >
-                      <span class="filetype-side" classList={{ 'is-edited': p().rawEdited }}>
+                      <span
+                        class="filetype-side"
+                        classList={{
+                          'is-edited': p().rawEdited,
+                          'is-muted': p().anyEdited && !p().rawEdited,
+                        }}
+                      >
                         {p().rawExt}
                       </span>
                       <span class="filetype-sep">+</span>
-                      <span class="filetype-side" classList={{ 'is-edited': p().jpgEdited }}>
+                      <span
+                        class="filetype-side"
+                        classList={{
+                          'is-edited': p().jpgEdited,
+                          'is-muted': !p().jpgEdited,
+                        }}
+                      >
                         J
                       </span>
                     </span>
@@ -3480,7 +3506,9 @@ export default function Viewer(props: {
               const created = resp.asset ?? null;
               const engineText = resp.result.engine.startsWith('onnx:')
                 ? `ONNX AI · ${resp.result.execution_provider}`
-                : '内置高精度引擎';
+                : resp.result.fallback_reason?.includes('ONNX 初始化失败')
+                  ? `内置高精度引擎（${resp.result.fallback_reason}）`
+                  : '内置高精度引擎';
               const filename = resp.result.path.split(/[\\/]/).pop() || resp.result.path;
               if (created) {
                 remember([created]);

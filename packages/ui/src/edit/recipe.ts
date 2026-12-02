@@ -834,14 +834,26 @@ export function pruneAutoMetaForDiff(
       return !secs.some((sec) => touchedSet.has(sec));
     });
 
+  // Also drop sibling sections of any pruned composite chip (e.g. touching 'tone' prunes
+  // 'tone_color', so drop BOTH 'tone' and 'color' from blend.appliedSections to prevent
+  // a ghost strength slider or style-switch from clobbering manual Exposure).
+  const droppedSections = new Set<EditSection>(touched);
+  for (const [, secs] of Object.entries(AUTO_KEY_SECTIONS)) {
+    if (secs.some((sec) => touchedSet.has(sec))) {
+      for (const sec of secs) droppedSections.add(sec);
+    }
+  }
+
   const nextActive = pruneKeys(prevMeta.activeKeys);
   const nextPaused = prevMeta.pausedKeys ? pruneKeys(prevMeta.pausedKeys) : undefined;
-  const nextBlend = prevMeta.blend
-    ? (() => {
-        const remaining = prevMeta.blend.appliedSections.filter((sec) => !touchedSet.has(sec));
-        return remaining.length > 0 ? { ...prevMeta.blend, appliedSections: remaining } : null;
-      })()
-    : null;
+  const hasAnyKeys = nextActive.length > 0 || Boolean(nextPaused && nextPaused.length > 0);
+  const nextBlend =
+    hasAnyKeys && prevMeta.blend
+      ? (() => {
+          const remaining = prevMeta.blend.appliedSections.filter((sec) => !droppedSections.has(sec));
+          return remaining.length > 0 ? { ...prevMeta.blend, appliedSections: remaining } : null;
+        })()
+      : null;
   const nextPre: Partial<Record<AutoChipKey, EditRecipe>> = {};
   for (const key of nextActive) {
     if (prevMeta.preSnapshots[key]) nextPre[key] = prevMeta.preSnapshots[key];
@@ -851,7 +863,7 @@ export function pruneAutoMetaForDiff(
       if (prevMeta.preSnapshots[key]) nextPre[key] = prevMeta.preSnapshots[key];
     }
   }
-  if (nextActive.length === 0 && !nextBlend) return undefined;
+  if (!hasAnyKeys) return undefined;
   return {
     ...prevMeta,
     activeKeys: nextActive,

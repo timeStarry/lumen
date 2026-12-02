@@ -139,6 +139,8 @@ fn registry_v1() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiRuntimeStatus {
     pub runtime_available: bool,
+    #[serde(default)]
+    pub runtime_managed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,9 +235,15 @@ impl AiPackManager {
         Ok(())
     }
 
-    /// Detects whether an optional ONNX Runtime shared library is available on this machine
-    /// (in `<data_dir>/ai-packs/runtime/`, beside the binary, or via `LUMEN_ORT_LIB` / `ORT_DYLIB_PATH`).
+    /// Detects the first valid ONNX Runtime shared library candidate on this machine
+    /// (env override -> managed `<data_dir>/ai-packs/runtime/` -> sibling of binary),
+    /// using process-cached probing so a broken env var never shadows a valid managed runtime.
     pub fn detect_runtime(&self) -> (bool, Option<String>) {
+        let (ok, path, _, _, _) = self.probe_runtime_candidates();
+        (ok, path)
+    }
+
+    fn probe_runtime_candidates(&self) -> (bool, Option<String>, Option<String>, String, bool) {
         let lib_name = if cfg!(target_os = "windows") {
             "onnxruntime.dll"
         } else if cfg!(target_os = "macos") {
@@ -244,30 +252,34 @@ impl AiPackManager {
             "libonnxruntime.so"
         };
 
+        let managed_path = self.packs_dir.join("runtime").join(lib_name);
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
         for env_key in ["LUMEN_ORT_LIB", "ORT_DYLIB_PATH"] {
             if let Some(raw) = std::env::var_os(env_key) {
                 let candidate = PathBuf::from(raw);
                 if candidate.is_file() {
-                    return (true, Some(candidate.to_string_lossy().into_owned()));
+                    candidates.push((candidate, false));
                 }
             }
         }
-
-        let managed = self.packs_dir.join("runtime").join(lib_name);
-        if managed.is_file() {
-            return (true, Some(managed.to_string_lossy().into_owned()));
+        if managed_path.is_file() {
+            candidates.push((managed_path, true));
         }
-
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let sibling = dir.join(lib_name);
                 if sibling.is_file() {
-                    return (true, Some(sibling.to_string_lossy().into_owned()));
+                    candidates.push((sibling, false));
                 }
             }
         }
 
-        (false, None)
+        for (candidate, is_managed) in candidates {
+            if let Ok(probe) = crate::super_res::ort_ffi::probe_runtime_cached(&candidate) {
+                return (true, probe.path, probe.version, probe.provider, is_managed);
+            }
+        }
+        (false, None, None, "builtin".to_owned(), false)
     }
 
     fn inspect_pack(
@@ -387,14 +399,8 @@ impl AiPackManager {
         implemented_only: bool,
     ) -> Result<AiPacksSnapshot> {
         let registry = self.load_registry()?;
-        let (raw_available, raw_path) = self.detect_runtime();
-        let (runtime_available, runtime_path, runtime_version, provider) = match (raw_available, raw_path) {
-            (true, Some(p)) => match crate::super_res::ort_ffi::probe_runtime_lib(Path::new(&p)) {
-                Ok(probe) => (true, probe.path, probe.version, probe.provider),
-                Err(_) => (false, Some(p), None, "builtin".to_owned()),
-            },
-            _ => (false, None, None, "builtin".to_owned()),
-        };
+        let (runtime_available, runtime_path, runtime_version, provider, runtime_managed) =
+            self.probe_runtime_candidates();
 
         let mut packs = Vec::with_capacity(AI_PACK_CATALOG.len());
         let mut total_installed_bytes = 0u64;
@@ -419,6 +425,7 @@ impl AiPackManager {
         Ok(AiPacksSnapshot {
             runtime: AiRuntimeStatus {
                 runtime_available,
+                runtime_managed,
                 runtime_path,
                 runtime_version,
                 provider,
@@ -451,14 +458,37 @@ impl AiPackManager {
     }
 
     /// Imports an ONNX Runtime shared library (`onnxruntime.dll` / `.dylib` / `.so`) into
-    /// `<data_dir>/ai-packs/runtime/` after verifying `OrtGetApiBase` >= v17 compatibility.
+    /// `<data_dir>/ai-packs/runtime/`, validating extension & size first, staging in the isolated
+    /// managed directory, and verifying `OrtGetApiBase` >= v17 BEFORE committing.
     pub fn install_runtime_from_file(&self, source_path: &Path) -> Result<AiRuntimeStatus> {
         ensure!(
             source_path.is_file(),
             "E_NOT_FOUND: ONNX Runtime 文件不存在：{}",
             source_path.display()
         );
-        let probe = crate::super_res::ort_ffi::probe_runtime_lib(source_path)?;
+        let expected_ext = if cfg!(target_os = "windows") {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let actual_ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        ensure!(
+            actual_ext == expected_ext,
+            "E_INVALID: 运行库扩展名应为 .{expected_ext}（收到 .{actual_ext}）"
+        );
+        let meta = fs::metadata(source_path)?;
+        ensure!(meta.len() > 0, "E_INVALID: 运行库文件为空");
+        ensure!(
+            meta.len() <= MAX_AI_PACK_BYTES,
+            "E_LIMIT: 运行库文件超过 256 MiB 安全上限"
+        );
+
         let lib_name = if cfg!(target_os = "windows") {
             "onnxruntime.dll"
         } else if cfg!(target_os = "macos") {
@@ -469,14 +499,22 @@ impl AiPackManager {
         let rt_dir = self.packs_dir.join("runtime");
         fs::create_dir_all(&rt_dir)?;
         let dest = rt_dir.join(lib_name);
-        let tmp = rt_dir.join(format!("{lib_name}.{}.tmp", uuid::Uuid::new_v4()));
+        let tmp = rt_dir.join(format!("staging.{}.{expected_ext}", uuid::Uuid::new_v4()));
         if let Err(err) = copy_and_hash(source_path, &tmp, MAX_AI_PACK_BYTES) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
+        // Probe only AFTER isolating the file inside Lumen's managed runtime directory
+        let probe = match crate::super_res::ort_ffi::probe_runtime_lib(&tmp) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
         replace_file_atomically(&tmp, &dest)?;
 
-        // On Windows, if DirectML.dll exists beside the imported onnxruntime.dll, copy it too.
+        // On Windows, if DirectML.dll exists beside the imported onnxruntime.dll, copy it safely too.
         #[cfg(target_os = "windows")]
         if let Some(src_dir) = source_path.parent() {
             let dml = src_dir.join("DirectML.dll");
