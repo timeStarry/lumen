@@ -599,13 +599,17 @@ where
     drop(src_rgb);
     drop(onnx_session);
 
-    if onnx_needs_gamut_roundtrip {
+    if onnx_needs_gamut_roundtrip && options.format != SuperResFormat::Tiff {
         icc::convert_rgb_image(&mut dst_rgb, KnownGamut::Srgb, target_gamut);
     }
 
     // `image 0.25.6` TiffEncoder does not support `set_icc_profile`: convert wide-gamut TIFFs
-    // honestly to sRGB so untagged TIFF files never render with shifted colors.
-    if options.format == SuperResFormat::Tiff && target_gamut != KnownGamut::Srgb {
+    // honestly to sRGB so untagged TIFF files never render with shifted colors (ONNX output is
+    // already sRGB when `onnx_needs_gamut_roundtrip` is true).
+    if options.format == SuperResFormat::Tiff
+        && target_gamut != KnownGamut::Srgb
+        && !onnx_needs_gamut_roundtrip
+    {
         icc::convert_rgb_image(&mut dst_rgb, target_gamut, KnownGamut::Srgb);
     }
 

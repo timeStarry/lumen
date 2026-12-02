@@ -10,6 +10,7 @@
 
 .sr-dialog-form .nl-seg button {
   flex: 1;
+  justify-content: center;
 }
 
 .sr-preview-card {

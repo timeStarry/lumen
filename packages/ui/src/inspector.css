@@ -58,6 +58,7 @@
 }
 .asset-inspector .inspector-filetype {
   display: inline-flex;
+  align-items: center;
   flex: none;
   padding: 1px var(--nl-s-2);
   border: 1px solid var(--nl-line);
@@ -67,6 +68,18 @@
   font-size: var(--nl-t-11);
   font-weight: 500;
   line-height: 1.4;
+}
+.asset-inspector .inspector-filetype .filetype-side {
+  color: var(--nl-text-2);
+}
+.asset-inspector .inspector-filetype .filetype-side.is-edited {
+  color: var(--nl-recipe);
+}
+.asset-inspector .inspector-filetype .filetype-side.is-muted {
+  color: var(--nl-text-3);
+}
+.asset-inspector .inspector-filetype .filetype-sep {
+  color: var(--nl-text-3);
 }
 .asset-inspector .inspector-file p {
   margin: 0;
