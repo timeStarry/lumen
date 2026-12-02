@@ -159,6 +159,15 @@
   color: var(--nl-star);
   letter-spacing: 1px;
 }
+.tile-pair-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-11);
+  font-weight: 500;
+  line-height: 1;
+}
 .thumbnail.tile:hover .tile-meta,
 .thumbnail.tile:focus-visible .tile-meta {
   opacity: 1;

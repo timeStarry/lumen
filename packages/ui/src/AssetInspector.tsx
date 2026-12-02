@@ -10,6 +10,7 @@ import { desktop, execute } from './api';
 import type { CacheStats } from './cache-model';
 import {
   bytes,
+  describePairBadge,
   errorMessage,
   histogramPath,
   imageRequestKey,
@@ -220,7 +221,14 @@ export default function AssetInspector(props: {
         <h2 class="inspector-title" title={props.asset.filename}>
           {props.asset.filename}
         </h2>
-        <span class="inspector-filetype">{props.asset.extension.toUpperCase()}</span>
+        <span
+          class="inspector-filetype"
+          title={describePairBadge(props.asset).tooltip}
+        >
+          {describePairBadge(props.asset).isPair
+            ? `${describePairBadge(props.asset).rawExt}+J`
+            : props.asset.extension.toUpperCase()}
+        </span>
       </div>
       <div class="inspector-file">
         <p>

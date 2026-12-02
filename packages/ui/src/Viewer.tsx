@@ -23,6 +23,7 @@ import {
 } from './api';
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
+import SuperResDialog from './SuperResDialog';
 import { readLastExportState, type ExportRecipe } from './export-presets';
 import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
 import { previewCrossOrigin, previewUrl } from './preview-url';
@@ -43,10 +44,12 @@ import {
   describeRecipeDiff,
   isFullCrop,
   normalizeRecipe,
+  pruneAutoMetaForDiff,
   readRecipeClipboard,
   recipesEqual,
   serializeRecipeForApi,
   writeRecipeClipboard,
+  type AutoHistoryMeta,
   type EditHistoryEntry,
   type EditRecipe,
 } from './edit/recipe';
@@ -68,6 +71,7 @@ import {
 } from './prefetch-preferences';
 import Icon from './Icon';
 import {
+  describePairBadge,
   errorMessage,
   fullCrop,
   imageRequestKey,
@@ -149,6 +153,8 @@ export default function Viewer(props: {
   onCurrent?: (id: string) => void;
   /** Photos left the library (moved to the Trash or put back). */
   onTrashed?: () => void;
+  /** Navigate to Settings -> AI & Super-Resolution packs (embedded viewer only). */
+  onOpenAiSettings?: () => void;
 }) {
   const focusHelpId = createUniqueId();
   const initialMap: Record<string, Asset> = {};
@@ -222,6 +228,7 @@ export default function Viewer(props: {
     makeInitialHistory(normalizeRecipe(initialKnown?.edit, initialKnown?.crop)),
   );
   const [editHistoryIndex, setEditHistoryIndex] = createSignal(0);
+  const currentEditHistoryEntry = createMemo(() => editHistory()[editHistoryIndex()]);
   const canEditUndo = createMemo(() => editHistoryIndex() > 0);
   const canEditRedo = createMemo(() => editHistoryIndex() < editHistory().length - 1);
   const editSessionDirty = createMemo(
@@ -231,6 +238,7 @@ export default function Viewer(props: {
   let lastEditBurstKey = '';
   const [editSaving, setEditSaving] = createSignal(false);
   const [editSaveError, setEditSaveError] = createSignal('');
+  const [superResAsset, setSuperResAsset] = createSignal<Asset | null>(null);
   const [autoTriggerSeq, setAutoTriggerSeq] = createSignal(0);
   let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSaveSnapshot: { assetId: string; recipe: EditRecipe } | null = null;
@@ -773,6 +781,12 @@ export default function Viewer(props: {
           shortcut: '⌘⇧E',
           disabled: !target || target.kind === 'video' || !!busy() || cropMode(),
           onSelect: () => void saveEditedWork(),
+        },
+        {
+          label: '超分辨率放大…',
+          icon: 'sparkles',
+          disabled: !target || target.kind === 'video' || !!busy() || cropMode(),
+          onSelect: () => void openSuperResDialog(),
         },
         ...(desktop && local
           ? [
@@ -1534,7 +1548,7 @@ export default function Viewer(props: {
     }
   }
   function keyboard(event: KeyboardEvent) {
-    if (exportTargets() || originalExportPlan()) return;
+    if (exportTargets() || superResAsset() || originalExportPlan()) return;
     recoverFocus();
     if (!container.contains(document.activeElement)) return;
     if (
@@ -1868,7 +1882,17 @@ export default function Viewer(props: {
       change === 'crop' || change === 'edit'
         ? Date.now()
         : updated.preview_revision || revisions.get(updated.id);
-    updated = { ...updated, preview_revision: revision };
+    const prevKnown = items()[updated.id] ?? (asset()?.id === updated.id ? asset() : undefined);
+    const mergedVariants = (updated.variants ?? prevKnown?.variants)?.map((v) =>
+      v.id === updated.id
+        ? { ...v, has_edits: Boolean(updated.has_edits || updated.edit || updated.crop) }
+        : v,
+    );
+    updated = {
+      ...updated,
+      preview_revision: revision,
+      ...(mergedVariants ? { variants: mergedVariants } : {}),
+    };
     if (revision) revisions.set(updated.id, revision);
     if (updated.id === id()) setAsset(updated);
     if (items()[updated.id]) remember([updated]);
@@ -2304,20 +2328,33 @@ export default function Viewer(props: {
 
   function handleRecipeChange(
     next: EditRecipe,
-    opts?: { commit?: boolean; label?: string; detail?: string },
+    opts?: {
+      commit?: boolean;
+      label?: string;
+      detail?: string;
+      autoMeta?: AutoHistoryMeta | null;
+    },
   ) {
     const current = asset();
     if (!current || current.kind === 'video') return;
     const prev = editRecipe();
     const normalized = normalizeRecipe(next);
-    if (!recipesEqual(prev, normalized)) {
+    const hist = editHistory();
+    const idx = editHistoryIndex();
+    const prevEntry = hist[idx];
+    const resolvedAutoMeta: AutoHistoryMeta | undefined =
+      opts?.autoMeta === null
+        ? undefined
+        : opts?.autoMeta !== undefined
+          ? opts.autoMeta
+          : pruneAutoMetaForDiff(prevEntry?.autoMeta, prev, normalized);
+
+    if (!recipesEqual(prev, normalized) || opts?.autoMeta !== undefined) {
       const diff = describeRecipeDiff(prev, normalized);
       const key = opts?.label ? `custom:${opts.label}` : diff.key;
       const label = opts?.label ?? diff.label;
       const detail = opts?.detail ?? diff.detail;
       const now = Date.now();
-      const hist = editHistory();
-      const idx = editHistoryIndex();
       const canCoalesce =
         !opts?.commit &&
         idx > 0 &&
@@ -2327,7 +2364,14 @@ export default function Viewer(props: {
 
       if (canCoalesce) {
         const updated = [...hist];
-        updated[idx] = { ...updated[idx]!, label, detail, timestamp: now, recipe: normalized };
+        updated[idx] = {
+          ...updated[idx]!,
+          label,
+          detail,
+          timestamp: now,
+          recipe: normalized,
+          autoMeta: resolvedAutoMeta,
+        };
         setEditHistory(updated);
       } else {
         const truncated = hist.slice(0, idx + 1);
@@ -2338,6 +2382,7 @@ export default function Viewer(props: {
           detail,
           timestamp: now,
           recipe: normalized,
+          autoMeta: resolvedAutoMeta,
         };
         const nextHist = [...truncated, entry].slice(-80);
         setEditHistory(nextHist);
@@ -2416,8 +2461,36 @@ export default function Viewer(props: {
     if (!current || current.kind === 'video') return;
     const baseline = editSessionBaseline();
     if (recipesEqual(editRecipe(), baseline)) return;
-    handleRecipeChange(baseline, { commit: true, label: '还原本次修改' });
+    handleRecipeChange(baseline, { commit: true, label: '还原本次修改', autoMeta: null });
     setNotice('已还原至进入本次编辑前的状态');
+  }
+
+  async function openSuperResDialog() {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy()) return;
+    if (editOpen()) {
+      const ok = await flushEditSave();
+      if (!ok) return;
+    }
+    const latest = asset() ?? current;
+    // Prefer edited side or paired RAW when pair_raw_jpeg is active
+    let targetAsset = latest;
+    if (
+      !latest.has_edits &&
+      latest.kind !== 'raw' &&
+      Array.isArray(latest.variants) &&
+      latest.variants.length === 2
+    ) {
+      const rawVar = latest.variants.find((v) => v.kind === 'raw');
+      if (rawVar) {
+        try {
+          targetAsset = await execute<Asset>('asset.get', { id: rawVar.id });
+        } catch {
+          targetAsset = latest;
+        }
+      }
+    }
+    setSuperResAsset(targetAsset);
   }
 
   async function saveEditedWork() {
@@ -2446,7 +2519,7 @@ export default function Viewer(props: {
     if (!current || current.kind === 'video') return;
     setCropPreset('free');
     setCropSwapped(false);
-    handleRecipeChange(defaultRecipe(), { commit: true, label: '全部复位' });
+    handleRecipeChange(defaultRecipe(), { commit: true, label: '全部复位', autoMeta: null });
     setNotice('已复位全部编辑参数');
   }
 
@@ -2709,6 +2782,26 @@ export default function Viewer(props: {
               <strong title={asset()?.path || asset()?.filename}>
                 {asset()?.filename || folder()?.nameOf(id() || '') || '影像查看器'}
               </strong>
+              <Show when={!editOpen() && asset() && describePairBadge(asset()!).isPair}>
+                {(() => {
+                  const p = () => describePairBadge(asset()!);
+                  return (
+                    <span
+                      class="viewer-pair-pill"
+                      classList={{ 'has-pair-edits': p().anyEdited }}
+                      title={p().tooltip}
+                    >
+                      <span class="filetype-side" classList={{ 'is-edited': p().rawEdited }}>
+                        {p().rawExt}
+                      </span>
+                      <span class="filetype-sep">+</span>
+                      <span class="filetype-side" classList={{ 'is-edited': p().jpgEdited }}>
+                        J
+                      </span>
+                    </span>
+                  );
+                })()}
+              </Show>
             </Show>
             <Show when={folder()}>
               <span class="viewer-folder">{folder()!.folderName}</span>
@@ -3272,6 +3365,7 @@ export default function Viewer(props: {
           canUndo={canEditUndo()}
           canRedo={canEditRedo()}
           sessionDirty={editSessionDirty()}
+          historyEntry={currentEditHistoryEntry()}
           autoTriggerSeq={autoTriggerSeq()}
           variants={asset()!.variants}
           onSwitchVariant={(variantId) => {
@@ -3288,6 +3382,7 @@ export default function Viewer(props: {
           onRedo={redoEditStep}
           onDiscardSession={() => void discardEditSession()}
           onSaveWork={() => void saveEditedWork()}
+          onSuperRes={() => void openSuperResDialog()}
           onEnsureSaved={async () => {
             await flushEditSave();
           }}
@@ -3360,6 +3455,71 @@ export default function Viewer(props: {
               const chosen = targetsForOriginalChoice(plan(), choice);
               setOriginalExportPlan(null);
               void runViewerOriginalExport(chosen);
+            }}
+          />
+        )}
+      </Show>
+      <Show when={superResAsset()}>
+        {(target) => (
+          <SuperResDialog
+            asset={target()}
+            onClose={() => {
+              setSuperResAsset(null);
+              container.focus({ preventScroll: true });
+            }}
+            onOpenAiSettings={
+              props.onOpenAiSettings
+                ? () => {
+                    setSuperResAsset(null);
+                    props.onOpenAiSettings?.();
+                  }
+                : undefined
+            }
+            onCompleted={(resp) => {
+              setSuperResAsset(null);
+              const created = resp.asset ?? null;
+              const engineText = resp.result.engine.startsWith('onnx:')
+                ? `ONNX AI · ${resp.result.execution_provider}`
+                : '内置高精度引擎';
+              const filename = resp.result.path.split(/[\\/]/).pop() || resp.result.path;
+              if (created) {
+                remember([created]);
+                const curSlot = slotId();
+                setIds((prev) => {
+                  if (prev.includes(created.id)) return prev;
+                  const at = curSlot ? prev.indexOf(curSlot) : -1;
+                  if (at < 0) return [...prev, created.id];
+                  const next = [...prev];
+                  next.splice(at + 1, 0, created.id);
+                  return next;
+                });
+                void librarySynced();
+                setNotice(
+                  `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
+                  {
+                    label: '查看高分图',
+                    onClick: () => {
+                      void flushEditAndProceed(() => {
+                        cancelPulse();
+                        explicitVariantChoice = null;
+                        setId(created.id);
+                        container.focus({ preventScroll: true });
+                      });
+                    },
+                  },
+                );
+              } else {
+                setNotice(
+                  `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
+                  desktop
+                    ? {
+                        label: '打开文件夹',
+                        onClick: () => void revealInFolder(resp.result.path).catch(() => undefined),
+                      }
+                    : undefined,
+                );
+              }
+              container.focus({ preventScroll: true });
             }}
           />
         )}

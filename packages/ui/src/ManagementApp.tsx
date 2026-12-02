@@ -31,6 +31,7 @@ import { addBrowserFiles } from './demo';
 import { ConfirmDialog, LibraryDialog, StorageDialog } from './Dialogs';
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
+import SuperResDialog from './SuperResDialog';
 import type { ExportRecipe } from './export-presets';
 import AssetInspector from './AssetInspector';
 import LibrarySidebar, {
@@ -344,6 +345,7 @@ export default function ManagementApp() {
   const { busy, setBusy, setError, setNotice, setSyncError, action } = feedback;
   const [dialog, setDialog] = createSignal<Dialog>(null);
   const [exportDialogIds, setExportDialogIds] = createSignal<string[] | null>(null);
+  const [superResAsset, setSuperResAsset] = createSignal<Asset | null>(null);
   const [originalExportPlan, setOriginalExportPlan] = createSignal<OriginalExportPlan | null>(null);
   const [editingSource, setEditingSource] = createSignal<StorageConfig>();
   const [editingLibrary, setEditingLibrary] = createSignal<Library>();
@@ -2355,6 +2357,7 @@ export default function ManagementApp() {
       event.key.toLowerCase() === 'k' &&
       !dialog() &&
       !exportDialogIds() &&
+      !superResAsset() &&
       !originalExportPlan() &&
       !removing() &&
       !collectionEditor() &&
@@ -2392,6 +2395,7 @@ export default function ManagementApp() {
     if (
       dialog() ||
       exportDialogIds() ||
+      superResAsset() ||
       originalExportPlan() ||
       removing() ||
       collectionEditor() ||
@@ -2605,6 +2609,37 @@ export default function ManagementApp() {
           disabled: tasks.isRunning('export') || (count === 1 && asset.kind === 'video'),
           onSelect: () => setExportDialogIds([...selectedIds()]),
         },
+        ...(count === 1 && asset.kind !== 'video'
+          ? [
+              {
+                label: '超分辨率放大…',
+                icon: 'sparkles' as const,
+                disabled: Boolean(asset.source_key) || asset.availability === 'missing',
+                onSelect: () => {
+                  const openTarget = async () => {
+                    let target = asset;
+                    if (
+                      !asset.has_edits &&
+                      asset.kind !== 'raw' &&
+                      Array.isArray(asset.variants) &&
+                      asset.variants.length === 2
+                    ) {
+                      const rawVar = asset.variants.find((v) => v.kind === 'raw');
+                      if (rawVar) {
+                        try {
+                          target = await execute<Asset>('asset.get', { id: rawVar.id });
+                        } catch {
+                          target = asset;
+                        }
+                      }
+                    }
+                    setSuperResAsset(target);
+                  };
+                  void openTarget();
+                },
+              },
+            ]
+          : []),
         ...(localSingle || (count === 1 && !!asset.path)
           ? [
               'separator' as const,
@@ -4028,6 +4063,36 @@ export default function ManagementApp() {
           );
         }}
       </Show>
+      <Show when={superResAsset()}>
+        {(target) => (
+          <SuperResDialog
+            asset={target()}
+            onClose={() => setSuperResAsset(null)}
+            onOpenAiSettings={() => {
+              setSuperResAsset(null);
+              location.hash = '#settings-ai';
+              setSection('settings');
+            }}
+            onCompleted={(resp) => {
+              setSuperResAsset(null);
+              const created = resp.asset ?? null;
+              const engineText = resp.result.engine.startsWith('onnx:')
+                ? `ONNX AI · ${resp.result.execution_provider}`
+                : '内置高精度引擎';
+              const filename = resp.result.path.split(/[\\/]/).pop() || resp.result.path;
+              setNotice(
+                `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
+              );
+              void loadAssets(false, true).then(() => {
+                if (created) {
+                  selection.reset(created.id);
+                }
+              });
+              void refreshFolders();
+            }}
+          />
+        )}
+      </Show>
       <Show when={overlay()}>
         {(context) => (
           <Viewer
@@ -4040,6 +4105,11 @@ export default function ManagementApp() {
             onClose={closeOverlay}
             onCurrent={(id) => (viewerCurrent = id)}
             onAssetChanged={(asset) => void acceptAsset(asset)}
+            onOpenAiSettings={() => {
+              closeOverlay();
+              location.hash = '#settings-ai';
+              setSection('settings');
+            }}
             onTrashed={() => {
               void loadAssets(false, true);
               void refreshFolders();

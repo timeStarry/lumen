@@ -6,6 +6,7 @@ mod media_server;
 mod pregenerate;
 mod preview_protocol;
 mod shell;
+mod super_res;
 mod updates;
 mod viewer;
 mod volumes;
@@ -50,6 +51,7 @@ fn main() {
         .manage(viewer::ViewerSessions::default())
         .manage(file_open::OpenRequests::default())
         .manage(pregenerate::Pregeneration::default())
+        .manage(super_res::SuperResJobs::default())
         .manage(watch::LibraryWatch::default())
         // Register first: a secondary instance must exit before opening shared state.
         .plugin(tauri_plugin_single_instance::init(|app, arguments, cwd| {
@@ -94,7 +96,9 @@ fn main() {
             cli_bridge::cli_install_path,
             cli_bridge::cli_uninstall_path,
             cli_bridge::cli_export_skill,
-            cli_bridge::cli_probe
+            cli_bridge::cli_probe,
+            super_res::super_res_asset,
+            super_res::cancel_super_res
         ])
         .build(tauri::generate_context!())
         .expect("Lumen failed to start")

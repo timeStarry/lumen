@@ -1057,6 +1057,78 @@ impl Core {
         }
         Ok((true, inspected.error))
     }
+
+    /// Immediately indexes one newly created local image file (e.g. a derived super-resolution photo)
+    /// inside an existing library without running a full directory scan.
+    /// When `inherit_capture_from` is provided and the derived file lacks EXIF `captured_at` (e.g. PNG/TIFF),
+    /// copies the source asset's `captured_at` so the derived photo sits right beside its original in date sort.
+    pub fn index_single_file(
+        &self,
+        library_id: &str,
+        path: &Path,
+        inherit_capture_from: Option<&str>,
+    ) -> Result<Asset> {
+        let library = self.library(library_id)?;
+        let canonical = dunce::canonicalize(path)?;
+        ensure!(
+            path_is_within(&canonical, Path::new(&library.root)),
+            "E_PATH: Derived file resolves outside the library root"
+        );
+        let ext = canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = imaging::kind(&ext)
+            .ok_or_else(|| anyhow::anyhow!("E_INVALID: Unsupported image extension '.{ext}'"))?;
+        self.index_file(&library, &canonical, kind, &ext, None)?;
+        let path_string = canonical
+            .to_str()
+            .context("E_INVALID: Image path is not valid Unicode")?;
+        let key = path_key(path_string);
+        let asset_id: String = self.db()?.query_row(
+            "SELECT id FROM assets WHERE library_id=?1 AND path_key=?2",
+            params![library.id, key],
+            |row| row.get(0),
+        )?;
+
+        if let Some(source_id) = inherit_capture_from {
+            let db = self.db()?;
+            let current_cap: String = db
+                .query_row(
+                    "SELECT COALESCE(captured_at, '') FROM assets WHERE id=?1",
+                    [&asset_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default();
+            if current_cap.trim().is_empty() {
+                if let Ok(source_cap) = db.query_row(
+                    "SELECT COALESCE(captured_at, '') FROM assets WHERE id=?1",
+                    [source_id],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    if !source_cap.trim().is_empty() {
+                        let _ = db.execute(
+                            "UPDATE assets SET captured_at=?1, captured_at_checked=1 WHERE id=?2",
+                            params![source_cap, asset_id],
+                        );
+                    }
+                }
+            }
+        }
+
+        // Update directory mtime watermark for the parent directory so the next quick scan stays a 0ms no-op.
+        if let Some(parent) = canonical.parent() {
+            if let (Some(parent_str), Ok(meta)) = (parent.to_str(), fs::metadata(parent)) {
+                let _ = self.db()?.execute(
+                    "INSERT OR REPLACE INTO library_dir_watermarks(library_id,dir_key,mtime_nanos) VALUES(?1,?2,?3)",
+                    params![library.id, path_key(parent_str), dir_mtime_nanos(&meta)],
+                );
+            }
+        }
+
+        self.asset(&asset_id)
+    }
 }
 
 fn file_stamp(kind: &str, info: &fs::Metadata) -> String {

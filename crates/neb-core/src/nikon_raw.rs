@@ -277,7 +277,12 @@ mod tests {
         let mut raw = fixture();
         raw.camera.cfa = rawler::CFA::new("BGGR");
         assert!(adapt(raw, 1).is_err());
-        for (width, height) in [(0, 6), (8, 0), (120_000_001, 1), (usize::MAX, 2)] {
+        for (width, height) in [
+            (0, 6),
+            (8, 0),
+            (crate::imaging::MAX_PIXELS as usize + 1, 1),
+            (usize::MAX, 2),
+        ] {
             let mut raw = fixture();
             raw.width = width;
             raw.height = height;

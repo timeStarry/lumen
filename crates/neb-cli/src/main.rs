@@ -100,6 +100,32 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Generate a non-destructive 2x or 4x super-resolved derived copy (ONNX AI if installed, else built-in high-detail).
+    Upscale {
+        #[arg(long)]
+        id: String,
+        /// Upscale factor: 2 or 4.
+        #[arg(long, default_value_t = 2)]
+        scale: u32,
+        /// Output format: jpg, png, or tiff.
+        #[arg(long, default_value = "jpg")]
+        format: String,
+        /// JPEG quality (30..=100).
+        #[arg(long, default_value_t = 95)]
+        quality: u8,
+        /// Color space: preserve, srgb, display_p3, or adobe_rgb.
+        #[arg(long, default_value = "preserve")]
+        color_space: String,
+        /// Save inside a subfolder (`SuperRes/`) beside the original instead of alongside.
+        #[arg(long)]
+        subfolder: bool,
+        /// Optional custom output directory (never overwrites existing files).
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        /// Skip non-destructive edits and upscale the unedited source frame.
+        #[arg(long)]
+        no_edits: bool,
+    },
     /// Print the embedded AI Agent workflow & command guide (SKILL.md) for instant self-bootstrap.
     Skill {
         /// Output as JSON `{ "skill": "...", "version": "..." }` instead of raw Markdown.
@@ -312,6 +338,37 @@ fn run() -> anyhow::Result<()> {
                     "style": style,
                     "strength": strength,
                     "apply": !dry_run,
+                }),
+            )
+        }
+        Action::Upscale {
+            id,
+            scale,
+            format,
+            quality,
+            color_space,
+            subfolder,
+            output_dir,
+            no_edits,
+        } => {
+            let output_mode = if output_dir.is_some() {
+                "custom"
+            } else if subfolder {
+                "subfolder"
+            } else {
+                "alongside"
+            };
+            (
+                "asset.super_res".into(),
+                json!({
+                    "id": id,
+                    "scale": scale,
+                    "format": format,
+                    "quality": quality,
+                    "color_space": color_space,
+                    "output_mode": output_mode,
+                    "output_dir": output_dir,
+                    "apply_edits": !no_edits,
                 }),
             )
         }

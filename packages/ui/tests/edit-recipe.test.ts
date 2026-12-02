@@ -9,10 +9,13 @@ import {
   isCurveIdentity,
   isIdentityRecipe,
   normalizeRecipe,
+  pruneAutoMetaForDiff,
   resetSections,
   serializeRecipeForApi,
   wbFromSampledRgb,
+  type AutoHistoryMeta,
 } from '../src/edit/recipe';
+import { describePairBadge } from '../src/model';
 import {
   DEFAULT_EDIT_SAVE_PREFS,
   resolveSaveDestination,
@@ -170,5 +173,78 @@ describe('EditRecipe helpers', () => {
     const remoteAsset = { path: 'cache/remote.jpg', source_key: 'Z30/DSC_8686.JPG' };
     const remoteRes = resolveSaveDestination(remoteAsset, DEFAULT_EDIT_SAVE_PREFS, true);
     expect(remoteRes.needsPrompt).toBe(true);
+  });
+
+  it('prunes autoMeta selectively on manual tweaks while preserving untouched modules and Tone Curve', () => {
+    const base = defaultRecipe();
+    const afterAuto = normalizeRecipe({
+      wb: { mode: 'custom', temp: 6200, tint: 4 },
+      tone: { exposure: 0.35, contrast: 12, highlights: -18, shadows: 20, whites: 0, blacks: 0 },
+      color: { vibrance: 14, saturation: 0 },
+    });
+    const autoMeta: AutoHistoryMeta = {
+      activeKeys: ['all', 'wb', 'tone_color'],
+      strength: 80,
+      style: 'natural',
+      blend: {
+        assetId: 'a1',
+        actions: ['all'],
+        chipKey: 'all',
+        appliedSections: ['wb', 'tone', 'color'],
+        base,
+        target100: afterAuto,
+      },
+      preSnapshots: { all: base, wb: base, tone_color: base },
+    };
+
+    // Editing Tone Curve manually leaves autoMeta intact
+    const withCurve = normalizeRecipe({
+      ...afterAuto,
+      curve: { rgb: [[0, 0.05], [0.5, 0.52], [1, 0.98]], red: [], green: [], blue: [] },
+    });
+    const afterCurve = pruneAutoMetaForDiff(autoMeta, afterAuto, withCurve);
+    expect(afterCurve?.activeKeys).toEqual(['all', 'wb', 'tone_color']);
+
+    // Tweaking Exposure manually deactivates 'all' and 'tone_color', keeping 'wb' active
+    const tweakedTone = normalizeRecipe({
+      ...afterAuto,
+      tone: { ...afterAuto.tone, exposure: 0.75 },
+    });
+    const pruned = pruneAutoMetaForDiff(autoMeta, afterAuto, tweakedTone);
+    expect(pruned?.activeKeys).toEqual(['wb']);
+    expect(pruned?.blend?.appliedSections).toEqual(['wb', 'color']);
+  });
+
+  it('describes RAW+JPEG pair badges consistently without flipping extensions', () => {
+    const pairUnedited = describePairBadge({
+      id: 'jpg1',
+      extension: 'jpg',
+      kind: 'raster',
+      has_edits: false,
+      variants: [
+        { id: 'raw1', filename: 'DSC_0001.NEF', extension: 'nef', kind: 'raw', has_edits: false },
+        { id: 'jpg1', filename: 'DSC_0001.JPG', extension: 'jpg', kind: 'raster', has_edits: false },
+      ],
+    });
+    expect(pairUnedited.isPair).toBe(true);
+    expect(pairUnedited.rawExt).toBe('NEF');
+    expect(pairUnedited.rawEdited).toBe(false);
+    expect(pairUnedited.jpgEdited).toBe(false);
+
+    const pairRawEdited = describePairBadge({
+      id: 'raw1',
+      extension: 'nef',
+      kind: 'raw',
+      has_edits: true,
+      variants: [
+        { id: 'raw1', filename: 'DSC_0001.NEF', extension: 'nef', kind: 'raw', has_edits: true },
+        { id: 'jpg1', filename: 'DSC_0001.JPG', extension: 'jpg', kind: 'raster', has_edits: false },
+      ],
+    });
+    expect(pairRawEdited.isPair).toBe(true);
+    expect(pairRawEdited.rawExt).toBe('NEF');
+    expect(pairRawEdited.rawEdited).toBe(true);
+    expect(pairRawEdited.jpgEdited).toBe(false);
+    expect(pairRawEdited.tooltip).toContain('已编辑 NEF');
   });
 });

@@ -27,6 +27,7 @@ pub enum AiPackCategory {
     Level,
     Tone,
     Denoise,
+    SuperRes,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,10 +47,33 @@ pub struct AiPackSpec {
     pub filename: &'static str,
     pub estimated_bytes: u64,
     pub fallback_engine: &'static str,
+    pub implemented: bool,
     pub description: &'static str,
 }
 
 pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
+    AiPackSpec {
+        id: "sr-2x",
+        display_name: "超分辨率 2× 模型（Real-ESRGAN x2）",
+        category: AiPackCategory::SuperRes,
+        version: "1.0.0",
+        filename: "realesrgan_x2.onnx",
+        estimated_bytes: 17_200_000,
+        fallback_engine: "builtin:lanczos_detail",
+        implemented: true,
+        description: "将照片长宽各放大 2 倍（像素量 4 倍），支持 512×512 羽化分块与 DirectML/CoreML 加速，适合人像、风光大幅输出与裁切补救。",
+    },
+    AiPackSpec {
+        id: "sr-4x",
+        display_name: "超分辨率 4× 模型（Real-ESRGAN x4）",
+        category: AiPackCategory::SuperRes,
+        version: "1.0.0",
+        filename: "realesrgan_x4.onnx",
+        estimated_bytes: 67_000_000,
+        fallback_engine: "builtin:lanczos_detail",
+        implemented: true,
+        description: "将小尺寸或大幅裁切照片长宽各放大 4 倍（像素量 16 倍），适合低像素老照片、网络图或长焦重裁画面精细重构。",
+    },
     AiPackSpec {
         id: "geocalib-level",
         display_name: "GeoCalib 重力场调平",
@@ -58,6 +82,7 @@ pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
         filename: "geocalib_level_v1.onnx",
         estimated_bytes: 18_400_000,
         fallback_engine: "builtin:lsd",
+        implemented: false,
         description: "基于重力场深度学习估计，补充无明显直线或自然风光场景的自动水平与透视调平。",
     },
     AiPackSpec {
@@ -68,6 +93,7 @@ pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
         filename: "fivek_tone_v1.onnx",
         estimated_bytes: 12_600_000,
         fallback_engine: "builtin:oklab",
+        implemented: false,
         description: "学习专业摄影师调色偏好，直接输出可微调的白盒曝光/高光/阴影/对比度滑块参数。",
     },
     AiPackSpec {
@@ -78,6 +104,7 @@ pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
         filename: "nafnet_denoise_v1.onnx",
         estimated_bytes: 28_500_000,
         fallback_engine: "builtin:haar_mad",
+        implemented: false,
         description: "针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪，中间产物仅存受管缓存，绝不污染照片目录。",
     },
 ];
@@ -114,6 +141,9 @@ pub struct AiRuntimeStatus {
     pub runtime_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    pub provider: String,
     pub packs_dir: String,
     pub cache_dir: String,
     pub total_installed_bytes: u64,
@@ -131,6 +161,7 @@ pub struct AiPackView {
     pub description: String,
     pub fallback_engine: String,
     pub active_engine: String,
+    pub implemented: bool,
     pub status: AiPackStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_bytes: Option<u64>,
@@ -317,10 +348,14 @@ impl AiPackManager {
             }
         };
 
-        // Honest runtime reporting: ONNX inference kernels are not yet wired into the
-        // production pipeline, so always report the actual active pure-Rust engine.
-        let _ = runtime_available;
-        let active_engine = spec.fallback_engine.to_owned();
+        // Honest runtime reporting: report `onnx:<id>` ONLY when the pack's inference kernel
+        // is actually implemented, the model is installed & intact, AND ONNX Runtime is ready.
+        let active_engine =
+            if spec.implemented && status == AiPackStatus::Installed && runtime_available {
+                format!("onnx:{}", spec.id)
+            } else {
+                spec.fallback_engine.to_owned()
+            };
 
         AiPackView {
             id: spec.id.to_owned(),
@@ -332,6 +367,7 @@ impl AiPackManager {
             description: spec.description.to_owned(),
             fallback_engine: spec.fallback_engine.to_owned(),
             active_engine,
+            implemented: spec.implemented,
             status,
             installed_bytes,
             sha256,
@@ -342,12 +378,31 @@ impl AiPackManager {
     }
 
     pub fn snapshot(&self, verify_hashes: bool) -> Result<AiPacksSnapshot> {
+        self.snapshot_filtered(verify_hashes, false)
+    }
+
+    pub fn snapshot_filtered(
+        &self,
+        verify_hashes: bool,
+        implemented_only: bool,
+    ) -> Result<AiPacksSnapshot> {
         let registry = self.load_registry()?;
-        let (runtime_available, runtime_path) = self.detect_runtime();
+        let (raw_available, raw_path) = self.detect_runtime();
+        let (runtime_available, runtime_path, runtime_version, provider) = match (raw_available, raw_path) {
+            (true, Some(p)) => match crate::super_res::ort_ffi::probe_runtime_lib(Path::new(&p)) {
+                Ok(probe) => (true, probe.path, probe.version, probe.provider),
+                Err(_) => (false, Some(p), None, "builtin".to_owned()),
+            },
+            _ => (false, None, None, "builtin".to_owned()),
+        };
+
         let mut packs = Vec::with_capacity(AI_PACK_CATALOG.len());
         let mut total_installed_bytes = 0u64;
         let mut installed_count = 0usize;
         for spec in AI_PACK_CATALOG {
+            if implemented_only && !spec.implemented {
+                continue;
+            }
             let view = self.inspect_pack(
                 spec,
                 registry.packs.get(spec.id),
@@ -365,6 +420,8 @@ impl AiPackManager {
             runtime: AiRuntimeStatus {
                 runtime_available,
                 runtime_path,
+                runtime_version,
+                provider,
                 packs_dir: self.packs_dir.to_string_lossy().into_owned(),
                 cache_dir: self.cache_dir.to_string_lossy().into_owned(),
                 total_installed_bytes,
@@ -372,6 +429,82 @@ impl AiPackManager {
             },
             packs,
         })
+    }
+
+    /// Resolves the on-disk `.onnx` model path if `pack_id` is installed and intact.
+    pub fn resolve_installed_pack_path(&self, pack_id: &str) -> Option<PathBuf> {
+        let spec = find_pack_spec(pack_id)?;
+        let registry = self.load_registry().ok()?;
+        let rec = registry.packs.get(pack_id)?;
+        let safe_name = Path::new(&rec.filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n == rec.filename)
+            .unwrap_or(spec.filename);
+        let model_path = self.packs_dir.join(spec.id).join(safe_name);
+        let meta = fs::metadata(&model_path).ok()?;
+        if meta.len() == rec.size_bytes && meta.len() > 0 {
+            Some(model_path)
+        } else {
+            None
+        }
+    }
+
+    /// Imports an ONNX Runtime shared library (`onnxruntime.dll` / `.dylib` / `.so`) into
+    /// `<data_dir>/ai-packs/runtime/` after verifying `OrtGetApiBase` >= v17 compatibility.
+    pub fn install_runtime_from_file(&self, source_path: &Path) -> Result<AiRuntimeStatus> {
+        ensure!(
+            source_path.is_file(),
+            "E_NOT_FOUND: ONNX Runtime 文件不存在：{}",
+            source_path.display()
+        );
+        let probe = crate::super_res::ort_ffi::probe_runtime_lib(source_path)?;
+        let lib_name = if cfg!(target_os = "windows") {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
+        } else {
+            "libonnxruntime.so"
+        };
+        let rt_dir = self.packs_dir.join("runtime");
+        fs::create_dir_all(&rt_dir)?;
+        let dest = rt_dir.join(lib_name);
+        let tmp = rt_dir.join(format!("{lib_name}.{}.tmp", uuid::Uuid::new_v4()));
+        if let Err(err) = copy_and_hash(source_path, &tmp, MAX_AI_PACK_BYTES) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        replace_file_atomically(&tmp, &dest)?;
+
+        // On Windows, if DirectML.dll exists beside the imported onnxruntime.dll, copy it too.
+        #[cfg(target_os = "windows")]
+        if let Some(src_dir) = source_path.parent() {
+            let dml = src_dir.join("DirectML.dll");
+            if dml.is_file() {
+                let dml_dst = rt_dir.join("DirectML.dll");
+                let dml_tmp = rt_dir.join(format!("DirectML.dll.{}.tmp", uuid::Uuid::new_v4()));
+                if copy_and_hash(&dml, &dml_tmp, MAX_AI_PACK_BYTES).is_ok() {
+                    let _ = replace_file_atomically(&dml_tmp, &dml_dst);
+                } else {
+                    let _ = fs::remove_file(&dml_tmp);
+                }
+            }
+        }
+
+        let mut snap = self.snapshot_filtered(false, true)?;
+        if snap.runtime.runtime_version.is_none() {
+            snap.runtime.runtime_version = probe.version;
+        }
+        Ok(snap.runtime)
+    }
+
+    /// Removes the managed ONNX Runtime directory under `<data_dir>/ai-packs/runtime/`.
+    pub fn remove_runtime(&self) -> Result<AiRuntimeStatus> {
+        let rt_dir = self.packs_dir.join("runtime");
+        if rt_dir.exists() {
+            fs::remove_dir_all(&rt_dir)?;
+        }
+        Ok(self.snapshot_filtered(false, true)?.runtime)
     }
 
     /// Returns the active engine descriptor (`"onnx:<id>"` or `"builtin:<fallback>"`) for a category.

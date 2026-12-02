@@ -71,9 +71,16 @@ lumen-cli run edit.batch_apply --json '{"ids":["<id1>","<id2>"],"patch":{"color"
 lumen-cli run edit.batch_undo --json '{"batch_id":"<batch_id>"}'
 ```
 
-### Step E: Optional Local AI Enhancement Packs (`ai.packs.*`)
-Inspect or manage optional on-demand local ONNX model packs (stored strictly inside Lumen's managed data directory; never bundled in the main installer):
+### Step E: Non-Destructive Super-Resolution (`lumen-cli upscale`) & Local ONNX Packs (`ai.packs.*`)
+Generate a 2× or 4× upscaled derived photo (uses installed local ONNX Real-ESRGAN model when present, otherwise transparently falls back to built-in linear-light Lanczos3 + edge-aware detail reconstruction; originals are never overwritten and local outputs are indexed immediately):
 ```bash
+# 2x JPEG alongside original (auto-indexed into catalog)
+lumen-cli upscale --id <asset_id> --scale 2 --format jpg
+
+# 4x TIFF in SuperRes/ subfolder
+lumen-cli upscale --id <asset_id> --scale 4 --format tiff --subfolder
+
+# Inspect installed ONNX super-resolution model packs and ONNX Runtime status
 lumen-cli run ai.packs.list
 lumen-cli run ai.packs.verify
 ```

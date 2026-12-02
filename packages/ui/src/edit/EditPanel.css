@@ -66,9 +66,18 @@
   border-radius: var(--nl-r-xs);
   background: var(--nl-raised);
   color: var(--nl-text-2);
-  font: inherit;
+  font-family: var(--nl-mono);
   font-size: var(--nl-t-11);
+  font-weight: 500;
   cursor: pointer;
+}
+
+.edit-format-primary {
+  color: var(--nl-text);
+}
+
+.edit-format-partner {
+  color: var(--nl-text-3);
 }
 
 .edit-format-pill:hover {
@@ -177,9 +186,19 @@
   justify-content: center;
 }
 
-.edit-auto-primary.is-active {
+.edit-auto-top .edit-auto-primary.is-active {
   background: var(--nl-tint-info);
-  border-color: var(--nl-info);
+  box-shadow: inset 0 0 0 1px var(--nl-info);
+  color: var(--nl-text);
+}
+
+.edit-auto-top .edit-auto-primary.is-active svg {
+  color: var(--nl-info);
+}
+
+.edit-auto-top .edit-auto-primary.is-active:hover:not(:disabled) {
+  background: var(--nl-tint-info-strong);
+  box-shadow: inset 0 0 0 1px var(--nl-info);
   color: var(--nl-text);
 }
 
@@ -226,13 +245,44 @@
   font-weight: 500;
 }
 
+.edit-auto-chip.active svg {
+  color: var(--nl-info);
+}
+
+.edit-auto-chip.active::after {
+  content: '';
+  width: 4px;
+  height: 4px;
+  border-radius: var(--nl-r-pill);
+  background: var(--nl-info);
+  flex: none;
+}
+
+.edit-auto-chip.active:hover:not(:disabled) {
+  background: var(--nl-tint-info-strong);
+  border-color: var(--nl-info);
+  color: var(--nl-text);
+}
+
 .edit-auto-chip:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
 .edit-auto-strength {
-  padding-top: var(--nl-s-1);
+  margin-top: 2px;
+  padding: var(--nl-s-2);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-canvas);
+}
+
+.edit-auto-strength:not(.is-paused) .nl-param-slider-fill {
+  background: var(--nl-info);
+}
+
+.edit-auto-strength:not(.is-paused) .nl-param-slider-val {
+  color: var(--nl-text);
 }
 
 .edit-row-between {
@@ -259,6 +309,40 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.edit-super-res-row {
+  margin-top: var(--nl-s-2);
+  padding-top: var(--nl-s-2);
+  border-top: 1px solid var(--nl-line);
+}
+
+.edit-super-res-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: var(--nl-h-sm);
+  padding: 0 var(--nl-s-2);
+  border: 0;
+  border-radius: var(--nl-r-xs);
+  background: transparent;
+  color: var(--nl-text-2);
+  font: inherit;
+  font-size: var(--nl-t-12);
+  cursor: pointer;
+  transition: background var(--nl-d-fast) var(--nl-ease), color var(--nl-d-fast) var(--nl-ease);
+}
+
+.edit-super-res-trigger:hover {
+  background: var(--nl-hover);
+  color: var(--nl-text);
+}
+
+.edit-super-res-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-2);
 }
 
 .edit-hist-card {

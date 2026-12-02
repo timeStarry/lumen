@@ -16,6 +16,7 @@ import ClippingOverlay from './ClippingOverlay';
 import { needsFullTier } from './compare-sync';
 import { cropFromPointsWithAspect } from './crop-aspect';
 import {
+  describePairBadge,
   errorMessage,
   imageRequestKey,
   type Asset,
@@ -289,7 +290,11 @@ export function Thumbnail(props: {
       }}
       aria-label={`${props.asset.filename}，${props.asset.rating} 星${flagLabel(props.asset.flag)}${colorLabelText(props.asset.color_label)}`}
       aria-pressed={!!props.selected}
-      title={props.asset.filename}
+      title={
+        describePairBadge(props.asset).isPair
+          ? `${props.asset.filename} · ${describePairBadge(props.asset).tooltip}`
+          : props.asset.filename
+      }
     >
       <div class="thumbnail-image">
         <Show when={!shown()}>
@@ -308,7 +313,48 @@ export function Thumbnail(props: {
         </Show>
         <For each={layers()}>{(layer) => layer.image}</For>
         <Show when={!props.tile}>
-          <span class="filetype">{props.asset.extension.toUpperCase()}</span>
+          {(() => {
+            const pair = () => describePairBadge(props.asset);
+            return (
+              <Show
+                when={pair().isPair}
+                fallback={
+                  <span
+                    class="filetype"
+                    classList={{ 'filetype--raw': props.asset.kind === 'raw' }}
+                  >
+                    {props.asset.extension.toUpperCase()}
+                  </span>
+                }
+              >
+                <span
+                  class="filetype filetype--pair"
+                  classList={{ 'has-pair-edits': pair().anyEdited }}
+                  title={pair().tooltip}
+                >
+                  <span
+                    class="filetype-side"
+                    classList={{
+                      'is-edited': pair().rawEdited,
+                      'is-muted': pair().anyEdited && !pair().rawEdited,
+                    }}
+                  >
+                    {props.compact ? 'R' : pair().rawExt}
+                  </span>
+                  <span class="filetype-sep">+</span>
+                  <span
+                    class="filetype-side"
+                    classList={{
+                      'is-edited': pair().jpgEdited,
+                      'is-muted': !pair().jpgEdited,
+                    }}
+                  >
+                    J
+                  </span>
+                </span>
+              </Show>
+            );
+          })()}
         </Show>
         <Show when={props.asset.kind === 'video'}>
           <span class="video-badge" aria-label="视频片段">
@@ -327,18 +373,47 @@ export function Thumbnail(props: {
           </Show>
           <span class="tile-meta" aria-hidden="true">
             <span>{props.asset.filename}</span>
+            <Show when={describePairBadge(props.asset).isPair}>
+              {(() => {
+                const pair = () => describePairBadge(props.asset);
+                return (
+                  <span class="tile-pair-tag">
+                    <span
+                      class="filetype-side"
+                      classList={{
+                        'is-edited': pair().rawEdited,
+                        'is-muted': pair().anyEdited && !pair().rawEdited,
+                      }}
+                    >
+                      {pair().rawExt}
+                    </span>
+                    <span class="filetype-sep">+</span>
+                    <span
+                      class="filetype-side"
+                      classList={{
+                        'is-edited': pair().jpgEdited,
+                        'is-muted': !pair().jpgEdited,
+                      }}
+                    >
+                      J
+                    </span>
+                  </span>
+                );
+              })()}
+            </Show>
             <span class="tile-stars">{'★'.repeat(props.asset.rating)}</span>
           </span>
         </Show>
         <Show when={props.asset.has_edits || props.asset.crop}>
           <span
             class="crop-badge"
+            classList={{ 'is-recipe': Boolean(props.asset.has_edits || props.asset.crop) }}
             title={hasNonCropEdits(props.asset.edit) ? '已编辑调色/裁剪' : '含裁剪配方'}
             data-testid="edited-badge"
           >
             <Icon
               name={hasNonCropEdits(props.asset.edit) ? 'adjustments-horizontal' : 'crop'}
-              size={13}
+              size={props.compact ? 11 : 13}
             />
           </span>
         </Show>

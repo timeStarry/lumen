@@ -19,7 +19,7 @@ use crate::{
 };
 
 pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_PIXELS: u64 = 120_000_000;
+pub const MAX_PIXELS: u64 = 160_000_000;
 const IO_BUF_CAPACITY: usize = 512 * 1024;
 const IN_MEMORY_RASTER_LIMIT: u64 = 32 * 1024 * 1024;
 const JPEG_PASSTHROUGH_MAX_BYTES: usize = 24 * 1024 * 1024;
@@ -2032,6 +2032,16 @@ pub enum ExportColorSpace {
 }
 
 impl ExportColorSpace {
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.unwrap_or("preserve").trim().to_ascii_lowercase().as_str() {
+            "" | "preserve" => Some(Self::Preserve),
+            "srgb" => Some(Self::Srgb),
+            "display_p3" | "p3" => Some(Self::DisplayP3),
+            "adobe_rgb" | "adobergb" => Some(Self::AdobeRgb),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Preserve => "preserve",
@@ -2074,6 +2084,46 @@ pub fn export_with_options(
 ) -> Result<Value> {
     let edit = crop.map(EditRecipe::from_crop);
     export_with_edit(path, edit.as_ref(), destination, options)
+}
+
+/// Decodes full-resolution upright image, applies optional non-destructive `EditRecipe` + `Crop`,
+/// and converts into the requested `ExportColorSpace`, returning `(rgb8, out_icc, target_gamut)`.
+pub(crate) fn render_edited_rgb_for_export(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    color_space: ExportColorSpace,
+) -> Result<(RgbImage, Option<Vec<u8>>, crate::icc::KnownGamut)> {
+    let has_non_crop = edit.is_some_and(EditRecipe::has_non_crop_edits);
+    let legacy_crop = if has_non_crop {
+        None
+    } else {
+        edit.and_then(|e| e.geometry.crop)
+    };
+    let frame = render_frame(path, legacy_crop, None, false, false)?;
+    let source_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let (target_gamut, out_icc) = match color_space {
+        ExportColorSpace::Preserve => (source_gamut, frame.icc),
+        ExportColorSpace::Srgb => (crate::icc::KnownGamut::Srgb, Some(crate::icc::srgb_icc())),
+        ExportColorSpace::DisplayP3 => (
+            crate::icc::KnownGamut::DisplayP3,
+            Some(crate::icc::display_p3_icc()),
+        ),
+        ExportColorSpace::AdobeRgb => (
+            crate::icc::KnownGamut::AdobeRgb,
+            Some(crate::icc::adobe_rgb_1998_icc()),
+        ),
+    };
+    let rgb = if let Some(recipe) = edit.filter(|r| r.has_non_crop_edits()) {
+        pipeline::apply_edit_recipe(&frame.image.to_rgb8(), recipe, source_gamut, target_gamut)
+    } else {
+        let mut rgb = frame.image.to_rgb8();
+        if source_gamut != target_gamut {
+            crate::icc::convert_rgb_image(&mut rgb, source_gamut, target_gamut);
+        }
+        rgb
+    };
+    Ok((rgb, out_icc, target_gamut))
 }
 
 pub fn export_with_edit(

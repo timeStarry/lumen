@@ -1712,19 +1712,35 @@ impl Service {
                 .get("verify")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            return Ok(serde_json::to_value(self.ai_packs.snapshot(verify)?)?);
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            return Ok(serde_json::to_value(
+                self.ai_packs.snapshot_filtered(verify, implemented_only)?,
+            )?);
         }
         if command == "ai.packs.verify" {
-            return Ok(serde_json::to_value(self.ai_packs.snapshot(true)?)?);
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            return Ok(serde_json::to_value(
+                self.ai_packs.snapshot_filtered(true, implemented_only)?,
+            )?);
         }
         if command == "ai.packs.install" {
             let pack_id = string(&params, "id")?;
             let path = PathBuf::from(string(&params, "path")?);
             let expected_sha256 = params.get("expected_sha256").and_then(Value::as_str);
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let pack = self
                 .ai_packs
                 .install_from_file(pack_id, &path, expected_sha256)?;
-            let snapshot = self.ai_packs.snapshot(false)?;
+            let snapshot = self.ai_packs.snapshot_filtered(false, implemented_only)?;
             return Ok(json!({
                 "pack": pack,
                 "snapshot": snapshot,
@@ -1732,12 +1748,39 @@ impl Service {
         }
         if command == "ai.packs.remove" {
             let pack_id = string(&params, "id")?;
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let pack = self.ai_packs.remove(pack_id)?;
-            let snapshot = self.ai_packs.snapshot(false)?;
+            let snapshot = self.ai_packs.snapshot_filtered(false, implemented_only)?;
             return Ok(json!({
                 "pack": pack,
                 "snapshot": snapshot,
             }));
+        }
+        if command == "ai.runtime.install" {
+            let path = PathBuf::from(string(&params, "path")?);
+            let runtime = self.ai_packs.install_runtime_from_file(&path)?;
+            let snapshot = self.ai_packs.snapshot_filtered(false, true)?;
+            return Ok(json!({
+                "runtime": runtime,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "ai.runtime.remove" {
+            let runtime = self.ai_packs.remove_runtime()?;
+            let snapshot = self.ai_packs.snapshot_filtered(false, true)?;
+            return Ok(json!({
+                "runtime": runtime,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "asset.super_res" {
+            let id = string(&params, "id")?;
+            let options = parse_super_res_options(&params)?;
+            return self
+                .super_res_with_progress_inner(id, options, None, |_| {});
         }
         if command == "edit.batch_auto" {
             let ids: Vec<String> = params
@@ -2411,6 +2454,134 @@ fn location_of(source: &StorageConfig) -> neb_core::Location {
     }
 }
 
+fn parse_super_res_options(params: &Value) -> Result<neb_core::SuperResOptions> {
+    let scale = params
+        .get("scale")
+        .and_then(Value::as_u64)
+        .unwrap_or(2) as u32;
+    let format = neb_core::SuperResFormat::parse(params.get("format").and_then(Value::as_str))?;
+    let quality = params
+        .get("quality")
+        .and_then(Value::as_u64)
+        .unwrap_or(95)
+        .clamp(30, 100) as u8;
+    let color_space =
+        neb_core::ExportColorSpace::parse(params.get("color_space").and_then(Value::as_str))
+            .ok_or_else(|| anyhow!("E_INVALID: 不支持的色彩空间"))?;
+    let apply_edits = params
+        .get("apply_edits")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let output_mode =
+        neb_core::SuperResOutputMode::parse(params.get("output_mode").and_then(Value::as_str))?;
+    let subfolder_name = params
+        .get("subfolder_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SuperRes")
+        .to_owned();
+    let output_dir = params
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Ok(neb_core::SuperResOptions {
+        scale,
+        format,
+        quality,
+        color_space,
+        apply_edits,
+        output_mode,
+        subfolder_name,
+        output_dir,
+    })
+}
+
+impl Service {
+    /// Runs tiled AI Super-Resolution with progress reporting and cancellation, acquiring only a
+    /// shared per-library lock so gallery browsing & viewing stay responsive during inference.
+    pub fn super_res_with_progress(
+        &self,
+        asset_id: &str,
+        options: neb_core::SuperResOptions,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl FnMut(neb_core::SuperResProgress),
+    ) -> std::result::Result<Value, CommandError> {
+        let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
+        let _library_guard =
+            process_library_lock(&self.data_dir, &asset.library_id, false)
+                .map_err(CommandError::from)?;
+        self.super_res_with_progress_inner(asset_id, options, cancel, on_progress)
+            .map_err(CommandError::from)
+    }
+
+    fn super_res_with_progress_inner(
+        &self,
+        asset_id: &str,
+        options: neb_core::SuperResOptions,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl FnMut(neb_core::SuperResProgress),
+    ) -> Result<Value> {
+        let asset = self.core.asset(asset_id)?;
+        ensure!(
+            asset.kind != "video",
+            "E_INVALID: 视频文件暂不支持超分辨率放大"
+        );
+        ensure!(
+            asset.availability != "missing",
+            "E_OFFLINE: 原片当前不可用或已离线，无法执行超分辨率放大"
+        );
+
+        let source_path = if asset.source_key.is_some() {
+            ensure!(
+                options.output_mode == neb_core::SuperResOutputMode::Custom
+                    && options.output_dir.is_some(),
+                "E_INVALID: 远端图库照片执行超分时需指定本地输出目录"
+            );
+            PathBuf::from(&asset.path)
+        } else {
+            PathBuf::from(&asset.path)
+        };
+        ensure!(
+            source_path.is_file(),
+            "E_OFFLINE: 原片文件不存在或未下载至本地缓存：{}",
+            source_path.display()
+        );
+
+        let effective_edit = asset
+            .edit
+            .clone()
+            .or_else(|| asset.crop.map(neb_core::EditRecipe::from_crop));
+        let render = neb_core::super_res_file(
+            &source_path,
+            effective_edit.as_ref(),
+            &options,
+            Some(&self.ai_packs),
+            cancel,
+            on_progress,
+        )?;
+
+        // Immediately register the derived file in the catalog when it resides inside the local library root.
+        let indexed_asset = if asset.source_key.is_none()
+            && !asset.library_id.is_empty()
+            && options.output_mode != neb_core::SuperResOutputMode::Custom
+        {
+            self.core
+                .index_single_file(&asset.library_id, Path::new(&render.path), Some(&asset.id))
+                .ok()
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "result": render,
+            "asset": indexed_asset,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2637,5 +2808,57 @@ mod tests {
             .execute("library.scan_quick", json!({"library_id": lib_id}))
             .unwrap();
         assert_eq!(added["indexed"], 1);
+    }
+
+    #[test]
+    fn super_res_creates_derived_file_and_indexes_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let mut ppm = b"P6\n32 24\n255\n".to_vec();
+        ppm.resize(ppm.len() + 32 * 24 * 3, 120);
+        fs::write(source.path().join("DSC_1001.ppm"), &ppm).unwrap();
+
+        let svc = Service::open(dir.path()).unwrap();
+        let lib = svc
+            .execute(
+                "library.add",
+                json!({"name":"超分库", "root":source.path()}),
+            )
+            .unwrap();
+        let lib_id = lib["id"].as_str().unwrap();
+        svc.execute("library.scan", json!({"library_id": lib_id}))
+            .unwrap();
+        let list = svc
+            .execute("asset.list", json!({"library_id": lib_id}))
+            .unwrap();
+        let id = list["items"][0]["id"].as_str().unwrap();
+
+        let sr = svc
+            .execute(
+                "asset.super_res",
+                json!({
+                    "id": id,
+                    "scale": 2,
+                    "format": "jpg",
+                    "output_mode": "alongside"
+                }),
+            )
+            .unwrap();
+        assert_eq!(sr["result"]["width"], 64);
+        assert_eq!(sr["result"]["height"], 48);
+        assert_eq!(sr["result"]["engine"], "builtin:lanczos_detail");
+        assert!(sr["asset"]["id"].as_str().is_some());
+        assert_eq!(sr["asset"]["width"], 64);
+        assert_eq!(sr["asset"]["height"], 48);
+
+        // Catalog immediately contains both original and derived photo; quick scan is a 0-item no-op
+        let list_after = svc
+            .execute("asset.list", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(list_after["total"], 2);
+        let quick = svc
+            .execute("library.scan_quick", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(quick["indexed"], 0);
     }
 }

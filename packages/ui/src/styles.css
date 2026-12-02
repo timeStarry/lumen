@@ -528,14 +528,48 @@ kbd {
 }
 .filetype {
   left: 6px;
-  padding: 2px var(--nl-s-2);
-  font-size: var(--nl-t-12);
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 var(--nl-s-2);
+  border: 1px solid transparent;
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-11);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--nl-v-text-2);
+}
+.filetype--raw {
+  color: var(--nl-v-text);
+}
+.filetype--pair {
+  border-color: var(--nl-v-line);
+  color: var(--nl-v-text);
+}
+.filetype--pair.has-pair-edits {
+  border-color: var(--nl-recipe);
+}
+.filetype-side {
+  color: var(--nl-v-text);
+}
+.filetype-side.is-muted {
+  color: var(--nl-v-text-3);
+}
+.filetype-side.is-edited {
+  color: var(--nl-recipe);
+}
+.filetype-sep {
+  color: var(--nl-v-text-3);
+  padding: 0 1px;
 }
 .crop-badge {
   right: 6px;
   padding: var(--nl-s-1);
   display: flex;
+}
+.crop-badge.is-recipe {
+  color: var(--nl-recipe);
 }
 .video-badge {
   position: absolute;

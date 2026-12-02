@@ -57,3 +57,21 @@
   color: var(--nl-text-2);
   overflow-wrap: anywhere;
 }
+
+.ai-pack-issue {
+  margin-top: var(--nl-s-1);
+  font-size: var(--nl-t-12);
+  color: var(--nl-reject);
+}
+
+.ai-pack-remove-btn:hover:not(:disabled) {
+  color: var(--nl-reject);
+}
+
+.ai-pack-footnote {
+  padding: var(--nl-s-2) var(--nl-s-4);
+  border-top: 1px solid var(--nl-line);
+  background: var(--nl-canvas);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-3);
+}

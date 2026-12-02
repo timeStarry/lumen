@@ -49,7 +49,36 @@ const demoBatches = new Map<
   }
 >();
 
+let demoRuntimeAvailable = false;
+let demoRuntimePath: string | null = null;
+
 const demoAiPacks: AiPackView[] = [
+  {
+    id: 'sr-2x',
+    display_name: '超分辨率 2× 模型（Real-ESRGAN x2）',
+    category: 'super_res',
+    version: '1.0.0',
+    filename: 'realesrgan_x2.onnx',
+    estimated_bytes: 17_200_000,
+    description: '将照片长宽各放大 2 倍（像素量 4 倍），支持 512×512 羽化分块与 DirectML/CoreML 加速，适合人像、风光大幅输出与裁切补救。',
+    fallback_engine: 'builtin:lanczos_detail',
+    active_engine: 'builtin:lanczos_detail',
+    implemented: true,
+    status: 'not_installed',
+  },
+  {
+    id: 'sr-4x',
+    display_name: '超分辨率 4× 模型（Real-ESRGAN x4）',
+    category: 'super_res',
+    version: '1.0.0',
+    filename: 'realesrgan_x4.onnx',
+    estimated_bytes: 67_000_000,
+    description: '将小尺寸或大幅裁切照片长宽各放大 4 倍（像素量 16 倍），适合低像素老照片、网络图或长焦重裁画面精细重构。',
+    fallback_engine: 'builtin:lanczos_detail',
+    active_engine: 'builtin:lanczos_detail',
+    implemented: true,
+    status: 'not_installed',
+  },
   {
     id: 'geocalib-level',
     display_name: 'GeoCalib 重力场调平',
@@ -60,6 +89,7 @@ const demoAiPacks: AiPackView[] = [
     description: '基于重力场深度学习估计，补充无明显直线或自然风光场景的自动水平与透视调平。',
     fallback_engine: 'builtin:lsd',
     active_engine: 'builtin:lsd',
+    implemented: false,
     status: 'not_installed',
   },
   {
@@ -72,6 +102,7 @@ const demoAiPacks: AiPackView[] = [
     description: '学习专业摄影师调色偏好，直接输出可微调的白盒曝光/高光/阴影/对比度滑块参数。',
     fallback_engine: 'builtin:oklab',
     active_engine: 'builtin:oklab',
+    implemented: false,
     status: 'not_installed',
   },
   {
@@ -84,22 +115,33 @@ const demoAiPacks: AiPackView[] = [
     description: '针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪，中间产物仅存受管缓存，绝不污染照片目录。',
     fallback_engine: 'builtin:haar_mad',
     active_engine: 'builtin:haar_mad',
+    implemented: false,
     status: 'not_installed',
   },
 ];
 
-function demoAiPacksSnapshot(): AiPacksSnapshot {
-  const installed = demoAiPacks.filter((p) => p.status === 'installed');
+function demoAiPacksSnapshot(implementedOnly = true): AiPacksSnapshot {
+  const visible = implementedOnly ? demoAiPacks.filter((p) => p.implemented) : demoAiPacks;
+  const synced = visible.map((p) => ({
+    ...p,
+    active_engine:
+      p.implemented && p.status === 'installed' && demoRuntimeAvailable
+        ? `onnx:${p.id}`
+        : p.fallback_engine,
+  }));
+  const installed = synced.filter((p) => p.status === 'installed');
   return {
     runtime: {
-      runtime_available: false,
-      runtime_path: null,
+      runtime_available: demoRuntimeAvailable,
+      runtime_path: demoRuntimePath,
+      runtime_version: demoRuntimeAvailable ? '1.19.2' : null,
+      provider: demoRuntimeAvailable ? 'DirectML' : 'builtin',
       packs_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop\\ai-packs',
       cache_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop\\cache\\ai-denoise',
       installed_count: installed.length,
       total_installed_bytes: installed.reduce((sum, p) => sum + (p.installed_bytes || 0), 0),
     },
-    packs: demoAiPacks.map((p) => ({ ...p })),
+    packs: synced,
   };
 }
 const previewCache = new Map<string, Promise<{ url: string; width: number; height: number }>>();
@@ -946,7 +988,8 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
     }
     case 'ai.packs.list':
     case 'ai.packs.verify': {
-      result = demoAiPacksSnapshot();
+      const implOnly = params.implemented_only !== false;
+      result = demoAiPacksSnapshot(implOnly);
       break;
     }
     case 'ai.packs.install': {
@@ -959,7 +1002,7 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       pack.installed_at = new Date().toISOString();
       pack.source_label = `local:${String(params.path || pack.filename)}`;
       pack.issue = null;
-      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot() };
+      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot(params.implemented_only !== false) };
       break;
     }
     case 'ai.packs.remove': {
@@ -972,7 +1015,91 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       pack.installed_at = null;
       pack.source_label = null;
       pack.issue = null;
-      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot() };
+      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot(params.implemented_only !== false) };
+      break;
+    }
+    case 'ai.runtime.install': {
+      demoRuntimeAvailable = true;
+      demoRuntimePath = `browser-demo/ai-packs/runtime/${String(params.path || 'onnxruntime.dll').split(/[\\/]/).pop()}`;
+      const snap = demoAiPacksSnapshot(true);
+      result = { runtime: snap.runtime, snapshot: snap };
+      break;
+    }
+    case 'ai.runtime.remove': {
+      demoRuntimeAvailable = false;
+      demoRuntimePath = null;
+      const snap = demoAiPacksSnapshot(true);
+      result = { runtime: snap.runtime, snapshot: snap };
+      break;
+    }
+    case 'asset.super_res': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_INVALID: 视频文件暂不支持超分辨率放大');
+      const scale = Number(params.scale) === 4 ? 4 : 2;
+      const fmt = String(params.format || 'jpg');
+      const ext = fmt === 'png' ? 'png' : fmt === 'tiff' ? 'tiff' : 'jpg';
+      const srcCanvas = applyCrop(await canvasFor(asset.id), asset.crop);
+      const dstW = srcCanvas.width * scale;
+      const dstH = srcCanvas.height * scale;
+      if (dstW > 16384 || dstH > 16384 || dstW * dstH > 150_000_000) {
+        throw new Error(`E_LIMIT: ${scale}× 输出尺寸超过安全上限（16384 px / 150 MP）`);
+      }
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = Math.min(dstW, 4096);
+      outCanvas.height = Math.min(dstH, 4096);
+      const ctx = outCanvas.getContext('2d')!;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(srcCanvas, 0, 0, outCanvas.width, outCanvas.height);
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        outCanvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('浏览器演示无法编码超分图'))),
+          ext === 'png' ? 'image/png' : 'image/jpeg',
+          0.95,
+        ),
+      );
+      const stem = asset.filename.replace(/\.[^.]+$/, '');
+      const newName = `${stem}_SR${scale}x.${ext}`;
+      const newId = crypto.randomUUID();
+      const newFile = new File([blob], newName, { type: blob.type || 'image/jpeg' });
+      files.set(newId, newFile);
+      const newAsset: Asset = {
+        ...asset,
+        id: newId,
+        filename: newName,
+        path: `${asset.path.replace(/[^\\/]+$/, '')}${newName}`,
+        extension: ext,
+        kind: 'raster',
+        size: newFile.size,
+        width: dstW,
+        height: dstH,
+        edit: null,
+        crop: null,
+        has_edits: false,
+        flag: 'none',
+        variants: undefined,
+        modified_at: new Date().toISOString(),
+      };
+      assets.set(newId, newAsset);
+      const packId = scale === 4 ? 'sr-4x' : 'sr-2x';
+      const pack = demoAiPacks.find((p) => p.id === packId);
+      const useOnnx = Boolean(demoRuntimeAvailable && pack?.status === 'installed');
+      result = {
+        result: {
+          path: newAsset.path,
+          source_width: srcCanvas.width,
+          source_height: srcCanvas.height,
+          width: dstW,
+          height: dstH,
+          scale,
+          format: ext,
+          engine: useOnnx ? `onnx:${packId}` : 'builtin:lanczos_detail',
+          execution_provider: useOnnx ? 'DirectML' : 'builtin',
+          fallback_reason: useOnnx ? null : '未安装 ONNX Runtime 与超分模型包',
+          tiles: Math.max(1, Math.ceil(srcCanvas.width / 512) * Math.ceil(srcCanvas.height / 512)),
+        },
+        asset: newAsset,
+      };
       break;
     }
     case 'edit.batch_undo': {

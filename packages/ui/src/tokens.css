@@ -8,6 +8,7 @@
     -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
   --nl-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
+  --nl-t-10: 10px;
   --nl-t-11: 11px;
   --nl-t-12: 12px;
   --nl-t-13: 13px;
@@ -131,6 +132,7 @@
   --nl-tint-reject-strong: rgba(232, 120, 111, 0.24);
   --nl-tint-warn: rgba(227, 178, 92, 0.14);
   --nl-tint-info: rgba(91, 143, 217, 0.16);
+  --nl-tint-info-strong: rgba(91, 143, 217, 0.26);
 
   --nl-surface-canvas: var(--nl-canvas);
   --nl-surface-sidebar: var(--nl-side);
@@ -187,6 +189,7 @@
   --nl-tint-reject-strong: rgba(184, 69, 59, 0.18);
   --nl-tint-warn: rgba(138, 98, 22, 0.1);
   --nl-tint-info: rgba(47, 99, 176, 0.1);
+  --nl-tint-info-strong: rgba(47, 99, 176, 0.18);
 
   --nl-surface-canvas: var(--nl-canvas);
   --nl-surface-sidebar: var(--nl-side);

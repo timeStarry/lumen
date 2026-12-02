@@ -26,6 +26,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod recycle;
 mod remote_exif;
+pub mod super_res;
 pub mod video;
 pub mod xmp;
 
@@ -61,6 +62,10 @@ pub use model::{
 };
 pub use pipeline::{AiProxyProfile, ImageAnalysis};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
+pub use super_res::{
+    super_res_file, validate_output_bounds, SuperResFormat, SuperResOptions, SuperResOutputMode,
+    SuperResProgress, SuperResRenderResult, MAX_SR_OUTPUT_EDGE, MAX_SR_OUTPUT_PIXELS,
+};
 
 pub fn image_kind(extension: &str) -> Option<&'static str> {
     imaging::kind(extension)

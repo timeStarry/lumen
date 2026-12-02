@@ -3175,6 +3175,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "libc",
+ "libloading",
  "objc2",
  "objc2-foundation",
  "quick-xml 0.37.5",

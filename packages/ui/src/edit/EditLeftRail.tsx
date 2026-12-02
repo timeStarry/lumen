@@ -104,7 +104,10 @@ export default function EditLeftRail(props: {
   onFitZoom: () => void;
   onSetActualScale: (scale: number) => void;
   onNavigateCenter: (nx: number, ny: number) => void;
-  onApplyRecipe: (next: EditRecipe, opts?: { commit?: boolean; label?: string; detail?: string }) => void;
+  onApplyRecipe: (
+    next: EditRecipe,
+    opts?: { commit?: boolean; label?: string; detail?: string; autoMeta?: null },
+  ) => void;
   onSnapshotRestored?: (updated: Asset, name: string) => void;
   onEnsureSaved?: () => Promise<void>;
   onNotify?: (msg: string) => void;
@@ -172,29 +175,37 @@ export default function EditLeftRail(props: {
       commit: true,
       label: '粘贴调色参数',
       detail: clip.sourceFilename || `${secs.length} 项`,
+      autoMeta: null,
     });
     props.onNotify?.('已粘贴调色参数');
   }
 
+  const assetId = createMemo(() => props.asset.id);
+  const thumbKey = createMemo(() => `${props.asset.id}:${props.asset.preview_revision ?? 0}`);
+
   createEffect(
-    on(
-      () => [props.asset.id, props.asset.preview_revision] as const,
-      ([assetId, rev]) => {
-        const cached = decodedThumbnail({ id: assetId, preview_revision: rev });
-        if (cached) setThumbSrc(cached);
-        let alive = true;
-        void Promise.resolve(previewUrl({ id: assetId, preview_revision: rev }, 't512')).then(
-          (url) => {
-            if (alive) setThumbSrc(url);
-          },
-          () => undefined,
-        );
-        if (snapshotsOpen()) void loadSnapshots();
-        return () => {
-          alive = false;
-        };
-      },
-    ),
+    on(thumbKey, () => {
+      const id = props.asset.id;
+      const rev = props.asset.preview_revision;
+      const cached = decodedThumbnail({ id, preview_revision: rev });
+      if (cached) setThumbSrc(cached);
+      let alive = true;
+      void Promise.resolve(previewUrl({ id, preview_revision: rev }, 't512')).then(
+        (url) => {
+          if (alive) setThumbSrc(url);
+        },
+        () => undefined,
+      );
+      return () => {
+        alive = false;
+      };
+    }),
+  );
+
+  createEffect(
+    on(assetId, () => {
+      if (snapshotsOpen()) void loadSnapshots();
+    }),
   );
 
   createEffect(
@@ -609,7 +620,7 @@ export default function EditLeftRail(props: {
                         onClick={() => {
                           props.onApplyRecipe(
                             applySections(props.recipe, preset.recipe, preset.sections),
-                            { commit: true, label: '应用预设', detail: preset.name },
+                            { commit: true, label: '应用预设', detail: preset.name, autoMeta: null },
                           );
                           props.onNotify?.(`已应用预设「${preset.name}」`);
                         }}
@@ -630,7 +641,7 @@ export default function EditLeftRail(props: {
                           onClick={() => {
                             props.onApplyRecipe(
                               applySections(props.recipe, preset.recipe, preset.sections),
-                              { commit: true, label: '应用预设', detail: preset.name },
+                              { commit: true, label: '应用预设', detail: preset.name, autoMeta: null },
                             );
                             props.onNotify?.(`已应用预设「${preset.name}」`);
                           }}

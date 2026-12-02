@@ -11,7 +11,13 @@ fn ai_packs_lifecycle_install_verify_tamper_and_remove() {
 
     let manager = AiPackManager::open(&data_dir);
     let initial = manager.snapshot(false).unwrap();
-    assert_eq!(initial.packs.len(), 3);
+    assert_eq!(initial.packs.len(), 5);
+    let implemented_only = manager.snapshot_filtered(false, true).unwrap();
+    assert_eq!(implemented_only.packs.len(), 2);
+    assert!(implemented_only
+        .packs
+        .iter()
+        .all(|p| p.implemented && p.category == AiPackCategory::SuperRes));
     assert_eq!(initial.runtime.installed_count, 0);
     assert_eq!(initial.runtime.total_installed_bytes, 0);
     assert!(initial

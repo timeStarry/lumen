@@ -754,6 +754,28 @@ export function blendRecipes(
   });
 }
 
+export type AutoChipKey = 'all' | 'level' | 'wb' | 'tone_color' | 'denoise' | 'optics';
+export type AutoStyleKey = 'natural' | 'vivid' | 'portrait';
+
+export interface AutoBlendSnapshot {
+  assetId: string;
+  actions: string[];
+  chipKey: AutoChipKey;
+  appliedSections: EditSection[];
+  base: EditRecipe;
+  target100: EditRecipe;
+}
+
+export interface AutoHistoryMeta {
+  activeKeys: AutoChipKey[];
+  /** Keys that were active before strength was dragged to 0%, so dragging back >0% restores them. */
+  pausedKeys?: AutoChipKey[];
+  strength: number;
+  style: AutoStyleKey;
+  blend: AutoBlendSnapshot | null;
+  preSnapshots: Partial<Record<AutoChipKey, EditRecipe>>;
+}
+
 export interface EditHistoryEntry {
   id: number;
   /** Semantic action key used to coalesce rapid continuous slider drags on the same control. */
@@ -762,6 +784,81 @@ export interface EditHistoryEntry {
   detail?: string;
   timestamp: number;
   recipe: EditRecipe;
+  /** Pure in-memory UI state for intelligent auto-optimize chips, synchronized with Undo/Redo & History jumps. */
+  autoMeta?: AutoHistoryMeta;
+}
+
+/** Returns which EditSections changed between two normalized recipes. */
+export function diffChangedSections(prevRaw: EditRecipe, nextRaw: EditRecipe): EditSection[] {
+  const prev = normalizeRecipe(prevRaw);
+  const next = normalizeRecipe(nextRaw);
+  const changed: EditSection[] = [];
+  if (JSON.stringify(prev.geometry) !== JSON.stringify(next.geometry)) changed.push('geometry');
+  if (JSON.stringify(prev.wb) !== JSON.stringify(next.wb)) changed.push('wb');
+  if (JSON.stringify(prev.tone) !== JSON.stringify(next.tone)) changed.push('tone');
+  if (JSON.stringify(prev.curve) !== JSON.stringify(next.curve)) changed.push('curve');
+  if (JSON.stringify(prev.color) !== JSON.stringify(next.color)) changed.push('color');
+  if (JSON.stringify(prev.detail) !== JSON.stringify(next.detail)) changed.push('detail');
+  if (JSON.stringify(prev.optics) !== JSON.stringify(next.optics)) changed.push('optics');
+  return changed;
+}
+
+const AUTO_KEY_SECTIONS: Record<Exclude<AutoChipKey, 'all'>, EditSection[]> = {
+  level: ['geometry'],
+  wb: ['wb'],
+  tone_color: ['tone', 'color'],
+  denoise: ['detail'],
+  optics: ['optics'],
+};
+
+/**
+ * When a user manually tweaks a slider/crop after running auto-optimize, prunes ONLY
+ * the touched sections from active auto chips & blend state (leaving manual Tone Curve
+ * untouched and preserving unrelated auto chips).
+ */
+export function pruneAutoMetaForDiff(
+  prevMeta: AutoHistoryMeta | undefined,
+  prevRecipe: EditRecipe,
+  nextRecipe: EditRecipe,
+): AutoHistoryMeta | undefined {
+  if (!prevMeta) return undefined;
+  if (isIdentityRecipe(nextRecipe)) return undefined;
+  const touched = diffChangedSections(prevRecipe, nextRecipe).filter((sec) => sec !== 'curve');
+  if (touched.length === 0) return prevMeta;
+  const touchedSet = new Set<EditSection>(touched);
+
+  const pruneKeys = (keys: AutoChipKey[]): AutoChipKey[] =>
+    keys.filter((key) => {
+      if (key === 'all') return false;
+      const secs = AUTO_KEY_SECTIONS[key];
+      return !secs.some((sec) => touchedSet.has(sec));
+    });
+
+  const nextActive = pruneKeys(prevMeta.activeKeys);
+  const nextPaused = prevMeta.pausedKeys ? pruneKeys(prevMeta.pausedKeys) : undefined;
+  const nextBlend = prevMeta.blend
+    ? (() => {
+        const remaining = prevMeta.blend.appliedSections.filter((sec) => !touchedSet.has(sec));
+        return remaining.length > 0 ? { ...prevMeta.blend, appliedSections: remaining } : null;
+      })()
+    : null;
+  const nextPre: Partial<Record<AutoChipKey, EditRecipe>> = {};
+  for (const key of nextActive) {
+    if (prevMeta.preSnapshots[key]) nextPre[key] = prevMeta.preSnapshots[key];
+  }
+  if (nextPaused) {
+    for (const key of nextPaused) {
+      if (prevMeta.preSnapshots[key]) nextPre[key] = prevMeta.preSnapshots[key];
+    }
+  }
+  if (nextActive.length === 0 && !nextBlend) return undefined;
+  return {
+    ...prevMeta,
+    activeKeys: nextActive,
+    ...(nextPaused && nextPaused.length > 0 ? { pausedKeys: nextPaused } : { pausedKeys: undefined }),
+    blend: nextBlend,
+    preSnapshots: nextPre,
+  };
 }
 
 /**

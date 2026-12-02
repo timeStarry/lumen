@@ -1,7 +1,7 @@
-import { For, Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, on, type JSX } from 'solid-js';
 import { execute } from '../api';
 import Icon from '../Icon';
-import { errorMessage, type Asset, type Crop, type PairVariant } from '../model';
+import { describePairBadge, errorMessage, type Asset, type Crop, type PairVariant } from '../model';
 import {
   Badge,
   Button,
@@ -29,9 +29,12 @@ import {
   isIdentityRecipe,
   normalizeRecipe,
   type AspectPresetKey,
+  type AutoChipKey,
   type AutoEditResult,
+  type AutoHistoryMeta,
   type AutoStyle,
   type CurveEdit,
+  type EditHistoryEntry,
   type EditRecipe,
   type EditSection,
   type OpticalAnalysisSummary,
@@ -122,17 +125,24 @@ export default function EditPanel(props: {
   canUndo?: boolean;
   canRedo?: boolean;
   sessionDirty?: boolean;
+  historyEntry?: EditHistoryEntry;
   autoTriggerSeq?: number;
   variants?: PairVariant[];
   onSwitchVariant?: (variantId: string) => void;
   onChangeRecipe: (
     next: EditRecipe,
-    opts?: { commit?: boolean; label?: string; detail?: string },
+    opts?: {
+      commit?: boolean;
+      label?: string;
+      detail?: string;
+      autoMeta?: AutoHistoryMeta | null;
+    },
   ) => void;
   onUndo?: () => void;
   onRedo?: () => void;
   onDiscardSession?: () => void;
   onSaveWork?: () => void;
+  onSuperRes?: () => void;
   onEnsureSaved?: () => Promise<void>;
   onFinish?: () => void;
   onToggleCrop: () => void;
@@ -157,38 +167,49 @@ export default function EditPanel(props: {
   const [opticsOpen, setOpticsOpen] = createSignal(false);
   const [variantMenuOpen, setVariantMenuOpen] = createSignal(false);
 
-  // Milestone 2 / Phase 4: Intelligent auto-editing state with reversible per-module toggle feedback
+  // Milestone 2 / Phase 4: Intelligent auto-editing state projected from EditHistoryEntry.autoMeta
+  // so auto-saves NEVER reset chip state, and Undo/Redo/History jumps restore exact active state.
   const [autoBusy, setAutoBusy] = createSignal(false);
-  const [autoStyle, setAutoStyle] = createSignal<AutoStyle>('natural');
-  const [autoStrength, setAutoStrength] = createSignal(80);
-  const [activeAutoKeys, setActiveAutoKeys] = createSignal<Set<string>>(new Set());
-  const autoPreSnapshots = new Map<string, EditRecipe>();
-  const [autoBlendState, setAutoBlendState] = createSignal<{
-    assetId: string;
-    actions: string[];
-    chipKey: AutoChipKey;
-    appliedSections: EditSection[];
-    base: EditRecipe;
-    target100: EditRecipe;
-  } | null>(null);
+  const [autoStylePref, setAutoStylePref] = createSignal<AutoStyle>('natural');
+  const [autoStrengthPref, setAutoStrengthPref] = createSignal(80);
   const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
 
-  // Allow keyboard shortcut Ctrl+U from Viewer to trigger One-Click Auto Optimize.
-  // Initialize to the current prop value so remounting EditPanel on another photo
-  // never re-fires an earlier Ctrl+U trigger.
-  let lastAutoSeq = props.autoTriggerSeq ?? 0;
-  createEffect(() => {
-    const seq = props.autoTriggerSeq ?? 0;
-    if (seq > lastAutoSeq) {
-      lastAutoSeq = seq;
-      void runAutoActions(['all'], { chipKey: 'all' });
-    }
+  const currentAutoMeta = createMemo<AutoHistoryMeta | null>(
+    () => props.historyEntry?.autoMeta ?? null,
+  );
+  const activeAutoKeys = createMemo<Set<AutoChipKey>>(
+    () => new Set<AutoChipKey>(currentAutoMeta()?.activeKeys ?? []),
+  );
+  const autoBlendState = createMemo(() => {
+    const blend = currentAutoMeta()?.blend ?? null;
+    return blend && blend.assetId === props.asset.id ? blend : null;
   });
+  const autoStyle = createMemo<AutoStyle>(() => currentAutoMeta()?.style ?? autoStylePref());
+  const autoStrength = createMemo<number>(() => currentAutoMeta()?.strength ?? autoStrengthPref());
+
+  // Allow keyboard shortcut Ctrl+U from Viewer to trigger One-Click Auto Optimize.
+  // Memoize primitive seq + defer so remounting EditPanel never re-fires an earlier Ctrl+U
+  // and runAutoActions never accidentally subscribes to signals inside the effect.
+  const autoTriggerSeq = createMemo(() => props.autoTriggerSeq ?? 0);
+  createEffect(
+    on(
+      autoTriggerSeq,
+      (seq) => {
+        if (seq > 0) {
+          void runAutoActions(['all'], { chipKey: 'all' });
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   // Auto-expand Crop & Straighten section whenever crop mode becomes active (via R or toggle).
-  createEffect(() => {
-    if (props.cropActive) setCropOpen(true);
-  });
+  const cropActiveMemo = createMemo(() => props.cropActive);
+  createEffect(
+    on(cropActiveMemo, (active) => {
+      if (active) setCropOpen(true);
+    }),
+  );
 
   const imageAspect = createMemo(() => {
     const w = props.asset.width || 3;
@@ -207,6 +228,7 @@ export default function EditPanel(props: {
     return max;
   });
 
+  const pairInfo = createMemo(() => describePairBadge(props.asset));
   const variantOptions = createMemo(() =>
     (props.variants ?? []).map((v) => ({
       value: v.id,
@@ -261,16 +283,14 @@ export default function EditPanel(props: {
     return o.enabled && (o.tca_enabled || Math.abs(o.distortion) > 0.5 || Math.abs(o.vignetting) > 0.5);
   });
 
-  createEffect(() => {
-    props.asset.id;
-    setAutoBlendState(null);
-    setActiveAutoKeys(new Set<string>());
-    autoPreSnapshots.clear();
-    setOpticalInfo(null);
-    setVariantMenuOpen(false);
-  });
-
-  type AutoChipKey = 'all' | 'level' | 'wb' | 'tone_color' | 'denoise' | 'optics';
+  // Memoize primitive asset.id so auto-save setAsset(updated) on the SAME photo NEVER triggers this effect.
+  const assetIdMemo = createMemo(() => props.asset.id);
+  createEffect(
+    on(assetIdMemo, () => {
+      setOpticalInfo(null);
+      setVariantMenuOpen(false);
+    }),
+  );
 
   function sectionsForAutoKey(key: AutoChipKey): EditSection[] {
     switch (key) {
@@ -320,35 +340,43 @@ export default function EditPanel(props: {
   }
 
   function revertAutoKey(key: AutoChipKey) {
-    const pre = autoPreSnapshots.get(key) ?? autoPreSnapshots.get('all');
-    const nextKeys = new Set(activeAutoKeys());
-    nextKeys.delete(key);
-    if (key === 'all') {
-      nextKeys.clear();
-      setAutoBlendState(null);
-      autoPreSnapshots.clear();
-    } else {
-      nextKeys.delete('all');
-      autoPreSnapshots.delete(key);
-      // Exclude reverted sections from active autoBlendState so dragging Auto Strength
-      // never resurrects a module the user explicitly toggled off.
+    const prevMeta = currentAutoMeta();
+    const pre = prevMeta?.preSnapshots[key] ?? prevMeta?.preSnapshots.all;
+    let nextMeta: AutoHistoryMeta | null = null;
+    if (key !== 'all' && prevMeta) {
+      const nextKeys = prevMeta.activeKeys.filter((k) => k !== key && k !== 'all');
+      const nextPaused = prevMeta.pausedKeys?.filter((k) => k !== key && k !== 'all');
       const removed = new Set(sectionsForAutoKey(key));
-      setAutoBlendState((prev) => {
-        if (!prev) return null;
-        const remaining = prev.appliedSections.filter((sec) => !removed.has(sec));
-        return remaining.length > 0 ? { ...prev, appliedSections: remaining } : null;
-      });
+      const nextBlend = prevMeta.blend
+        ? (() => {
+            const remaining = prevMeta.blend.appliedSections.filter((sec) => !removed.has(sec));
+            return remaining.length > 0 ? { ...prevMeta.blend, appliedSections: remaining } : null;
+          })()
+        : null;
+      const nextPre: Partial<Record<AutoChipKey, EditRecipe>> = { ...prevMeta.preSnapshots };
+      delete nextPre[key];
+      delete nextPre.all;
+      if (nextKeys.length > 0 || nextBlend) {
+        nextMeta = {
+          ...prevMeta,
+          activeKeys: nextKeys,
+          ...(nextPaused && nextPaused.length > 0 ? { pausedKeys: nextPaused } : { pausedKeys: undefined }),
+          blend: nextBlend,
+          preSnapshots: nextPre,
+        };
+      }
     }
-    setActiveAutoKeys(nextKeys);
-    if (pre) {
-      const reverted =
-        key === 'all' ? pre : applySections(props.recipe, pre, sectionsForAutoKey(key));
-      props.onChangeRecipe(reverted, {
-        commit: true,
-        label: `撤销自动${autoKeyLabel(key)}`,
-      });
-      props.onNotify?.(`已撤销自动${autoKeyLabel(key)}`);
-    }
+    const reverted = pre
+      ? key === 'all'
+        ? pre
+        : applySections(props.recipe, pre, sectionsForAutoKey(key))
+      : props.recipe;
+    props.onChangeRecipe(reverted, {
+      commit: true,
+      label: key === 'all' ? '撤销一键优化' : `撤销自动${autoKeyLabel(key)}`,
+      autoMeta: nextMeta,
+    });
+    props.onNotify?.(key === 'all' ? '已撤销一键优化' : `已撤销自动${autoKeyLabel(key)}`);
   }
 
   async function runAutoActions(
@@ -383,15 +411,13 @@ export default function EditPanel(props: {
 
     const style = opts?.style ?? autoStyle();
     const assetId = props.asset.id;
+    const prevMeta = currentAutoMeta();
     const existing = autoBlendState();
     const requestedSections = sectionsForAutoKey(chipKey);
     const baseRecipe =
       opts?.preserveExistingBase && existing && existing.assetId === assetId
         ? applySections(props.recipe, existing.base, requestedSections)
         : props.recipe;
-    if (!autoPreSnapshots.has(chipKey)) {
-      autoPreSnapshots.set(chipKey, baseRecipe);
-    }
     setAutoBusy(true);
     try {
       const res = await execute<AutoEditResult>('edit.auto', {
@@ -405,39 +431,42 @@ export default function EditPanel(props: {
       if (props.asset.id !== assetId) return;
       if (res.optical) setOpticalInfo(res.optical);
       if (res.applied_actions.length === 0) {
-        autoPreSnapshots.delete(chipKey);
         const firstReason = Object.values(res.skipped || {})[0];
         props.onNotify?.(firstReason || '当前画面已平衡，无需自动调整');
         return;
       }
       const effectiveStrength = autoStrength() === 0 ? 80 : autoStrength();
-      if (autoStrength() === 0) setAutoStrength(effectiveStrength);
+      setAutoStylePref(style);
+      setAutoStrengthPref(effectiveStrength);
+
       // Scope backend result strictly to applied sections so manual edits in other sections
       // (such as Tone Curve, manual Crop, or Exposure) are NEVER clobbered by single-chip runs.
       const rawTarget100 = normalizeRecipe(res.recipe);
       const appliedSecs = sectionsForAppliedActions(res.applied_actions);
       const target100 =
         appliedSecs.length > 0 ? applySections(baseRecipe, rawTarget100, appliedSecs) : baseRecipe;
-      if (opts?.preserveExistingBase && existing && existing.assetId === assetId) {
-        const mergedSections = Array.from(new Set([...existing.appliedSections, ...appliedSecs]));
-        setAutoBlendState({
-          ...existing,
-          appliedSections: mergedSections,
-          target100: applySections(existing.target100, target100, appliedSecs),
-        });
-      } else {
-        setAutoBlendState({
-          assetId,
-          actions,
-          chipKey,
-          appliedSections: appliedSecs,
-          base: baseRecipe,
-          target100,
-        });
-      }
-      const nextKeys = new Set(activeAutoKeys());
-      nextKeys.add(chipKey);
+
+      const nextBlend =
+        opts?.preserveExistingBase && existing && existing.assetId === assetId
+          ? {
+              ...existing,
+              appliedSections: Array.from(new Set([...existing.appliedSections, ...appliedSecs])),
+              target100: applySections(existing.target100, target100, appliedSecs),
+            }
+          : {
+              assetId,
+              actions,
+              chipKey,
+              appliedSections: appliedSecs,
+              base: baseRecipe,
+              target100,
+            };
+
+      const nextKeysSet = new Set<AutoChipKey>(prevMeta?.activeKeys ?? []);
+      const nextPre: Partial<Record<AutoChipKey, EditRecipe>> = { ...(prevMeta?.preSnapshots ?? {}) };
       if (chipKey === 'all') {
+        nextKeysSet.add('all');
+        nextPre.all = baseRecipe;
         const subKeys: AutoChipKey[] = [];
         if (res.applied_actions.includes('level')) subKeys.push('level');
         if (res.applied_actions.includes('wb')) subKeys.push('wb');
@@ -446,11 +475,24 @@ export default function EditPanel(props: {
         if (res.applied_actions.includes('denoise')) subKeys.push('denoise');
         if (res.applied_actions.includes('optics')) subKeys.push('optics');
         for (const sub of subKeys) {
-          nextKeys.add(sub);
-          autoPreSnapshots.set(sub, baseRecipe);
+          nextKeysSet.add(sub);
+          nextPre[sub] = baseRecipe;
+        }
+      } else {
+        nextKeysSet.add(chipKey);
+        if (!nextPre[chipKey]) {
+          nextPre[chipKey] = baseRecipe;
         }
       }
-      setActiveAutoKeys(nextKeys);
+
+      const nextAutoMeta: AutoHistoryMeta = {
+        activeKeys: Array.from(nextKeysSet),
+        strength: effectiveStrength,
+        style,
+        blend: nextBlend,
+        preSnapshots: nextPre,
+      };
+
       const styleLabel = AUTO_STYLE_OPTIONS.find((s) => s.value === style)?.label ?? style;
       const fullBlended = blendRecipes(baseRecipe, target100, effectiveStrength / 100, imageAspect());
       const blended =
@@ -459,6 +501,7 @@ export default function EditPanel(props: {
         commit: true,
         label: chipKey === 'all' ? `一键优化（${styleLabel}）` : `自动${autoKeyLabel(chipKey)}`,
         detail: `${Math.round(effectiveStrength)}%`,
+        autoMeta: nextAutoMeta,
       });
       if (res.applied_actions.includes('denoise')) setDetailOpen(true);
       if (res.applied_actions.includes('optics')) setOpticsOpen(true);
@@ -475,7 +518,6 @@ export default function EditPanel(props: {
         actions.length === 1 && res.skipped?.[actions[0]] ? `（${res.skipped[actions[0]]}）` : '';
       props.onNotify?.(`已完成自动${doneLabels}${skipNote}`);
     } catch (err) {
-      autoPreSnapshots.delete(chipKey);
       const detail = errorMessage(err);
       (props.onError ?? props.onNotify)?.(
         detail ? `自动分析失败：${detail}` : '自动分析未完成，请稍后重试',
@@ -486,12 +528,19 @@ export default function EditPanel(props: {
   }
 
   function handleAutoStrengthInput(nextStrength: number) {
-    setAutoStrength(nextStrength);
+    setAutoStrengthPref(nextStrength);
+    const prevMeta = currentAutoMeta();
     const state = autoBlendState();
-    if (state && state.assetId === props.asset.id && state.appliedSections.length > 0) {
-      if (nextStrength === 0 && activeAutoKeys().size > 0) {
-        setActiveAutoKeys(new Set<string>());
-      }
+    if (prevMeta && state && state.assetId === props.asset.id && state.appliedSections.length > 0) {
+      const paused = nextStrength === 0;
+      const rememberedKeys =
+        prevMeta.activeKeys.length > 0 ? prevMeta.activeKeys : prevMeta.pausedKeys ?? [];
+      const nextMeta: AutoHistoryMeta = {
+        ...prevMeta,
+        strength: nextStrength,
+        activeKeys: paused ? [] : rememberedKeys,
+        pausedKeys: paused ? rememberedKeys : undefined,
+      };
       const fullBlended = blendRecipes(
         state.base,
         state.target100,
@@ -501,13 +550,14 @@ export default function EditPanel(props: {
       const scoped = applySections(props.recipe, fullBlended, state.appliedSections);
       props.onChangeRecipe(scoped, {
         label: `自动强度（${autoKeyLabel(state.chipKey)}）`,
-        detail: `${Math.round(nextStrength)}%`,
+        detail: paused ? '0%（已暂停）' : `${Math.round(nextStrength)}%`,
+        autoMeta: nextMeta,
       });
     }
   }
 
   function handleAutoStyleChange(nextStyle: AutoStyle) {
-    setAutoStyle(nextStyle);
+    setAutoStylePref(nextStyle);
     const state = autoBlendState();
     const affectsStyle =
       state &&
@@ -589,36 +639,8 @@ export default function EditPanel(props: {
       detail: { ...props.recipe.detail },
     };
     mutator(next);
-    // Clear active auto highlights for manually overridden modules so users can re-trigger auto cleanly.
-    if (activeAutoKeys().size > 0) {
-      const nextKeys = new Set(activeAutoKeys());
-      if (JSON.stringify(next.geometry) !== JSON.stringify(props.recipe.geometry)) {
-        nextKeys.delete('level');
-        nextKeys.delete('all');
-      }
-      if (JSON.stringify(next.wb) !== JSON.stringify(props.recipe.wb)) {
-        nextKeys.delete('wb');
-        nextKeys.delete('all');
-      }
-      if (
-        JSON.stringify(next.tone) !== JSON.stringify(props.recipe.tone) ||
-        JSON.stringify(next.color) !== JSON.stringify(props.recipe.color)
-      ) {
-        nextKeys.delete('tone_color');
-        nextKeys.delete('all');
-      }
-      if (JSON.stringify(next.detail) !== JSON.stringify(props.recipe.detail)) {
-        nextKeys.delete('denoise');
-        nextKeys.delete('all');
-      }
-      if (JSON.stringify(next.optics) !== JSON.stringify(props.recipe.optics)) {
-        nextKeys.delete('optics');
-        nextKeys.delete('all');
-      }
-      if (nextKeys.size !== activeAutoKeys().size) {
-        setActiveAutoKeys(nextKeys);
-      }
-    }
+    // Viewer.handleRecipeChange automatically prunes active auto chips for manually touched sections
+    // while keeping Tone Curve and unrelated auto chips active.
     props.onChangeRecipe(next, { commit });
   }
 
@@ -683,10 +705,13 @@ export default function EditPanel(props: {
               class="edit-format-pill"
               aria-expanded={variantMenuOpen()}
               aria-label={`当前编辑 ${props.asset.extension.toUpperCase()}，点击切换配对源文件`}
-              title="点击切换配对的 RAW / JPG 源文件（各自独立保存无损配方）"
+              title={pairInfo().tooltip}
               onClick={() => setVariantMenuOpen((v) => !v)}
             >
-              <span>{props.asset.extension.toUpperCase()}</span>
+              <span class="edit-format-primary">{props.asset.extension.toUpperCase()}</span>
+              <span class="edit-format-partner">
+                +{pairInfo().currentIsRaw ? 'J' : pairInfo().rawExt}
+              </span>
               <Icon name="chevron-down" size={11} />
             </button>
           </Show>
@@ -936,7 +961,10 @@ export default function EditPanel(props: {
             </button>
           </div>
           <Show when={autoBlendState() && autoBlendState()!.assetId === props.asset.id}>
-            <div class="edit-auto-strength">
+            <div
+              class="edit-auto-strength"
+              classList={{ 'is-paused': autoStrength() === 0 }}
+            >
               <ParameterSlider
                 label={`自动强度（${autoKeyLabel(autoBlendState()!.chipKey)}）`}
                 value={autoStrength()}
@@ -944,7 +972,7 @@ export default function EditPanel(props: {
                 max={100}
                 step={1}
                 defaultValue={80}
-                format={(v) => `${Math.round(v)}%`}
+                format={(v) => (Math.round(v) === 0 ? '0%（已暂停）' : `${Math.round(v)}%`)}
                 onInput={handleAutoStrengthInput}
               />
             </div>
@@ -1372,6 +1400,22 @@ export default function EditPanel(props: {
               })
             }
           />
+          <Show when={props.onSuperRes}>
+            <div class="edit-super-res-row">
+              <button
+                type="button"
+                class="edit-super-res-trigger"
+                title="生成 2× / 4× 高分辨率独立副本，绝不修改原片"
+                onClick={() => props.onSuperRes?.()}
+              >
+                <span class="edit-super-res-label">
+                  <Icon name="sparkles" size={13} />
+                  <span>超分辨率放大…</span>
+                </span>
+                <Icon name="chevron-right" size={13} />
+              </button>
+            </div>
+          </Show>
         </EditAccordion>
 
         {/* Lens Optics */}
@@ -1463,12 +1507,7 @@ export default function EditPanel(props: {
             class="edit-reset-all-btn"
             disabled={!dirty()}
             title="将全部调色与几何参数归零至原始状态"
-            onClick={() => {
-              setActiveAutoKeys(new Set<string>());
-              autoPreSnapshots.clear();
-              setAutoBlendState(null);
-              props.onResetAll();
-            }}
+            onClick={() => props.onResetAll()}
           >
             全部复位
           </Button>
@@ -1480,12 +1519,7 @@ export default function EditPanel(props: {
             icon="arrow-back-up"
             disabled={!props.sessionDirty}
             title="还原至进入本次编辑前的状态"
-            onClick={() => {
-              setActiveAutoKeys(new Set<string>());
-              autoPreSnapshots.clear();
-              setAutoBlendState(null);
-              props.onDiscardSession?.();
-            }}
+            onClick={() => props.onDiscardSession?.()}
           >
             还原本次
           </Button>

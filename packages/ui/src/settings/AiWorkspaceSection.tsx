@@ -1,20 +1,26 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
 import {
+  chooseModelFile,
+  chooseRuntimeFile,
   chooseSkillExportPath,
+  execute,
   exportCliSkill,
   getCliStatus,
   installCliToPath,
   probeCli,
   uninstallCliFromPath,
+  type AiPacksSnapshot,
+  type AiPackView,
   type CliProbeResult,
   type CliStatus,
 } from '../api';
-import { errorMessage } from '../model';
+import { bytes, errorMessage } from '../model';
 import { Badge, Banner, Button, Group, IconButton, ListRow } from '../ui';
 import './AiWorkspaceSection.css';
 
 export default function AiWorkspaceSection() {
   const [cli, setCli] = createSignal<CliStatus | null>(null);
+  const [packs, setPacks] = createSignal<AiPacksSnapshot | null>(null);
   const [probe, setProbe] = createSignal<CliProbeResult | null>(null);
   const [busyKey, setBusyKey] = createSignal<string>('');
   const [notice, setNotice] = createSignal<{ tone: 'info' | 'ok' | 'err'; text: string } | null>(
@@ -40,10 +46,115 @@ export default function AiWorkspaceSection() {
 
   async function refreshAll() {
     try {
-      const cliRes = await getCliStatus();
+      const [cliRes, packsRes] = await Promise.all([
+        getCliStatus(),
+        execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true }).catch(
+          () => null,
+        ),
+      ]);
       setCli(cliRes);
+      if (packsRes) setPacks(packsRes);
     } catch (err) {
       setNotice({ tone: 'err', text: errorMessage(err) || '无法读取 CLI 状态' });
+    }
+  }
+
+  async function handleImportRuntime() {
+    if (busyKey()) return;
+    setBusyKey('rt-install');
+    setNotice(null);
+    try {
+      const chosen = await chooseRuntimeFile();
+      if (!chosen) return;
+      const res = await execute<{ snapshot: AiPacksSnapshot }>('ai.runtime.install', {
+        path: chosen,
+      });
+      setPacks(res.snapshot);
+      setNotice({
+        tone: 'ok',
+        text: `ONNX Runtime 已就绪（加速后端：${res.snapshot.runtime.provider || 'CPU'}）`,
+      });
+    } catch (err) {
+      setNotice({ tone: 'err', text: errorMessage(err) || '导入 ONNX Runtime 失败' });
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function handleRemoveRuntime() {
+    if (busyKey()) return;
+    setBusyKey('rt-remove');
+    setNotice(null);
+    try {
+      const res = await execute<{ snapshot: AiPacksSnapshot }>('ai.runtime.remove', {});
+      setPacks(res.snapshot);
+      setNotice({ tone: 'info', text: '已移除托管的 ONNX Runtime 运行库，超分将自动回退内置高精度引擎' });
+    } catch (err) {
+      setNotice({ tone: 'err', text: errorMessage(err) || '移除运行库失败' });
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function handleImportPack(pack: AiPackView) {
+    if (busyKey()) return;
+    setBusyKey(`install:${pack.id}`);
+    setNotice(null);
+    try {
+      const chosen = await chooseModelFile(pack.display_name);
+      if (!chosen) return;
+      const res = await execute<{ pack: AiPackView; snapshot: AiPacksSnapshot }>('ai.packs.install', {
+        id: pack.id,
+        path: chosen,
+        implemented_only: true,
+      });
+      setPacks(res.snapshot);
+      setNotice({
+        tone: 'ok',
+        text: `已导入「${pack.display_name}」（SHA-256 已记录）`,
+      });
+    } catch (err) {
+      setNotice({ tone: 'err', text: errorMessage(err) || '导入模型失败' });
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function handleVerifyPacks() {
+    if (busyKey()) return;
+    setBusyKey('packs-verify');
+    setNotice(null);
+    try {
+      const snap = await execute<AiPacksSnapshot>('ai.packs.verify', { implemented_only: true });
+      setPacks(snap);
+      const corrupted = snap.packs.filter((p) => p.status === 'corrupted');
+      setNotice(
+        corrupted.length
+          ? { tone: 'err', text: `${corrupted.length} 个超分模型校验异常，请重新导入` }
+          : { tone: 'ok', text: '已安装超分模型 SHA-256 完整性校验通过' },
+      );
+    } catch (err) {
+      setNotice({ tone: 'err', text: errorMessage(err) || '校验失败' });
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function handleRemovePack(pack: AiPackView) {
+    if (busyKey()) return;
+    setBusyKey(`remove:${pack.id}`);
+    setNotice(null);
+    try {
+      const res = await execute<{ snapshot: AiPacksSnapshot }>('ai.packs.remove', {
+        id: pack.id,
+        implemented_only: true,
+      });
+      setPacks(res.snapshot);
+      setNotice({ tone: 'info', text: `已移除「${pack.display_name}」` });
+    } catch (err) {
+      setNotice({ tone: 'err', text: errorMessage(err) || '移除模型失败' });
+    } finally {
+      setBusyKey('');
     }
   }
 
@@ -228,7 +339,7 @@ export default function AiWorkspaceSection() {
       <Group title="内置光学与智能引擎">
         <ListRow
           title="纯本地白盒计算引擎"
-          description="所有自动调平（LSD 直线检测）、白平衡（FFCC）、光影色彩（OKLab 感知均衡）、小波降噪与镜头库校正均由内置纯 Rust 引擎在本地离线完成，直接输出可微调的标准滑块参数，绝不上传原片或污染照片目录。"
+          description="所有自动调平（LSD 直线检测）、白平衡（FFCC）、光影色彩（OKLab 感知均衡）、小波降噪、镜头库校正与内置高精度放大均由纯 Rust 引擎在本地离线完成，绝不上传原片或污染照片目录。"
           control={
             <div class="ai-status-cluster">
               <Badge tone="pick">内置纯 Rust 引擎</Badge>
@@ -236,6 +347,156 @@ export default function AiWorkspaceSection() {
             </div>
           }
         />
+      </Group>
+
+      <Group title="本地 AI 超分辨率模型（可选）" meta="按需导入 · 主程序零膨胀">
+        <ListRow
+          title="ONNX Runtime 运行时"
+          description={
+            packs()?.runtime.runtime_available ? (
+              <span class="ai-pack-path">
+                {packs()!.runtime.runtime_path}
+                {packs()!.runtime.runtime_version ? ` · v${packs()!.runtime.runtime_version}` : ''}
+                {packs()!.runtime.provider ? ` · ${packs()!.runtime.provider}` : ''}
+              </span>
+            ) : (
+              '可选加速运行库（onnxruntime.dll / .dylib / .so）。未安装时超分辨率功能自动回退至内置高精度放大（Lanczos3 + 边缘细节重构）。'
+            )
+          }
+          control={
+            <div class="ai-status-cluster">
+              <Badge tone={packs()?.runtime.runtime_available ? 'pick' : 'neutral'}>
+                {packs()?.runtime.runtime_available
+                  ? `运行时就绪 · ${packs()?.runtime.provider || 'CPU'}`
+                  : '未检测到'}
+              </Badge>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="upload"
+                disabled={Boolean(busyKey())}
+                busy={busyKey() === 'rt-install'}
+                onClick={() => void handleImportRuntime()}
+              >
+                导入运行库…
+              </Button>
+              <Show when={packs()?.runtime.runtime_available}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  class="ai-pack-remove-btn"
+                  disabled={Boolean(busyKey())}
+                  busy={busyKey() === 'rt-remove'}
+                  onClick={() => void handleRemoveRuntime()}
+                >
+                  移除
+                </Button>
+              </Show>
+            </div>
+          }
+        />
+
+        <For each={packs()?.packs ?? []}>
+          {(pack) => {
+            const aiActive = () =>
+              pack.status === 'installed' && Boolean(packs()?.runtime.runtime_available);
+            const badgeTone = () =>
+              pack.status === 'corrupted'
+                ? 'reject'
+                : aiActive()
+                  ? 'pick'
+                  : pack.status === 'installed'
+                    ? 'warn'
+                    : 'neutral';
+            const badgeText = () =>
+              pack.status === 'corrupted'
+                ? '校验异常'
+                : aiActive()
+                  ? 'AI 已就绪'
+                  : pack.status === 'installed'
+                    ? '缺运行时'
+                    : '未安装';
+            return (
+              <ListRow
+                title={pack.display_name}
+                description={
+                  <>
+                    <span>{pack.description}</span>
+                    <Show
+                      when={pack.status === 'corrupted' && pack.issue}
+                      fallback={
+                        <Show
+                          when={pack.status === 'installed'}
+                          fallback={
+                            <div class="ai-pack-meta">
+                              <span>预计体积 ~{bytes(pack.estimated_bytes)}</span>
+                              <span>·</span>
+                              <span>目标文件名 {pack.filename}</span>
+                            </div>
+                          }
+                        >
+                          <div class="ai-pack-meta">
+                            <span>{bytes(pack.installed_bytes || pack.estimated_bytes)}</span>
+                            <Show when={pack.sha256}>
+                              <span>·</span>
+                              <span class="ai-pack-path">SHA-256 {pack.sha256!.slice(0, 10)}…</span>
+                            </Show>
+                          </div>
+                        </Show>
+                      }
+                    >
+                      <div class="ai-pack-issue">{pack.issue}</div>
+                    </Show>
+                  </>
+                }
+                control={
+                  <div class="ai-status-cluster">
+                    <Badge tone={badgeTone()}>{badgeText()}</Badge>
+                    <Show
+                      when={pack.status === 'installed'}
+                      fallback={
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon="upload"
+                          disabled={Boolean(busyKey())}
+                          busy={busyKey() === `install:${pack.id}`}
+                          onClick={() => void handleImportPack(pack)}
+                        >
+                          导入 .onnx…
+                        </Button>
+                      }
+                    >
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={Boolean(busyKey())}
+                        busy={busyKey() === 'packs-verify'}
+                        onClick={() => void handleVerifyPacks()}
+                      >
+                        校验
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        class="ai-pack-remove-btn"
+                        disabled={Boolean(busyKey())}
+                        busy={busyKey() === `remove:${pack.id}`}
+                        onClick={() => void handleRemovePack(pack)}
+                      >
+                        移除
+                      </Button>
+                    </Show>
+                  </div>
+                }
+              />
+            );
+          }}
+        </For>
+
+        <div class="ai-pack-footnote">
+          所有导入的模型与运行库仅保存在 Lumen 受管数据目录，完全离线运行，绝不修改或污染用户照片目录。
+        </div>
       </Group>
     </div>
   );

@@ -63,6 +63,64 @@ import type { EditRecipe } from './edit/recipe';
 
 export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind' | 'has_edits'>;
 
+export interface PairBadgeInfo {
+  isPair: boolean;
+  rawExt: string;
+  jpgExt: string;
+  rawEdited: boolean;
+  jpgEdited: boolean;
+  anyEdited: boolean;
+  currentIsRaw: boolean;
+  tooltip: string;
+}
+
+/**
+ * Computes consistent RAW+JPEG pair badge presentation across Gallery, Filmstrip, Viewer, and Inspector.
+ * Always keeps pair identity stable (never flips from JPG to NEF) while highlighting whichever side has edits.
+ */
+export function describePairBadge(asset: Pick<Asset, 'id' | 'extension' | 'kind' | 'has_edits' | 'crop' | 'variants'>): PairBadgeInfo {
+  const variants = asset.variants;
+  if (!Array.isArray(variants) || variants.length !== 2) {
+    const edited = Boolean(asset.has_edits || asset.crop);
+    return {
+      isPair: false,
+      rawExt: asset.kind === 'raw' ? asset.extension.toUpperCase() : '',
+      jpgExt: asset.kind !== 'raw' ? asset.extension.toUpperCase() : '',
+      rawEdited: asset.kind === 'raw' && edited,
+      jpgEdited: asset.kind !== 'raw' && edited,
+      anyEdited: edited,
+      currentIsRaw: asset.kind === 'raw',
+      tooltip: asset.extension.toUpperCase(),
+    };
+  }
+  const rawSide = variants.find((v) => v.kind === 'raw') ?? variants[0]!;
+  const jpgSide = variants.find((v) => v.kind !== 'raw') ?? variants[1]!;
+  const rawExt = rawSide.extension.toUpperCase();
+  const jpgExt = jpgSide.extension.toUpperCase();
+  const selfEdited = Boolean(asset.has_edits || asset.crop);
+  const rawEdited = asset.id === rawSide.id ? selfEdited : Boolean(rawSide.has_edits);
+  const jpgEdited = asset.id === jpgSide.id ? selfEdited : Boolean(jpgSide.has_edits);
+  const anyEdited = rawEdited || jpgEdited;
+  const tooltip =
+    rawEdited && jpgEdited
+      ? `RAW + JPEG 配对（${rawExt} 与 ${jpgExt} 均已编辑）`
+      : rawEdited
+        ? `RAW + JPEG 配对（已编辑 ${rawExt}）`
+        : jpgEdited
+          ? `RAW + JPEG 配对（已编辑 ${jpgExt}）`
+          : `RAW + JPEG 配对（未编辑 · 默认优先编辑 ${rawExt}）`;
+  return {
+    isPair: true,
+    rawExt,
+    jpgExt,
+    rawEdited,
+    jpgEdited,
+    anyEdited,
+    currentIsRaw: asset.kind === 'raw',
+    tooltip,
+  };
+}
+
 export interface Asset {
   id: string;
   library_id: string;
