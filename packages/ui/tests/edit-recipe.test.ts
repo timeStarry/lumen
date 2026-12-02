@@ -20,7 +20,12 @@ import {
   DEFAULT_EDIT_SAVE_PREFS,
   resolveSaveDestination,
 } from '../src/edit-preferences';
-import { computeWbLinearGains } from '../src/edit/webgl-engine';
+import {
+  computeHistogramFromRgba,
+  computeHistogramSurfaceSize,
+  computeWbLinearGains,
+  histogramRenderParams,
+} from '../src/edit/webgl-engine';
 
 describe('EditRecipe helpers', () => {
   it('collapses default identity recipe to null for sparse catalog storage', () => {
@@ -264,5 +269,44 @@ describe('EditRecipe helpers', () => {
     expect(pairRawEdited.rawEdited).toBe(true);
     expect(pairRawEdited.jpgEdited).toBe(false);
     expect(pairRawEdited.tooltip).toContain('已编辑 NEF');
+  });
+
+  it('computes live histogram parameters and surface size independently of viewport zoom and compare overlays', () => {
+    const rec = normalizeRecipe({
+      tone: { exposure: 0.4, contrast: 10, highlights: 0, shadows: 0, whites: 0, blacks: 0 },
+      geometry: {
+        crop: { x: 0.1, y: 0.2, width: 0.5, height: 0.5 },
+        angle: 0,
+        rotate_90: 90,
+        flip_h: false,
+        flip_v: false,
+      },
+    });
+    const params = histogramRenderParams(rec);
+    expect(params.cropPreviewMode).toBe(false);
+    expect(params.showOriginal).toBe(false);
+    expect(params.splitPosition).toBeNull();
+    expect(params.clippingWarning).toBe(false);
+    expect(params.thresholdMode).toBe('none');
+
+    // 3:2 landscape rotated 90deg -> 2:3 portrait, fixed 256px longest edge regardless of zoom
+    const size = computeHistogramSurfaceSize(6000, 4000, rec, 256);
+    expect(size.height).toBe(256);
+    expect(size.width).toBe(171);
+
+    // Out-of-bounds pixels (alpha == 0) must be ignored in bin counts and clipping detection
+    const rgba = new Uint8Array([
+      255, 255, 255, 0, // ignored out-of-bounds
+      100, 150, 200, 255, // counted midtone
+      100, 150, 200, 255, // counted midtone
+    ]);
+    const hist = computeHistogramFromRgba(rgba);
+    expect(hist).not.toBeNull();
+    expect(hist!.red[255]).toBe(0);
+    expect(hist!.red[100]).toBe(2);
+    expect(hist!.green[150]).toBe(2);
+    expect(hist!.blue[200]).toBe(2);
+    expect(hist!.highlightClipped).toBe(false);
+    expect(hist!.shadowClipped).toBe(false);
   });
 });

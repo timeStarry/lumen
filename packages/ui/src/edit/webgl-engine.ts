@@ -182,7 +182,9 @@ vec3 sampleLinear(vec2 uv) {
 void main() {
   vec2 suv = mapToSourceUv(vUv);
   if (suv.x < -0.001 || suv.x > 1.001 || suv.y < -0.001 || suv.y > 1.001) {
-    fragColor = vec4(0.106, 0.106, 0.106, 1.0);
+    // Main canvas uses alpha: false so screen output stays opaque #1b1b1b,
+    // while offscreen RGBA8 histogram FBO can cleanly skip out-of-bounds pixels (a == 0).
+    fragColor = vec4(0.106, 0.106, 0.106, 0.0);
     return;
   }
   suv = clamp(suv, vec2(0.0), vec2(1.0));
@@ -370,12 +372,83 @@ export function computeWbLinearGains(recipe: EditRecipe): [number, number, numbe
   return [r / norm, g / norm, b / norm];
 }
 
+export function histogramRenderParams(recipe: EditRecipe): RenderParams {
+  return {
+    recipe,
+    cropPreviewMode: false,
+    showOriginal: false,
+    splitPosition: null,
+    splitAxis: 'vertical',
+    splitSwap: false,
+    clippingWarning: false,
+    thresholdMode: 'none',
+  };
+}
+
+export function computeHistogramSurfaceSize(
+  texWidth: number,
+  texHeight: number,
+  recipe: EditRecipe,
+  maxEdge = 256,
+): { width: number; height: number } {
+  const rot = recipe.geometry.rotate_90;
+  const swapped = rot === 90 || rot === 270;
+  const baseW = Math.max(1, swapped ? texHeight : texWidth);
+  const baseH = Math.max(1, swapped ? texWidth : texHeight);
+  const crop = recipe.geometry.crop;
+  const effW = Math.max(1, baseW * (crop ? Math.max(0.01, crop.width) : 1));
+  const effH = Math.max(1, baseH * (crop ? Math.max(0.01, crop.height) : 1));
+  const scale = maxEdge / Math.max(effW, effH);
+  return {
+    width: Math.max(16, Math.round(effW * scale)),
+    height: Math.max(16, Math.round(effH * scale)),
+  };
+}
+
+export function computeHistogramFromRgba(data: ArrayLike<number>): LiveHistogram | null {
+  const red = new Array<number>(256).fill(0);
+  const green = new Array<number>(256).fill(0);
+  const blue = new Array<number>(256).fill(0);
+  const luma = new Array<number>(256).fill(0);
+  let shadowClip = 0;
+  let highlightClip = 0;
+  let total = 0;
+  for (let i = 0; i + 3 < data.length; i += 4) {
+    if (data[i + 3] === 0) continue;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    red[r]++;
+    green[g]++;
+    blue[b]++;
+    const y = Math.min(255, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b));
+    luma[y]++;
+    if (r <= 2 && g <= 2 && b <= 2) shadowClip++;
+    if (r >= 253 || g >= 253 || b >= 253) highlightClip++;
+    total++;
+  }
+  if (total === 0) return null;
+  return {
+    red,
+    green,
+    blue,
+    luma,
+    shadowClipped: shadowClip / total > 0.005,
+    highlightClipped: highlightClip / total > 0.005,
+  };
+}
+
 export class EditWebglEngine {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
   private curveTexture: WebGLTexture | null = null;
+  private histFbo: WebGLFramebuffer | null = null;
+  private histTex: WebGLTexture | null = null;
+  private histFboW = 0;
+  private histFboH = 0;
+  private histPixels: Uint8Array | null = null;
   private lastCurveKey = '';
   private curveFloatSupported: boolean | null = null;
   private vao: WebGLVertexArrayObject | null = null;
@@ -396,13 +469,17 @@ export class EditWebglEngine {
     this.sampleCanvas = document.createElement('canvas');
     this.sampleCtx = this.sampleCanvas.getContext('2d', { willReadFrequently: true });
     this.histCanvas = document.createElement('canvas');
-    this.histCanvas.width = 160;
-    this.histCanvas.height = 120;
+    this.histCanvas.width = 256;
+    this.histCanvas.height = 170;
     this.histCtx = this.histCanvas.getContext('2d', { willReadFrequently: true });
     this.onContextLostHandler = (e: Event) => {
       e.preventDefault();
       this.texture = null;
       this.curveTexture = null;
+      this.histFbo = null;
+      this.histTex = null;
+      this.histFboW = 0;
+      this.histFboH = 0;
       this.vao = null;
       this.program = null;
       this.lastCurveKey = '';
@@ -517,9 +594,10 @@ export class EditWebglEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.generateMipmap(gl.TEXTURE_2D);
   }
 
   /** Maps displayed normalized coordinates through geometry/optics inverse transform into source UV. */
@@ -657,11 +735,19 @@ export class EditWebglEngine {
       return;
     }
 
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.drawWebgl(params, gl.drawingBufferWidth, gl.drawingBufferHeight);
+  }
+
+  private drawWebgl(params: RenderParams, viewportW: number, viewportH: number): void {
+    const gl = this.gl;
+    if (!gl || !this.program || !this.texture) return;
+
     const r = params.recipe;
     const crop: Crop = r.geometry.crop ?? { x: 0, y: 0, width: 1, height: 1 };
     const wb = computeWbLinearGains(r);
 
-    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.viewport(0, 0, viewportW, viewportH);
     gl.useProgram(this.program);
     gl.bindVertexArray(this.vao);
     gl.activeTexture(gl.TEXTURE0);
@@ -754,11 +840,13 @@ export class EditWebglEngine {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  private renderCanvas2dFallback(params: RenderParams): void {
-    const ctx = this.canvas.getContext('2d');
-    if (!ctx || !this.sourceImage) return;
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+  private renderCanvas2dToContext(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    params: RenderParams,
+  ): void {
+    if (!this.sourceImage) return;
     ctx.save();
     ctx.clearRect(0, 0, w, h);
     if (!params.showOriginal) {
@@ -770,50 +858,119 @@ export class EditWebglEngine {
       ctx.translate(w / 2, h / 2);
       ctx.rotate(((r.geometry.rotate_90 + r.geometry.angle) * Math.PI) / 180);
       ctx.scale(r.geometry.flip_h ? -1 : 1, r.geometry.flip_v ? -1 : 1);
-      ctx.drawImage(this.sourceImage, -w / 2, -h / 2, w, h);
+      const crop = !params.cropPreviewMode ? r.geometry.crop : null;
+      if (crop && (crop.width < 0.999 || crop.height < 0.999)) {
+        const sw = this.sourceImage.naturalWidth || this.sourceImage.width;
+        const sh = this.sourceImage.naturalHeight || this.sourceImage.height;
+        ctx.drawImage(
+          this.sourceImage,
+          crop.x * sw,
+          crop.y * sh,
+          crop.width * sw,
+          crop.height * sh,
+          -w / 2,
+          -h / 2,
+          w,
+          h,
+        );
+      } else {
+        ctx.drawImage(this.sourceImage, -w / 2, -h / 2, w, h);
+      }
     } else {
       ctx.drawImage(this.sourceImage, 0, 0, w, h);
     }
     ctx.restore();
   }
 
-  /** Computes a fast downsampled 256-bin live histogram from the rendered canvas. */
-  public computeLiveHistogram(): LiveHistogram | null {
-    if (!this.histCtx || !this.sourceImage || this.canvas.width === 0 || this.canvas.height === 0) {
+  private renderCanvas2dFallback(params: RenderParams): void {
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx || !this.sourceImage) return;
+    this.renderCanvas2dToContext(ctx, this.canvas.width, this.canvas.height, params);
+  }
+
+  private ensureHistogramFbo(gl: WebGL2RenderingContext, width: number, height: number): boolean {
+    if (this.histFbo && this.histTex && this.histFboW === width && this.histFboH === height) {
+      return true;
+    }
+    if (!this.histFbo) {
+      this.histFbo = gl.createFramebuffer();
+    }
+    if (!this.histTex) {
+      this.histTex = gl.createTexture();
+    }
+    if (!this.histFbo || !this.histTex) return false;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.histTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.histFbo);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      this.histTex,
+      0,
+    );
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      return false;
+    }
+    this.histFboW = width;
+    this.histFboH = height;
+    this.histPixels = new Uint8Array(width * height * 4);
+    return true;
+  }
+
+  /**
+   * Computes a 256-bin live histogram from a fixed-resolution offscreen render of the developed
+   * full-frame (cropped) image. Completely decoupled from display zoom, split compare, showBefore,
+   * clipping zebra overlay, threshold masks, and crop preview mode.
+   */
+  public computeLiveHistogram(recipeOverride?: EditRecipe): LiveHistogram | null {
+    const recipe = recipeOverride ?? this.lastRenderArgs?.params.recipe;
+    if (!this.sourceImage || !recipe) {
       return null;
     }
-    const hw = this.histCanvas.width;
-    const hh = this.histCanvas.height;
-    try {
-      this.histCtx.drawImage(this.canvas, 0, 0, hw, hh);
-      const data = this.histCtx.getImageData(0, 0, hw, hh).data;
-      const red = new Array<number>(256).fill(0);
-      const green = new Array<number>(256).fill(0);
-      const blue = new Array<number>(256).fill(0);
-      const luma = new Array<number>(256).fill(0);
-      let shadowClip = 0;
-      let highlightClip = 0;
-      const total = hw * hh;
-      for (let i = 0; i < data.length; i += 4) {
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-        red[r]++;
-        green[g]++;
-        blue[b]++;
-        const y = Math.min(255, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b));
-        luma[y]++;
-        if (r <= 2 && g <= 2 && b <= 2) shadowClip++;
-        if (r >= 253 || g >= 253 || b >= 253) highlightClip++;
+    const { width: hw, height: hh } = computeHistogramSurfaceSize(
+      this.texWidth,
+      this.texHeight,
+      recipe,
+    );
+    const histParams = histogramRenderParams(recipe);
+    const gl = this.gl;
+
+    if (gl && this.program && this.texture && !gl.isContextLost()) {
+      try {
+        if (this.ensureHistogramFbo(gl, hw, hh) && this.histFbo && this.histPixels) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.histFbo);
+          try {
+            this.drawWebgl(histParams, hw, hh);
+            gl.readPixels(0, 0, hw, hh, gl.RGBA, gl.UNSIGNED_BYTE, this.histPixels);
+          } finally {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          }
+          return computeHistogramFromRgba(this.histPixels);
+        }
+      } catch {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       }
-      return {
-        red,
-        green,
-        blue,
-        luma,
-        shadowClipped: shadowClip / total > 0.005,
-        highlightClipped: highlightClip / total > 0.005,
-      };
+    }
+
+    // Fallback when WebGL2 is unavailable: render directly from source image to offscreen 2D canvas.
+    if (!this.histCtx) return null;
+    try {
+      if (this.histCanvas.width !== hw || this.histCanvas.height !== hh) {
+        this.histCanvas.width = hw;
+        this.histCanvas.height = hh;
+      }
+      this.renderCanvas2dToContext(this.histCtx, hw, hh, histParams);
+      const data = this.histCtx.getImageData(0, 0, hw, hh).data;
+      return computeHistogramFromRgba(data);
     } catch {
       return null;
     }
@@ -826,11 +983,18 @@ export class EditWebglEngine {
     if (gl && !gl.isContextLost()) {
       if (this.texture) gl.deleteTexture(this.texture);
       if (this.curveTexture) gl.deleteTexture(this.curveTexture);
+      if (this.histFbo) gl.deleteFramebuffer(this.histFbo);
+      if (this.histTex) gl.deleteTexture(this.histTex);
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
     }
     this.texture = null;
     this.curveTexture = null;
+    this.histFbo = null;
+    this.histTex = null;
+    this.histFboW = 0;
+    this.histFboH = 0;
+    this.histPixels = null;
     this.lastCurveKey = '';
     this.vao = null;
     this.program = null;

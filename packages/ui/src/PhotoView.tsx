@@ -969,14 +969,23 @@ export default function PhotoView(props: {
       dim.width,
       dim.height,
     );
-    if (props.onLiveHistogram) {
-      clearTimeout(histTimer);
-      histTimer = setTimeout(() => {
-        if (!disposed && engine) {
-          props.onLiveHistogram?.(engine.computeLiveHistogram());
-        }
-      }, 60);
-    }
+  });
+
+  // Compute the live histogram from the offscreen display-agnostic FBO.
+  // Intentionally decoupled from viewport zoom, pan, window size, split compare, showBefore (`\`),
+  // clipping overlay (`J`), threshold masks (`Alt`), and crop preview mode.
+  createEffect(() => {
+    engineRev();
+    const active = useWebglCanvas();
+    const recipe = props.editRecipe ?? defaultRecipe();
+    const onHist = props.onLiveHistogram;
+    clearTimeout(histTimer);
+    if (!active || !engine || !onHist) return;
+    histTimer = setTimeout(() => {
+      if (!disposed && engine) {
+        onHist(engine.computeLiveHistogram(recipe));
+      }
+    }, 60);
   });
   function clampPan(nextPan: { x: number; y: number }, forZoom = zoom()) {
     const stageW = size().width;
