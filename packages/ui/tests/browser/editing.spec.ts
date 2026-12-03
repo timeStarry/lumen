@@ -273,8 +273,14 @@ test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe
 
   await page.goto('/#settings-ai');
   // Navigate to Settings workspace from sidebar
-  await page.getByRole('button', { name: '设置' }).click();
-  await page.getByRole('tab', { name: '智能与 AI' }).click();
+  await page
+    .getByRole('navigation', { name: '主导航' })
+    .getByRole('button', { name: '设置', exact: true })
+    .click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: '智能与 AI', exact: true })
+    .click();
 
   const section = page.getByTestId('settings-ai-section');
   await expect(section).toBeVisible();

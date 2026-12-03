@@ -2121,10 +2121,12 @@ export default function ManagementApp() {
       case 'open-settings': {
         const tabMap = {
           general: 'settings-appearance',
+          appearance: 'settings-appearance',
+          browsing: 'settings-browsing',
+          shortcuts: 'settings-shortcuts',
           edit: 'settings-edit',
           cache: 'settings-cache',
           ai: 'settings-ai',
-          shortcuts: 'settings-shortcuts',
           about: 'settings-about',
         } as const;
         history.replaceState(null, '', `#${tabMap[command.section]}`);

@@ -1496,20 +1496,20 @@ test('batch dock renders numberless star icons and never clips trash or clear bu
   }
 });
 
-test('settings sections switch with a segmented control and keep their content', async ({
+test('settings sections switch with sidebar navigation and keep their content', async ({
   page,
 }) => {
   await fixture(page);
   await nav(page, '设置').click();
-  const header = page.locator('.nl-page-header:visible');
-  await expect(header.getByRole('heading', { name: '设置' })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: '设置分区' })).toHaveCount(0);
-  await header.getByRole('tab', { name: '快捷键' }).click();
+  const settingsNav = page.getByRole('navigation', { name: '设置导航' });
+  await expect(page.locator('.settings-nav').getByRole('heading', { name: '设置' })).toBeVisible();
+  await expect(settingsNav).toBeVisible();
+  await settingsNav.getByRole('button', { name: '快捷键', exact: true }).click();
   await expect(page.getByRole('table', { name: '查看窗口' })).toContainText('显示或隐藏叠加信息');
   await expect(page.getByRole('table', { name: '查看窗口' })).toContainText('[ / ]');
   await expect(page.getByRole('table', { name: '选图模式' })).toContainText('显示或隐藏叠加信息');
   await expect(page.getByRole('table', { name: '选图模式' })).toContainText('[ / ]');
-  await header.getByRole('tab', { name: '外观与浏览' }).click();
+  await settingsNav.getByRole('button', { name: '浏览与选片', exact: true }).click();
   await page.getByRole('switch', { name: '叠加信息随工具栏淡出' }).click();
   expect(await page.evaluate(() => localStorage.getItem('nebulume.viewer.overlay-fades'))).toBe(
     'true',

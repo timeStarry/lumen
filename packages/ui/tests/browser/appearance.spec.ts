@@ -49,7 +49,8 @@ test('Appearance persists and renders every BrandMark cleanly under desktop img-
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
   // Open About so both the rail mark (24px) and About hero mark (40px) are visible at once.
-  await page.getByRole('tab', { name: '关于', exact: true }).click();
+  const settingsNav = page.getByRole('navigation', { name: '设置导航' });
+  await settingsNav.getByRole('button', { name: /^关于/ }).click();
   const visibleMarks = page.locator('.brand-mark:visible');
   await expect(visibleMarks).toHaveCount(2);
   await expect
@@ -83,7 +84,7 @@ test('Appearance persists and renders every BrandMark cleanly under desktop img-
     await page.evaluate(() => (window as unknown as { __cspViolations: string[] }).__cspViolations),
   ).toEqual([]);
 
-  await page.getByRole('tab', { name: '外观与浏览', exact: true }).click();
+  await settingsNav.getByRole('button', { name: '外观', exact: true }).click();
   await expect(page.locator('body')).toHaveCSS('color', 'rgb(31, 31, 31)');
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');

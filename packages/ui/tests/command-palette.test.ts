@@ -47,6 +47,8 @@ describe('command-palette', () => {
     expect(filterCommandItems(items, 'Selects')[0]?.id).toBe('folder:Day1_Arashiyama/Selects');
     expect(filterCommandItems(items, '红标')[0]?.id).toBe('flt:red');
     expect(filterCommandItems(items, '缓存')[0]?.id).toBe('act:settings-cache');
+    expect(filterCommandItems(items, '浏览与选片')[0]?.id).toBe('act:settings-browsing');
+    expect(filterCommandItems(items, '外观')[0]?.id).toBe('act:settings-appearance');
   });
 
   it('requires multi-word tokens to match simultaneously', () => {

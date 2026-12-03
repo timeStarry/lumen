@@ -306,6 +306,7 @@ export default function AiWorkspaceSection() {
 
       <Group title="端内附带 CLI（lumen-cli）与 AI Agent 集成">
         <ListRow
+          data-setting-id="ai-cli"
           title="随附命令行工具"
           description={
             cli()?.binary_path ? (
@@ -345,6 +346,7 @@ export default function AiWorkspaceSection() {
         />
 
         <ListRow
+          data-setting-id="ai-agent"
           title="AI Agent 快速接入"
           description="零配置接入 Antigravity、Claude Code、Codex 等支持终端的 Agent：无需常驻 MCP 上下文开销，运行 lumen-cli skill 即可自动掌握全部命令与安全边界。"
           control={
@@ -398,6 +400,7 @@ export default function AiWorkspaceSection() {
 
       <Group title="内置光学与智能引擎">
         <ListRow
+          data-setting-id="ai-builtin-engine"
           title="纯本地白盒计算引擎"
           description="所有自动调平（LSD 直线检测）、白平衡（FFCC）、光影色彩（OKLab 感知均衡）、小波降噪、镜头库校正与内置高精度放大均由纯 Rust 引擎在本地离线完成，绝不上传原片或污染照片目录。"
           control={
@@ -415,6 +418,7 @@ export default function AiWorkspaceSection() {
         class="ai-packs-group"
       >
         <ListRow
+          data-setting-id="ai-onnx-runtime"
           title="ONNX Runtime 共享运行库"
           description={
             packs()?.runtime.runtime_available ? (
@@ -474,6 +478,7 @@ export default function AiWorkspaceSection() {
         title="本地 AI 增强模型（可选）"
         meta="按需导入 · 主程序零膨胀"
         class="ai-packs-group"
+        data-setting-id="ai-models"
         action={
           <Show when={(packs()?.packs ?? []).some((p) => p.status !== 'not_installed')}>
             <Button

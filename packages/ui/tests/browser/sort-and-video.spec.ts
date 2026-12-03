@@ -8,10 +8,14 @@ test('default library sort preference and video format filtering & stage', async
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/');
 
-  // 1. Configure default library sort in Settings -> 外观与浏览 to Filename · Ascending.
+  // 1. Configure default library sort in Settings -> 浏览与选片 to Filename · Ascending.
   await page
     .getByRole('navigation', { name: '主导航' })
     .getByRole('button', { name: '设置', exact: true })
+    .click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: '浏览与选片', exact: true })
     .click();
 
   await selectChoice(page.locator('#library-default-sort'), 'filename');

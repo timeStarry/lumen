@@ -183,31 +183,6 @@
 .collection-nav-row:focus-within .tree-count {
   display: none;
 }
-.settings-workspace {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-}
-.settings-workspace > .nl-page {
-  flex: 1;
-}
-.settings-group {
-  display: grid;
-  gap: var(--nl-s-6);
-}
-.settings-tabs--narrow {
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.settings-tabs--narrow::-webkit-scrollbar {
-  display: none;
-}
-.settings-tabs--narrow button {
-  padding: 0 var(--nl-s-2);
-}
 .storage-workspace {
   display: flex;
   flex-direction: column;

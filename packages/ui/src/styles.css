@@ -1230,12 +1230,7 @@ kbd {
   margin-top: var(--nl-s-2);
 }
 
-/* Settings. */
-.settings-workspace {
-  max-width: 1000px;
-  width: 100%;
-  align-self: center;
-}
+/* Settings legacy panels. */
 .settings-panel {
   border: 1px solid var(--nl-line);
   background: var(--nl-side);

@@ -55,6 +55,7 @@ export default function CachePolicyGroup(props: {
     <>
       <Group title="容量上限与回收策略">
         <ListRow
+          data-setting-id="cache-budget"
           title="最大容量"
           labelFor="cache-budget"
           description={
@@ -93,6 +94,7 @@ export default function CachePolicyGroup(props: {
         />
 
         <ListRow
+          data-setting-id="cache-preview"
           title="远端预览获取"
           description="浏览网络存储图片库时的预览与完整原片缓存模式"
           control={
@@ -108,6 +110,7 @@ export default function CachePolicyGroup(props: {
         />
 
         <ListRow
+          data-setting-id="cache-reclaim"
           title="普通原图自动回收"
           description="超过期限未访问的非固定原图缓存将优先释放"
           control={
@@ -149,7 +152,7 @@ export default function CachePolicyGroup(props: {
         </div>
       </Group>
 
-      <Group title="离线固定照片" meta="计入总上限，不自动回收">
+      <Group title="离线固定照片" meta="计入总上限，不自动回收" data-setting-id="cache-pinned">
         <Show
           when={props.pinned.length}
           fallback={<div class="nl-row cache-empty-row">尚无离线固定的原图。</div>}
