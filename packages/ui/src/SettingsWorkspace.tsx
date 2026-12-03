@@ -398,6 +398,7 @@ export default function Settings(props: {
 }) {
   const [current, setCurrent] = createSignal<SettingsSectionId>(resolveSettingsHash(location.hash));
   const [query, setQuery] = createSignal('');
+  const [showAllShortcuts, setShowAllShortcuts] = createSignal(false);
   const [rovingId, setRovingId] = createSignal<SettingsSectionId>(current());
   const hasPendingUpdate = useHasPendingUpdate();
 
@@ -408,10 +409,22 @@ export default function Settings(props: {
   let highlightTimer: ReturnType<typeof setTimeout> | undefined;
   let highlightedEl: HTMLElement | null = null;
   let pendingFocusFrame: number | undefined;
+  let pendingObserver: MutationObserver | undefined;
+  let pendingObserverTimer: ReturnType<typeof setTimeout> | undefined;
 
   const isSearching = createMemo(() => query().trim().length > 0);
-  const searchResult = createMemo(() => searchSettings(query(), { desktop }));
+  const searchResult = createMemo(() =>
+    searchSettings(query(), {
+      desktop,
+      maxShortcuts: showAllShortcuts() ? Infinity : 6,
+    }),
+  );
   const activeMeta = createMemo(() => SETTINGS_SECTION_MAP[current()]);
+
+  function updateQuery(next: string) {
+    setQuery(next);
+    setShowAllShortcuts(false);
+  }
 
   function clearHighlight() {
     if (highlightTimer) {
@@ -421,6 +434,14 @@ export default function Settings(props: {
     if (pendingFocusFrame) {
       cancelAnimationFrame(pendingFocusFrame);
       pendingFocusFrame = undefined;
+    }
+    if (pendingObserver) {
+      pendingObserver.disconnect();
+      pendingObserver = undefined;
+    }
+    if (pendingObserverTimer) {
+      clearTimeout(pendingObserverTimer);
+      pendingObserverTimer = undefined;
     }
     if (highlightedEl) {
       highlightedEl.classList.remove('settings-row-target');
@@ -439,7 +460,7 @@ export default function Settings(props: {
 
   function choose(id: SettingsSectionId, options?: { keepScroll?: boolean }) {
     clearHighlight();
-    setQuery('');
+    updateQuery('');
     setCurrent(id);
     setRovingId(id);
     history.replaceState(null, '', `#${id}`);
@@ -449,19 +470,9 @@ export default function Settings(props: {
     scrollNavItemIntoView(id);
   }
 
-  function focusAndHighlightSetting(settingId: string, attempt = 0) {
-    const selector = `[data-setting-id="${CSS.escape(settingId)}"]`;
-    const target = stageRef?.querySelector<HTMLElement>(selector) ?? null;
-    if (!target) {
-      if (attempt < 10) {
-        pendingFocusFrame = requestAnimationFrame(() =>
-          focusAndHighlightSetting(settingId, attempt + 1),
-        );
-      }
-      return;
-    }
+  function applySettingHighlight(target: HTMLElement) {
     target.scrollIntoView({
-      block: 'center',
+      block: target.classList.contains('nl-group') ? 'start' : 'center',
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
     });
     target.classList.add('settings-row-target');
@@ -483,18 +494,83 @@ export default function Settings(props: {
     }, 1600);
   }
 
-  function jumpToSetting(sectionId: SettingsSectionId, settingId?: string) {
+  function findSettingTarget(settingId: string): HTMLElement | null {
+    return stageRef?.querySelector<HTMLElement>(`[data-setting-id="${CSS.escape(settingId)}"]`) ?? null;
+  }
+
+  function focusAndHighlightSetting(settingId: string, fallbackSettingId?: string) {
+    const primary = findSettingTarget(settingId);
+    if (primary) {
+      applySettingHighlight(primary);
+      return;
+    }
+
+    // For synchronous sections where a conditional row isn't rendered, immediately fall back
+    // if the fallback target is already mounted and no async section is pending.
+    const isAsyncSection = current() === 'settings-cache' || current() === 'settings-ai';
+    if (!isAsyncSection && fallbackSettingId) {
+      const fb = findSettingTarget(fallbackSettingId);
+      if (fb) {
+        applySettingHighlight(fb);
+        return;
+      }
+    }
+
+    if (!stageRef) return;
+    const resolveFallbackOrReset = () => {
+      if (pendingObserver) {
+        pendingObserver.disconnect();
+        pendingObserver = undefined;
+      }
+      if (pendingObserverTimer) {
+        clearTimeout(pendingObserverTimer);
+        pendingObserverTimer = undefined;
+      }
+      const fallbackEl = fallbackSettingId ? findSettingTarget(fallbackSettingId) : null;
+      if (fallbackEl) {
+        applySettingHighlight(fallbackEl);
+      } else if (stageRef) {
+        stageRef.scrollTop = 0;
+      }
+    };
+
+    pendingObserver = new MutationObserver(() => {
+      const hit = findSettingTarget(settingId);
+      if (hit) {
+        if (pendingObserver) {
+          pendingObserver.disconnect();
+          pendingObserver = undefined;
+        }
+        if (pendingObserverTimer) {
+          clearTimeout(pendingObserverTimer);
+          pendingObserverTimer = undefined;
+        }
+        applySettingHighlight(hit);
+      }
+    });
+    pendingObserver.observe(stageRef, { childList: true, subtree: true });
+    pendingObserverTimer = setTimeout(resolveFallbackOrReset, isAsyncSection ? 1200 : 120);
+  }
+
+  function jumpToSetting(
+    sectionId: SettingsSectionId,
+    settingId?: string,
+    fallbackSettingId?: string,
+  ) {
     choose(sectionId, { keepScroll: Boolean(settingId) });
     if (!settingId) return;
-    pendingFocusFrame = requestAnimationFrame(() => focusAndHighlightSetting(settingId, 0));
+    pendingFocusFrame = requestAnimationFrame(() =>
+      focusAndHighlightSetting(settingId, fallbackSettingId),
+    );
   }
 
   function clearSearch(refocus = true) {
-    setQuery('');
+    updateQuery('');
     if (refocus) searchInputRef?.focus();
   }
 
   function handleNavKeyDown(event: KeyboardEvent, currentId: SettingsSectionId) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     const isNarrow =
       typeof matchMedia === 'function' && matchMedia('(max-width: 859px)').matches;
     const nextKey = event.key === 'ArrowDown' || (isNarrow && event.key === 'ArrowRight');
@@ -511,6 +587,7 @@ export default function Settings(props: {
     const nextId = SETTINGS_SECTIONS[targetIdx].id;
     setRovingId(nextId);
     navRefs.get(nextId)?.focus();
+    scrollNavItemIntoView(nextId);
   }
 
   function handleSearchInputKeyDown(event: KeyboardEvent) {
@@ -519,9 +596,17 @@ export default function Settings(props: {
       event.stopPropagation();
       if (query().length > 0) {
         event.preventDefault();
-        setQuery('');
+        updateQuery('');
       } else {
         searchInputRef?.blur();
+      }
+      return;
+    }
+    if (event.key === 'Enter' && isSearching()) {
+      const firstEntry = searchResult().groups[0]?.items[0];
+      if (firstEntry) {
+        event.preventDefault();
+        jumpToSetting(firstEntry.sectionId, firstEntry.settingId, firstEntry.fallbackSettingId);
       }
       return;
     }
@@ -560,49 +645,52 @@ export default function Settings(props: {
     }
   }
 
-  function handleWorkspaceKeyDown(event: KeyboardEvent) {
-    if (event.isComposing) return;
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f') {
-      event.preventDefault();
-      searchInputRef?.focus();
-      searchInputRef?.select();
-      return;
-    }
-    if (
-      event.key === '/' &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      !isEditableElement(event.target)
-    ) {
-      event.preventDefault();
-      searchInputRef?.focus();
-    }
-  }
-
   onMount(() => {
     const syncHash = () => {
       const next = resolveSettingsHash(location.hash);
       clearHighlight();
-      setQuery('');
+      updateQuery('');
       setCurrent(next);
       setRovingId(next);
       if (stageRef) stageRef.scrollTop = 0;
       scrollNavItemIntoView(next);
     };
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'f'
+      ) {
+        event.preventDefault();
+        searchInputRef?.focus();
+        searchInputRef?.select();
+        return;
+      }
+      if (
+        event.key === '/' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !isEditableElement(event.target)
+      ) {
+        event.preventDefault();
+        searchInputRef?.focus();
+      }
+    };
     window.addEventListener('hashchange', syncHash);
+    window.addEventListener('keydown', handleWindowKeyDown);
     onCleanup(() => {
       window.removeEventListener('hashchange', syncHash);
+      window.removeEventListener('keydown', handleWindowKeyDown);
       clearHighlight();
     });
   });
 
   return (
-    <section
-      class="settings-workspace"
-      aria-label="设置工作区"
-      onKeyDown={handleWorkspaceKeyDown}
-    >
+    <section class="settings-workspace" aria-label="设置工作区">
       <aside class="settings-nav">
         <div class="settings-nav-top">
           <h2 class="settings-nav-title">设置</h2>
@@ -617,7 +705,7 @@ export default function Settings(props: {
               aria-label="搜索设置"
               placeholder="搜索设置…"
               value={query()}
-              onInput={(e) => setQuery(e.currentTarget.value)}
+              onInput={(e) => updateQuery(e.currentTarget.value)}
               onKeyDown={handleSearchInputKeyDown}
             />
             <Show when={query().length > 0}>
@@ -671,6 +759,7 @@ export default function Settings(props: {
                             <span class="settings-nav-count" aria-hidden="true">
                               {matchCount()}
                             </span>
+                            <span class="visually-hidden">，{matchCount()} 项匹配</span>
                           </Show>
                           <Show when={showUpdateDot()}>
                             <span class="settings-nav-badge" aria-hidden="true" />
@@ -704,12 +793,7 @@ export default function Settings(props: {
                 <header class="settings-sheet-head">
                   <h1 class="settings-sheet-title">搜索结果</h1>
                   <p class="settings-sheet-subtitle" role="status" aria-live="polite">
-                    <Show
-                      when={searchResult().totalMatches > 0}
-                      fallback={`未找到与「${searchResult().query}」相关的设置`}
-                    >
-                      找到 {searchResult().totalMatches} 项与「{searchResult().query}」相关的设置
-                    </Show>
+                    找到 {searchResult().totalMatches} 项与「{searchResult().query}」相关的设置
                   </p>
                 </header>
 
@@ -717,9 +801,7 @@ export default function Settings(props: {
                   when={searchResult().totalMatches > 0}
                   fallback={
                     <div class="settings-search-empty">
-                      <p class="settings-search-empty-title">
-                        未找到与「{searchResult().query}」匹配的设置
-                      </p>
+                      <p class="settings-search-empty-title">没有匹配的设置项</p>
                       <p class="settings-search-empty-hint">
                         试试搜索「主题」「排序」「XMP」「缓存」「ONNX」「快捷键」或「更新」。
                       </p>
@@ -737,11 +819,21 @@ export default function Settings(props: {
                             <ListRow
                               nav
                               title={entry.title}
-                              description={`${entry.groupTitle} · ${entry.summary}`}
+                              description={
+                                entry.summary
+                                  ? `${entry.groupTitle} · ${entry.summary}`
+                                  : entry.groupTitle
+                              }
                               control={
                                 entry.shortcut ? <Kbd>{entry.shortcut}</Kbd> : undefined
                               }
-                              onClick={() => jumpToSetting(entry.sectionId, entry.settingId)}
+                              onClick={() =>
+                                jumpToSetting(
+                                  entry.sectionId,
+                                  entry.settingId,
+                                  entry.fallbackSettingId,
+                                )
+                              }
                             />
                           )}
                         </For>
@@ -749,8 +841,8 @@ export default function Settings(props: {
                           <ListRow
                             nav
                             class="settings-search-overflow"
-                            title={`查看全部 ${group.totalInSection} 项快捷键匹配`}
-                            onClick={() => jumpToSetting('settings-shortcuts')}
+                            title={`展开全部 ${group.totalInSection} 项快捷键匹配`}
+                            onClick={() => setShowAllShortcuts(true)}
                           />
                         </Show>
                       </Group>

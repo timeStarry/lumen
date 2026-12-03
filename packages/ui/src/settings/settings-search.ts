@@ -122,9 +122,11 @@ export interface SettingsSearchEntry {
   summary: string;
   keywords: readonly string[];
   settingId: string;
+  fallbackSettingId?: string;
   shortcut?: string;
   isShortcut?: boolean;
   desktopOnly?: boolean;
+  browserOnly?: boolean;
 }
 
 const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
@@ -132,7 +134,7 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   {
     id: 'appearance-theme',
     sectionId: 'settings-appearance',
-    groupTitle: '外观',
+    groupTitle: '主题与动效',
     title: '外观主题',
     summary: '切换深色、浅色或跟随系统主题色',
     keywords: ['theme', 'dark', 'light', 'system', '外观', '主题', '深色', '浅色', '暗色', '跟随系统'],
@@ -141,7 +143,7 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   {
     id: 'appearance-motion',
     sectionId: 'settings-appearance',
-    groupTitle: '外观',
+    groupTitle: '主题与动效',
     title: '界面动效',
     summary: '控制弹簧回弹、转场动画与减少动效偏好',
     keywords: ['motion', 'animation', 'reduced', 'spring', '动效', '动画', '过渡', '减少动效'],
@@ -251,6 +253,7 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '按子文件夹导出时在原片目录下自动创建的目录名称',
     keywords: ['subfolder', 'folder', 'export', '子文件夹', '导出目录'],
     settingId: 'edit-save-subfolder',
+    fallbackSettingId: 'edit-save-mode',
   },
   {
     id: 'edit-save-fixed-dir',
@@ -260,6 +263,7 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '指定成片固定导出的目标文件夹路径',
     keywords: ['fixed', 'directory', 'path', 'export', '固定目录', '导出文件夹'],
     settingId: 'edit-save-fixed-dir',
+    fallbackSettingId: 'edit-save-mode',
   },
   {
     id: 'edit-save-ask',
@@ -273,6 +277,16 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
 
   // 缓存与离线
   {
+    id: 'cache-browser-note',
+    sectionId: 'settings-cache',
+    groupTitle: '缓存与离线',
+    title: '本地缓存与离线保留（桌面应用）',
+    summary: '缓存位置、容量上限与离线固定原片需在桌面应用中设置',
+    keywords: ['cache', 'offline', 'quota', 'location', 'clean', '缓存', '离线', '配额', '目录', '清理'],
+    settingId: 'cache-panel',
+    browserOnly: true,
+  },
+  {
     id: 'cache-location',
     sectionId: 'settings-cache',
     groupTitle: '存储占用与缓存目录',
@@ -280,6 +294,8 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '查看当前缓存占用、更改缓存位置、迁移或清理缓存',
     keywords: ['cache', 'location', 'clean', 'migrate', 'disk', 'storage', '缓存', '目录', '迁移', '清理', '空间'],
     settingId: 'cache-location',
+    fallbackSettingId: 'cache-panel',
+    desktopOnly: true,
   },
   {
     id: 'cache-budget',
@@ -289,6 +305,8 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '设置本地预览与远端缓存的总空间配额（GiB）',
     keywords: ['budget', 'quota', 'limit', 'gib', 'gb', 'cache', '配额', '上限', '容量', '最大容量'],
     settingId: 'cache-budget',
+    fallbackSettingId: 'cache-panel',
+    desktopOnly: true,
   },
   {
     id: 'cache-preview',
@@ -298,6 +316,8 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '选择网络存储（WebDAV / S3 / NAS）的预览与原片缓存模式',
     keywords: ['remote', 'preview', 'stream', 'memory', 'nas', 'webdav', 's3', '远端预览', '纯内存', '轻量预览'],
     settingId: 'cache-preview',
+    fallbackSettingId: 'cache-panel',
+    desktopOnly: true,
   },
   {
     id: 'cache-reclaim',
@@ -307,6 +327,8 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '配置超过期限未访问的非固定原图缓存自动释放周期',
     keywords: ['reclaim', 'evict', 'days', 'expire', '自动回收', '释放', '过期'],
     settingId: 'cache-reclaim',
+    fallbackSettingId: 'cache-panel',
+    desktopOnly: true,
   },
   {
     id: 'cache-pinned',
@@ -316,6 +338,8 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '查看或解除已离线固定在本地的原图文件',
     keywords: ['offline', 'pin', 'pinned', '离线', '固定', '本地保留'],
     settingId: 'cache-pinned',
+    fallbackSettingId: 'cache-panel',
+    desktopOnly: true,
   },
 
   // 智能与 AI
@@ -383,6 +407,7 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     summary: '启动应用时在后台静默检查新版本',
     keywords: ['auto update', 'background', '自动检查更新', '自动更新'],
     settingId: 'about-auto-update',
+    fallbackSettingId: 'about-update-status',
   },
   {
     id: 'about-data-dir',
@@ -406,9 +431,11 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
 ];
 
 export function buildSettingsSearchEntries(options: { desktop: boolean }): SettingsSearchEntry[] {
-  const entries: SettingsSearchEntry[] = STATIC_SEARCH_ENTRIES.filter(
-    (entry) => options.desktop || !entry.desktopOnly,
-  );
+  const entries: SettingsSearchEntry[] = STATIC_SEARCH_ENTRIES.filter((entry) => {
+    if (entry.desktopOnly && !options.desktop) return false;
+    if (entry.browserOnly && options.desktop) return false;
+    return true;
+  });
   SHORTCUT_GROUPS.forEach((group, groupIndex) => {
     group.rows.forEach(([action, keys], rowIndex) => {
       entries.push({
@@ -416,7 +443,7 @@ export function buildSettingsSearchEntries(options: { desktop: boolean }): Setti
         sectionId: 'settings-shortcuts',
         groupTitle: group.title,
         title: action,
-        summary: `${group.title} · 快捷键 ${keys}`,
+        summary: '',
         keywords: ['shortcut', 'hotkey', 'keymap', '快捷键', '热键', group.title, keys],
         settingId: `shortcuts-group-${groupIndex}`,
         shortcut: keys,

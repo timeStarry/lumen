@@ -32,6 +32,7 @@ export default function CommandPalette(props: {
   }
 
   function onKeyDown(event: KeyboardEvent) {
+    if (event.isComposing) return;
     const list = filtered();
     if (!list.length) return;
     if (event.key === 'ArrowDown') {

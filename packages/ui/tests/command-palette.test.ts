@@ -49,6 +49,10 @@ describe('command-palette', () => {
     expect(filterCommandItems(items, '缓存')[0]?.id).toBe('act:settings-cache');
     expect(filterCommandItems(items, '浏览与选片')[0]?.id).toBe('act:settings-browsing');
     expect(filterCommandItems(items, '外观')[0]?.id).toBe('act:settings-appearance');
+    const settingsMatches = filterCommandItems(items, 'settings').filter((item) =>
+      item.id.startsWith('act:settings-'),
+    );
+    expect(settingsMatches).toHaveLength(7);
   });
 
   it('requires multi-word tokens to match simultaneously', () => {

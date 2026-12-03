@@ -32,6 +32,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: '图片库网格',
     rows: [
       ['全局命令面板（跳转图库 / 精选集 / 筛选）', '⌘ K'],
+      ['打开应用设置 / 快捷键速查', '⌘ , / ?'],
       ['快速预览 / 打开照片', 'Space / Enter / 双击'],
       ['移动焦点（左右 / 上下一行）', '← → ↑ ↓'],
       ['首张 / 末张 / 翻一屏', 'Home / End / PgUp PgDn'],

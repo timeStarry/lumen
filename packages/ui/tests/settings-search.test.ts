@@ -44,10 +44,16 @@ describe('settings-search', () => {
     expect(hits.groups[0]?.items[0]?.settingId).toBe('cache-budget');
   });
 
-  it('respects desktopOnly entries and caps broad shortcut matches', () => {
-    const desktopWatch = searchSettings('缩略图', { desktop: true });
-    const webWatch = searchSettings('缩略图', { desktop: false });
-    expect(desktopWatch.totalMatches).toBeGreaterThan(webWatch.totalMatches);
+  it('respects desktopOnly entries, fallback targets, and shortcut expansion caps', () => {
+    const desktopCache = searchSettings('缓存', { desktop: true });
+    const webCache = searchSettings('缓存', { desktop: false });
+    expect(desktopCache.sectionCounts['settings-cache']).toBe(5);
+    expect(webCache.sectionCounts['settings-cache']).toBe(1);
+    expect(webCache.groups[0]?.items[0]?.settingId).toBe('cache-panel');
+
+    const fixedDir = searchSettings('固定目录', { desktop: true });
+    expect(fixedDir.groups[0]?.items[0]?.settingId).toBe('edit-save-fixed-dir');
+    expect(fixedDir.groups[0]?.items[0]?.fallbackSettingId).toBe('edit-save-mode');
 
     const shortcuts = searchSettings('快捷键', { desktop: true, maxShortcuts: 6 });
     const shortcutGroup = shortcuts.groups.find((g) => g.sectionId === 'settings-shortcuts');
@@ -57,6 +63,14 @@ describe('settings-search', () => {
     expect(shortcutGroup!.totalInSection).toBe(
       shortcutGroup!.items.length + shortcutGroup!.overflowCount,
     );
+    expect(shortcutGroup!.items[0]?.summary).toBe('');
+
+    const expandedShortcuts = searchSettings('快捷键', { desktop: true, maxShortcuts: Infinity });
+    const expandedGroup = expandedShortcuts.groups.find(
+      (g) => g.sectionId === 'settings-shortcuts',
+    );
+    expect(expandedGroup!.overflowCount).toBe(0);
+    expect(expandedGroup!.items.length).toBe(expandedGroup!.totalInSection);
   });
 
   it('returns empty results for blank or unmatched queries', () => {

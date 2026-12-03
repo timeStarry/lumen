@@ -64,6 +64,7 @@
 
 .settings-search:focus-within {
   border-color: var(--nl-ring);
+  box-shadow: inset 0 0 0 1px var(--nl-ring);
 }
 
 .settings-search-icon {
@@ -79,11 +80,17 @@
   height: 100%;
   padding: 0;
   border: 0;
+  border-radius: 0;
   outline: none;
   background: transparent;
   font-size: var(--nl-t-12);
   font-weight: 400;
   color: var(--nl-text);
+}
+
+.settings-search-input:focus-visible {
+  outline: none;
+  border-radius: 0;
 }
 
 .settings-search-input::placeholder {
@@ -347,10 +354,34 @@
 
 /* Search result interactive rows & jump-target highlight */
 .settings-sheet .nl-row--nav {
+  position: relative;
   width: calc(100% + var(--nl-s-4));
   margin: 0 calc(-1 * var(--nl-s-2));
   padding: var(--nl-s-3) var(--nl-s-2);
+  border-top: 0;
   border-radius: var(--nl-r-sm);
+}
+
+.settings-sheet .nl-row--nav + .nl-row--nav {
+  border-top: 0;
+}
+
+.settings-sheet .nl-row--nav + .nl-row--nav::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: var(--nl-s-2);
+  right: var(--nl-s-2);
+  height: 1px;
+  background: var(--nl-line);
+  pointer-events: none;
+}
+
+.settings-sheet .nl-row--nav:hover::before,
+.settings-sheet .nl-row--nav:focus-visible::before,
+.settings-sheet .nl-row--nav:hover + .nl-row--nav::before,
+.settings-sheet .nl-row--nav:focus-visible + .nl-row--nav::before {
+  opacity: 0;
 }
 
 .settings-sheet .nl-row--nav:first-child,
@@ -404,7 +435,12 @@
 .settings-sheet .nl-group.settings-row-target {
   width: calc(100% + var(--nl-s-6));
   margin: 0 calc(-1 * var(--nl-s-3));
-  padding: var(--nl-s-3);
+  padding: 0 var(--nl-s-3);
+}
+
+/* Lift secondary meta contrast for AA compliance across both themes */
+.settings-sheet :is(.nl-group-meta, .ai-pack-meta, .about-version) {
+  color: var(--nl-text-2);
 }
 
 /* ── Compound blocks: calm recessed surface (--nl-side + hairline + r-md) ──── */
@@ -449,6 +485,10 @@
   border: 1px solid var(--nl-line);
   border-radius: var(--nl-r-md);
   background: var(--nl-side);
+}
+
+.settings-sheet .nl-list:has(> .ai-code-card:last-child) {
+  border-bottom: 0;
 }
 
 .settings-sheet .ai-pack-category-head {
@@ -558,6 +598,7 @@
   }
 
   .settings-sheet {
+    max-width: none;
     padding: var(--nl-s-5) var(--nl-s-4) var(--nl-s-8);
   }
 }

@@ -160,7 +160,7 @@ export default function CacheSettings() {
   }
 
   return (
-    <section class="cache-settings" aria-label="缓存设置">
+    <section class="cache-settings" aria-label="缓存设置" data-setting-id="cache-panel">
       <Show when={desktop} fallback={<Banner tone="info" role="note" message="缓存位置、容量和离线保留需在桌面应用中设置。" />}>
         <Show when={loading() && !stats()}><p class="cache-description" role="status">正在读取缓存状态…</p></Show>
         <Show when={error()}>

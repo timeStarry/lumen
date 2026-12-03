@@ -2427,7 +2427,32 @@ export default function ManagementApp() {
       setExportDialogIds([...selectedIds()]);
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && libraryId()) {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key === ','
+    ) {
+      event.preventDefault();
+      history.replaceState(null, '', '#settings-appearance');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      navigate('settings');
+      return;
+    }
+    if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      history.replaceState(null, '', '#settings-shortcuts');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      navigate('settings');
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'f' &&
+      section() === 'libraries' &&
+      libraryId()
+    ) {
       event.preventDefault();
       searchInput?.focus();
       return;
