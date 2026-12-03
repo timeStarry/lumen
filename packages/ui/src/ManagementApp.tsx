@@ -15,6 +15,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
+  AI_OPEN_SETTINGS_EVENT,
   chooseDirectory,
   chooseExternalApp,
   chooseImage,
@@ -172,7 +173,10 @@ import {
 
 type Dialog = 'library' | 'storage' | null;
 export default function ManagementApp() {
-  const [section, setSection] = createSignal<WorkspaceSection>('libraries');
+  const initialSection: WorkspaceSection = location.hash.startsWith('#settings-')
+    ? 'settings'
+    : 'libraries';
+  const [section, setSection] = createSignal<WorkspaceSection>(initialSection);
   const [navigationOpen, setNavigationOpen] = createSignal(false);
   const [compactNavigation, setCompactNavigation] = createSignal(false);
   const [libraries, setLibraries] = createSignal<Library[]>([]);
@@ -2937,6 +2941,7 @@ export default function ManagementApp() {
   );
   let stopLibraryWatch: (() => void) | undefined;
   let stopPregenerateWatch: (() => void) | undefined;
+  let stopOpenSettingsWatch: (() => void) | undefined;
   async function registerLibraryWatch() {
     if (!desktop) return;
     const stop = await listen<{ library_id: string }>('library-changed', (event) => {
@@ -2946,6 +2951,19 @@ export default function ManagementApp() {
     if (!stop) return;
     if (disposed) stop();
     else stopLibraryWatch = stop;
+
+    const stopSettings = await listen<{ hash?: string }>(AI_OPEN_SETTINGS_EVENT, (event) => {
+      const targetHash = event.payload?.hash || '#settings-ai';
+      closeOverlay();
+      setSuperResAsset(null);
+      history.replaceState(null, '', targetHash);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      navigate('settings');
+    }).catch(() => undefined);
+    if (stopSettings) {
+      if (disposed) stopSettings();
+      else stopOpenSettingsWatch = stopSettings;
+    }
   }
   async function registerPregenerateWatch() {
     if (!desktop) return;
@@ -3067,6 +3085,7 @@ export default function ManagementApp() {
     onCleanup(() => {
       disposed = true;
       unlisten?.();
+      stopOpenSettingsWatch?.();
       stopLibraryWatch?.();
       stopPregenerateWatch?.();
       if (activePregenerate?.fallbackTimer) clearTimeout(activePregenerate.fallbackTimer);
@@ -4076,7 +4095,7 @@ export default function ManagementApp() {
               setSuperResAsset(null);
               history.replaceState(null, '', '#settings-ai');
               window.dispatchEvent(new HashChangeEvent('hashchange'));
-              setSection('settings');
+              navigate('settings');
             }}
             onCompleted={(resp) => {
               setSuperResAsset(null);
@@ -4123,7 +4142,7 @@ export default function ManagementApp() {
               closeOverlay();
               history.replaceState(null, '', '#settings-ai');
               window.dispatchEvent(new HashChangeEvent('hashchange'));
-              setSection('settings');
+              navigate('settings');
             }}
             onTrashed={() => {
               void loadAssets(false, true);

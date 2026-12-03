@@ -391,17 +391,21 @@ export function normalizeRecipe(
       vibrance: clampNum(raw.color?.vibrance, -100, 100, 0),
       saturation: clampNum(raw.color?.saturation, -100, 100, 0),
     },
-    detail: {
-      denoise_mode:
-        raw.detail?.denoise_mode === 'ai' || (raw.detail?.denoise_mode as string) === 'ai_hq'
-          ? 'ai'
-          : 'fast',
-      chroma: clampNum(raw.detail?.chroma, 0, 100, 0),
-      luma: clampNum(raw.detail?.luma, 0, 100, 0),
-      detail: clampNum(raw.detail?.detail, 0, 100, 50),
-      sharpness: clampNum(raw.detail?.sharpness, 0, 100, 0),
-      sharpness_mask: clampNum(raw.detail?.sharpness_mask, 0, 100, 0),
-    },
+    detail: (() => {
+      const chroma = clampNum(raw.detail?.chroma, 0, 100, 0);
+      const luma = clampNum(raw.detail?.luma, 0, 100, 0);
+      const requestedAi =
+        raw.detail?.denoise_mode === 'ai' || (raw.detail?.denoise_mode as string) === 'ai_hq';
+      return {
+        // Mirror backend `DetailEdit::canonicalize()`: 0/0 denoise collapses back to `'fast'`.
+        denoise_mode: requestedAi && (chroma > 0 || luma > 0) ? ('ai' as const) : ('fast' as const),
+        chroma,
+        luma,
+        detail: clampNum(raw.detail?.detail, 0, 100, 50),
+        sharpness: clampNum(raw.detail?.sharpness, 0, 100, 0),
+        sharpness_mask: clampNum(raw.detail?.sharpness_mask, 0, 100, 0),
+      };
+    })(),
   };
 }
 
@@ -926,10 +930,16 @@ export function describeRecipeDiff(
     Math.abs(prev.detail.luma - next.detail.luma) > 0.5 ||
     Math.abs(prev.detail.detail - next.detail.detail) > 0.5
   ) {
+    const modeTag =
+      next.detail.denoise_mode === 'ai'
+        ? 'AI 深度 · '
+        : prev.detail.denoise_mode !== next.detail.denoise_mode
+          ? '快速小波 · '
+          : '';
     changed.push({
       key: 'detail.denoise',
       label: '降噪',
-      detail: `色彩 ${Math.round(next.detail.chroma)} · 明度 ${Math.round(next.detail.luma)}`,
+      detail: `${modeTag}色彩 ${Math.round(next.detail.chroma)} · 明度 ${Math.round(next.detail.luma)}`,
     });
   }
   if (

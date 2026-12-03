@@ -265,17 +265,10 @@ pub fn apply_edit_recipe_with_ai(
             if let Some(outcome) =
                 crate::denoise_ai::resolve_ai_denoised_base(src, source_gamut, ctx)
             {
-                let clean_raw = outcome.clean_rgb.as_raw();
-                let mut clean_lin = vec![0.0_f32; src_w * src_h * 3];
-                par_rows_mut(&mut clean_lin, src_w * 3, |y, out_row| {
-                    let in_row = &clean_raw[y * src_w * 3..(y + 1) * src_w * 3];
-                    for i in 0..src_w * 3 {
-                        out_row[i] = eotf[in_row[i] as usize];
-                    }
-                });
-                crate::denoise_ai::blend_ai_denoise_linear(
+                crate::denoise_ai::blend_ai_denoise_with_eotf(
                     &mut buf,
-                    &clean_lin,
+                    outcome.clean_rgb.as_raw(),
+                    &eotf,
                     chroma_nr,
                     luma_nr,
                     detail_preserve,

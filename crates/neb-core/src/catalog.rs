@@ -53,6 +53,14 @@ const PREVIEW_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 
 impl Core {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        let ai_packs = crate::AiPackManager::open(data_dir.as_ref());
+        Self::open_with_ai_packs(data_dir, ai_packs)
+    }
+
+    pub fn open_with_ai_packs(
+        data_dir: impl AsRef<Path>,
+        ai_packs: crate::AiPackManager,
+    ) -> Result<Self> {
         fs::create_dir_all(data_dir.as_ref()).context("E_IO: Cannot create catalog directory")?;
         let mut database = Connection::open(data_dir.as_ref().join("catalog.sqlite3"))?;
         database.busy_timeout(Duration::from_secs(5))?;
@@ -574,8 +582,13 @@ impl Core {
             database: Mutex::new(database),
             previews: PreviewMemory::new(PREVIEW_MEMORY_ENTRIES, PREVIEW_MEMORY_BYTES),
             list_memo: Mutex::new(Vec::new()),
-            ai_packs: crate::AiPackManager::open(data_dir.as_ref()),
+            ai_packs,
         })
+    }
+
+    /// Clears the in-memory preview LRU cache (e.g. after installing/removing AI denoise packs).
+    pub fn clear_preview_memory(&self) {
+        self.previews.clear();
     }
 
     pub(crate) fn db(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -2310,7 +2323,7 @@ impl Core {
     ) -> Result<(PathBuf, String)> {
         let asset = self.asset(id)?;
         let (path, meta) = self.checked_asset_path_and_meta(&asset)?;
-        let fp = Self::fingerprint_from_meta(&asset, &meta, uncropped)?;
+        let fp = self.fingerprint_from_meta(&asset, &meta, uncropped)?;
         Ok((path, fp))
     }
 
@@ -2337,7 +2350,7 @@ impl Core {
     ) -> Result<Arc<PreviewImage>> {
         let asset = self.asset(id)?;
         let (path, meta) = self.checked_asset_path_and_meta(&asset)?;
-        let fp = Self::fingerprint_from_meta(&asset, &meta, uncropped)?;
+        let fp = self.fingerprint_from_meta(&asset, &meta, uncropped)?;
         self.preview_image_for_resolved(&asset, &path, &fp, tier, uncropped, prefer_raw)
     }
 
@@ -2384,6 +2397,7 @@ impl Core {
     }
 
     fn fingerprint_from_meta(
+        &self,
         asset: &Asset,
         info: &fs::Metadata,
         uncropped: bool,
@@ -2405,7 +2419,14 @@ impl Core {
         }
         if let Some(edit) = asset.effective_edit() {
             if edit.has_non_crop_edits() {
-                return Ok(format!("{base}:e={}", edit.stable_hash()));
+                let ai_tag = if edit.detail.denoise_mode == "ai"
+                    && (edit.detail.chroma > 0.0 || edit.detail.luma > 0.0)
+                {
+                    self.ai_packs.ai_denoise_fingerprint_tag()
+                } else {
+                    String::new()
+                };
+                return Ok(format!("{base}:e={}{ai_tag}", edit.stable_hash()));
             }
         }
         Ok(base)

@@ -219,6 +219,7 @@ fn file_cache_key(path: &Path) -> Result<FileCacheKey> {
 }
 
 fn load_ort_library(path: &Path, mode: RuntimeLoadMode) -> Result<Library> {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
         // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x0100)
@@ -226,28 +227,30 @@ fn load_ort_library(path: &Path, mode: RuntimeLoadMode) -> Result<Library> {
         // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)
         let flags: u32 = match mode {
             RuntimeLoadMode::ManagedDir => 0x0000_0100 | 0x0000_1000,
-            RuntimeLoadMode::SystemDir => 0x0000_0800 | 0x0000_1000,
+            RuntimeLoadMode::SystemDir => 0x0000_0800,
             RuntimeLoadMode::UntrustedStaging => 0x0000_1000,
         };
         unsafe {
-            libloading::os::windows::Library::load_with_flags(path, flags)
+            libloading::os::windows::Library::load_with_flags(&resolved, flags)
                 .map(Library::from)
-                .or_else(|err| {
-                    if mode == RuntimeLoadMode::ManagedDir {
-                        Library::new(path)
-                    } else {
-                        Err(err)
-                    }
+                .map_err(|e| {
+                    anyhow!(
+                        "E_ONNX: 无法加载 ONNX Runtime ({}): {e}",
+                        resolved.display()
+                    )
                 })
-                .map_err(|e| anyhow!("E_ONNX: 无法加载 ONNX Runtime ({}): {e}", path.display()))
         }
     }
     #[cfg(not(windows))]
     {
         let _ = mode;
         unsafe {
-            Library::new(path)
-                .map_err(|e| anyhow!("E_ONNX: 无法加载 ONNX Runtime ({}): {e}", path.display()))
+            Library::new(&resolved).map_err(|e| {
+                anyhow!(
+                    "E_ONNX: 无法加载 ONNX Runtime ({}): {e}",
+                    resolved.display()
+                )
+            })
         }
     }
 }
@@ -373,6 +376,7 @@ impl OrtRuntime {
 static PROBE_CACHE: OnceLock<Mutex<HashMap<(FileCacheKey, RuntimeLoadMode), std::result::Result<RuntimeProbe, String>>>> =
     OnceLock::new();
 
+static RUNTIME_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static RUNTIME_CACHE: OnceLock<Mutex<HashMap<FileCacheKey, Arc<OrtRuntime>>>> = OnceLock::new();
 
 struct SessionLruEntry {
@@ -391,11 +395,40 @@ fn get_or_load_runtime(path: &Path, mode: RuntimeLoadMode) -> Result<Arc<OrtRunt
             return Ok(Arc::clone(rt));
         }
     }
+    // Serialize cold OrtRuntime initialization so concurrent callers never construct dual OrtEnv.
+    let init_lock = RUNTIME_INIT_LOCK.get_or_init(|| Mutex::new(()));
+    let _init_guard = init_lock
+        .lock()
+        .map_err(|_| anyhow!("E_ONNX: 运行时初始化锁已中毒"))?;
+    if let Ok(guard) = cache.lock() {
+        if let Some(rt) = guard.get(&key) {
+            return Ok(Arc::clone(rt));
+        }
+    }
     let loaded = Arc::new(OrtRuntime::load(path, mode)?);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, Arc::clone(&loaded));
     }
     Ok(loaded)
+}
+
+/// Evicts cached sessions and runtimes whose library lives inside `dir` (so Windows can delete/replace DLLs).
+pub fn evict_runtime_under(dir: &Path) {
+    clear_session_cache();
+    if let Some(cache) = PROBE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+    let prefix = fs::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if let Some(cache) = RUNTIME_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|(canon, _, _), _| !canon.to_ascii_lowercase().starts_with(&prefix));
+        }
+    }
 }
 
 /// Clears cached probe results and compiled model sessions (call after runtime/pack install/remove).
@@ -660,11 +693,12 @@ impl OrtImageSession {
                 *mut *mut OrtMemoryInfo,
             ) -> *mut OrtStatus = api.slot(api_slot::CREATE_CPU_MEMORY_INFO)?;
             let mut mem_info: *mut OrtMemoryInfo = ptr::null_mut();
-            if let Err(e) = api.check(create_mem_info(
+            let mem_res = api.check(create_mem_info(
                 ORT_ARENA_ALLOCATOR,
                 ORT_MEM_TYPE_DEFAULT,
                 &mut mem_info,
-            )) {
+            ));
+            if mem_res.is_err() || mem_info.is_null() {
                 if let Some(rel) = api
                     .slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
                         api_slot::RELEASE_SESSION,
@@ -672,12 +706,9 @@ impl OrtImageSession {
                 {
                     rel(session);
                 }
-                return Err(e);
+                mem_res?;
+                bail!("E_ONNX: CreateCpuMemoryInfo returned null");
             }
-            ensure!(
-                !mem_info.is_null(),
-                "E_ONNX: CreateCpuMemoryInfo returned null"
-            );
 
             let mut this = Self {
                 api,
@@ -797,13 +828,16 @@ impl OrtImageSession {
             self.fixed_hw = Some((in_dims[2] as u32, in_dims[3] as u32));
         }
 
-        // Also validate output tensor metadata if available
-        if let Ok((_out_elem, out_dims)) =
-            self.inspect_tensor_slot(api_slot::SESSION_GET_OUTPUT_TYPE_INFO, "输出")
-        {
-            if out_dims[2] > 0 && out_dims[3] > 0 {
-                self.fixed_out_hw = Some((out_dims[2] as u32, out_dims[3] as u32));
-            }
+        // Also validate output tensor metadata (require 4D NCHW C=3, FP32/FP16)
+        let (out_elem, out_dims) =
+            self.inspect_tensor_slot(api_slot::SESSION_GET_OUTPUT_TYPE_INFO, "输出")?;
+        ensure!(
+            out_elem == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                || out_elem == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            "E_INVALID: 不支持的 ONNX 输出数据类型 ({out_elem})，仅支持 FP32 / FP16"
+        );
+        if out_dims[2] > 0 && out_dims[3] > 0 {
+            self.fixed_out_hw = Some((out_dims[2] as u32, out_dims[3] as u32));
         }
         Ok(())
     }
@@ -885,6 +919,19 @@ impl OrtImageSession {
         expected_scale: u32,
         align_multiple: u32,
     ) -> Result<Vec<u8>> {
+        ensure!(
+            tile_w > 0 && tile_h > 0 && expected_scale > 0,
+            "E_INVALID: ONNX 分块尺寸与倍率必须大于 0"
+        );
+        let expected_in_bytes = (tile_w as usize)
+            .checked_mul(tile_h as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| anyhow!("E_LIMIT: 分块字节数溢出"))?;
+        ensure!(
+            tile_rgb.len() >= expected_in_bytes,
+            "E_INVALID: 输入分块缓冲长度不足（期望 {expected_in_bytes}，实际 {}）",
+            tile_rgb.len()
+        );
         let align = align_multiple.max(1);
         let (in_h, in_w, padded_rgb) = if let Some((fh, fw)) = self.fixed_hw {
             ensure!(
@@ -1249,19 +1296,27 @@ where
 {
     let src_w = src.width();
     let src_h = src.height();
-    ensure!(src_w > 0 && src_h > 0, "E_INVALID: 源图像尺寸为空");
-    let dst_w = src_w * scale;
-    let dst_h = src_h * scale;
+    ensure!(
+        src_w > 0 && src_h > 0 && scale > 0 && tile_size > 0,
+        "E_INVALID: 分块参数无效"
+    );
+    let dst_w = src_w
+        .checked_mul(scale)
+        .ok_or_else(|| anyhow!("E_LIMIT: 输出宽度溢出"))?;
+    let dst_h = src_h
+        .checked_mul(scale)
+        .ok_or_else(|| anyhow!("E_LIMIT: 输出高度溢出"))?;
+    let safe_overlap = overlap.min(tile_size.saturating_sub(1));
 
-    let xs = tile_spans(src_w, tile_size, overlap);
-    let ys = tile_spans(src_h, tile_size, overlap);
+    let xs = tile_spans(src_w, tile_size, safe_overlap);
+    let ys = tile_spans(src_h, tile_size, safe_overlap);
     let total_tiles = (xs.len() * ys.len()) as u32;
     let mut completed = 0u32;
 
     let mut dst = RgbImage::new(dst_w, dst_h);
     let dst_raw = dst.as_mut();
     let src_raw = src.as_raw();
-    let out_ov = (overlap * scale) as usize;
+    let out_ov = (safe_overlap * scale) as usize;
 
     let mut prev_strip_y0 = 0usize;
     let mut prev_strip_h = 0usize;
@@ -1296,7 +1351,7 @@ where
         }
 
         for (xi, &(x0, x1)) in xs.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 bail!("E_CANCELLED: 操作已取消");
             }
             let tw = x1 - x0;
@@ -1317,6 +1372,12 @@ where
             }
 
             let tile_out = run_tile(&tile_in, tw, th)?;
+            let expected_out_bytes = out_tw * out_th * 3;
+            ensure!(
+                tile_out.len() == expected_out_bytes,
+                "E_INVALID: 分块输出缓冲长度不匹配（期望 {expected_out_bytes}，实际 {}）",
+                tile_out.len()
+            );
 
             let wx: Vec<f32> = (0..out_tw)
                 .map(|x| feather_weight(x, out_tw, left_feather, right_feather))

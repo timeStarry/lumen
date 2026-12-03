@@ -442,6 +442,7 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
         ai_packs: &packs,
         source_fingerprint: "synthetic-noisy-53x41".to_owned(),
         tier_tag: "p2560",
+        decode_source: "raster",
         allow_compute: true,
     };
     let first = denoise_ai::resolve_ai_denoised_base(&noisy, neb_core::KnownGamut::Srgb, &ctx)
@@ -493,4 +494,9 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
         diff_high < diff_low,
         "higher luma slider must smooth checkerboard more strongly ({diff_high} < {diff_low})"
     );
+
+    // 6. Removing nafnet-denoise must clean managed denoise cache directory cleanly
+    assert!(data_dir.join("cache/ai-denoise").exists());
+    packs.remove("nafnet-denoise").unwrap();
+    assert!(!data_dir.join("cache/ai-denoise").exists());
 }

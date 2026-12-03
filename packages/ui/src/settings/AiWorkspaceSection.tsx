@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import {
-  AI_PACKS_CHANGED_EVENT,
+  broadcastAiPacksChanged,
   chooseModelFile,
   chooseRuntimeFile,
   chooseSkillExportPath,
@@ -63,7 +63,7 @@ export default function AiWorkspaceSection() {
 
   function commitPacksSnapshot(snap: AiPacksSnapshot) {
     setPacks(snap);
-    window.dispatchEvent(new CustomEvent(AI_PACKS_CHANGED_EVENT, { detail: snap }));
+    broadcastAiPacksChanged(snap);
   }
 
   const CATEGORY_ORDER: AiPackCategory[] = ['super_res', 'denoise', 'level', 'tone'];
@@ -134,11 +134,18 @@ export default function AiWorkspaceSection() {
     try {
       const res = await execute<{ snapshot: AiPacksSnapshot }>('ai.runtime.remove', {});
       commitPacksSnapshot(res.snapshot);
+      const nextRt = res.snapshot.runtime;
+      const fallbackLabel =
+        nextRt.runtime_source === 'system'
+          ? `自动恢复为系统内置运行库（${nextRt.provider || 'CPU'}）`
+          : nextRt.runtime_source === 'env'
+            ? `当前由环境变量指定的运行库接管（${nextRt.provider || 'CPU'}）`
+            : nextRt.runtime_source === 'bundled'
+              ? `自动恢复为随附运行库（${nextRt.provider || 'CPU'}）`
+              : '相关能力将自动回退内置纯 Rust 引擎';
       setNotice({
         tone: 'info',
-        text: res.snapshot.runtime.runtime_available
-          ? `已移除手动覆盖，自动恢复为系统内置运行库（${res.snapshot.runtime.provider || 'CPU'}）`
-          : '已移除托管的 ONNX Runtime 运行库，相关能力将自动回退内置纯 Rust 引擎',
+        text: `已移除托管的 ONNX Runtime 运行库，${fallbackLabel}`,
       });
     } catch (err) {
       setNotice({ tone: 'err', text: errorMessage(err) || '移除运行库失败' });
@@ -161,8 +168,10 @@ export default function AiWorkspaceSection() {
       });
       commitPacksSnapshot(res.snapshot);
       setNotice({
-        tone: 'ok',
-        text: `已导入「${pack.display_name}」（签名与 SHA-256 校验通过，无需重启立即生效）`,
+        tone: res.snapshot.runtime.runtime_available ? 'ok' : 'info',
+        text: res.snapshot.runtime.runtime_available
+          ? `已导入「${pack.display_name}」（模型签名验证通过并记录 SHA-256，无需重启立即生效）`
+          : `已导入「${pack.display_name}」（已记录 SHA-256；配置 ONNX 运行库后即可启用）`,
       });
     } catch (err) {
       setNotice({ tone: 'err', text: errorMessage(err) || '导入模型失败' });
@@ -414,6 +423,11 @@ export default function AiWorkspaceSection() {
                   {packs()!.runtime.runtime_path}
                   {packs()!.runtime.runtime_version ? ` · v${packs()!.runtime.runtime_version}` : ''}
                 </span>
+                <Show when={packs()?.runtime.runtime_source === 'env'}>
+                  <div class="ai-pack-meta">
+                    <span>当前由环境变量 LUMEN_ORT_LIB / ORT_DYLIB_PATH 优先接管，移除环境变量后方可启用手动覆盖</span>
+                  </div>
+                </Show>
                 <Show when={packs()?.runtime.runtime_managed && packs()?.runtime.has_system_runtime}>
                   <div class="ai-pack-meta">
                     <span>恢复默认后将自动使用系统内置运行库</span>
@@ -433,7 +447,7 @@ export default function AiWorkspaceSection() {
                 size="sm"
                 variant="secondary"
                 icon="upload"
-                disabled={Boolean(busyKey())}
+                disabled={Boolean(busyKey()) || packs()?.runtime.runtime_source === 'env'}
                 busy={busyKey() === 'rt-install'}
                 onClick={() => void handleImportRuntime()}
               >
@@ -461,7 +475,7 @@ export default function AiWorkspaceSection() {
         meta="按需导入 · 主程序零膨胀"
         class="ai-packs-group"
         action={
-          <Show when={(packs()?.runtime.installed_count ?? 0) > 0}>
+          <Show when={(packs()?.packs ?? []).some((p) => p.status !== 'not_installed')}>
             <Button
               size="sm"
               variant="secondary"

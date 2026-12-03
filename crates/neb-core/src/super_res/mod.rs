@@ -258,45 +258,14 @@ pub fn allocate_destination_path(
     bail!("E_EXISTS: 同名超分文件过多，请更换输出目录")
 }
 
-/// Partition 1D span `[0, len)` into tiles of at most `tile_max` with exact `overlap` between
-/// adjacent tiles. Edge tiles are NOT back-shifted so every interior overlap is strictly `overlap`.
-fn tile_spans(len: u32, tile_max: u32, overlap: u32) -> Vec<(u32, u32)> {
-    let tile_max = tile_max.max(overlap + 1);
-    if len <= tile_max {
-        return vec![(0, len)];
-    }
-    let stride = tile_max - overlap;
-    let mut spans = Vec::new();
-    let mut start = 0u32;
-    loop {
-        let end = (start + tile_max).min(len);
-        spans.push((start, end));
-        if end >= len {
-            break;
-        }
-        start += stride;
-    }
-    spans
-}
-
-#[inline]
-fn raised_cosine(dist: usize, blend_len: usize) -> f32 {
-    if blend_len == 0 || dist >= blend_len {
-        return 1.0;
-    }
-    0.5 * (1.0 - (std::f32::consts::PI * (dist as f32 + 0.5) / blend_len as f32).cos())
-}
-
-/// Bounded-memory row-strip tiled upscaler shared by ONNX & built-in engines.
-/// Keeps only a cross-row overlap strip of height `overlap * scale` in `f32`, committing
-/// finalized rows directly to the output `RgbImage`.
+/// Bounded-memory row-strip tiled upscaler delegating to shared `ort_runtime::run_tiled_rgb`.
 pub fn upscale_rgb_tiled<F, P>(
     src: &RgbImage,
     scale: u32,
     tile_max: u32,
     overlap: u32,
     cancel: Option<&AtomicBool>,
-    mut process_tile: F,
+    process_tile: F,
     mut on_tile_done: P,
 ) -> Result<RgbImage>
 where
@@ -304,155 +273,17 @@ where
     P: FnMut(usize, usize),
 {
     let (src_w, src_h) = src.dimensions();
-    let (dst_w, dst_h) = validate_output_bounds(src_w, src_h, scale)?;
-    let xs = tile_spans(src_w, tile_max, overlap);
-    let ys = tile_spans(src_h, tile_max, overlap);
-    let total_tiles = xs.len() * ys.len();
-    let mut completed = 0usize;
-
-    let blend_px = (overlap * scale) as usize;
-    let dst_w_us = dst_w as usize;
-    let mut dst_buf = vec![0u8; dst_w_us * dst_h as usize * 3];
-
-    // Cross-row overlap strip carried from the previous tile row into the next tile row
-    let mut prev_strip_rgb: Vec<f32> = Vec::new();
-    let mut prev_strip_w: Vec<f32> = Vec::new();
-    let mut prev_strip_y0: usize = 0;
-    let mut prev_strip_h: usize = 0;
-
-    let src_raw = src.as_raw();
-    let src_w_us = src_w as usize;
-
-    for (ry, &(sy0, sy1)) in ys.iter().enumerate() {
-        let th = sy1 - sy0;
-        let has_top = ry > 0;
-        let has_bottom = ry + 1 < ys.len();
-        let out_y0 = (sy0 * scale) as usize;
-        let out_th = (th * scale) as usize;
-
-        // Accumulator for this single tile row: width = dst_w, height = out_th
-        let mut row_rgb = vec![0.0f32; dst_w_us * out_th * 3];
-        let mut row_w = vec![0.0f32; dst_w_us * out_th];
-
-        // Seed top overlap region from previous tile row's bottom strip
-        if has_top && prev_strip_h > 0 {
-            let copy_rows = prev_strip_h.min(out_th);
-            debug_assert_eq!(prev_strip_y0, out_y0);
-            let rgb_len = copy_rows * dst_w_us * 3;
-            let w_len = copy_rows * dst_w_us;
-            row_rgb[..rgb_len].copy_from_slice(&prev_strip_rgb[..rgb_len]);
-            row_w[..w_len].copy_from_slice(&prev_strip_w[..w_len]);
-        }
-
-        // Process all tiles in this row
-        for (rx, &(sx0, sx1)) in xs.iter().enumerate() {
-            check_cancelled(cancel)?;
-            let tw = sx1 - sx0;
-            let has_left = rx > 0;
-            let has_right = rx + 1 < xs.len();
-
-            // Extract tile RGB
-            let mut tile_in = vec![0u8; (tw as usize) * (th as usize) * 3];
-            for ty in 0..th as usize {
-                let s_off = ((sy0 as usize + ty) * src_w_us + sx0 as usize) * 3;
-                let d_off = ty * (tw as usize) * 3;
-                let row_bytes = (tw as usize) * 3;
-                tile_in[d_off..d_off + row_bytes]
-                    .copy_from_slice(&src_raw[s_off..s_off + row_bytes]);
-            }
-
-            let tile_out = process_tile(&tile_in, tw, th)?;
-            let out_tw = (tw * scale) as usize;
-            let out_x0 = (sx0 * scale) as usize;
-            ensure!(
-                tile_out.len() == out_tw * out_th * 3,
-                "E_INVALID: 分块输出缓冲尺寸不匹配"
-            );
-
-            // Precompute 1D feathering ramps for this tile
-            let mut wx = vec![1.0f32; out_tw];
-            if has_left {
-                let lim = blend_px.min(out_tw);
-                for x in 0..lim {
-                    wx[x] *= raised_cosine(x, lim);
-                }
-            }
-            if has_right {
-                let lim = blend_px.min(out_tw);
-                for x in 0..lim {
-                    wx[out_tw - 1 - x] *= raised_cosine(x, lim);
-                }
-            }
-
-            let mut wy = vec![1.0f32; out_th];
-            if has_top {
-                let lim = blend_px.min(out_th);
-                for y in 0..lim {
-                    wy[y] *= raised_cosine(y, lim);
-                }
-            }
-            if has_bottom {
-                let lim = blend_px.min(out_th);
-                for y in 0..lim {
-                    wy[out_th - 1 - y] *= raised_cosine(y, lim);
-                }
-            }
-
-            // Accumulate weighted tile into row strip
-            for ty in 0..out_th {
-                let wy_val = wy[ty];
-                let t_row = ty * out_tw * 3;
-                let r_row = ty * dst_w_us;
-                for tx in 0..out_tw {
-                    let w = wy_val * wx[tx];
-                    let tp = t_row + tx * 3;
-                    let rp = r_row + out_x0 + tx;
-                    let rp3 = rp * 3;
-                    row_rgb[rp3] += tile_out[tp] as f32 * w;
-                    row_rgb[rp3 + 1] += tile_out[tp + 1] as f32 * w;
-                    row_rgb[rp3 + 2] += tile_out[tp + 2] as f32 * w;
-                    row_w[rp] += w;
-                }
-            }
-
-            completed += 1;
-            on_tile_done(completed, total_tiles);
-        }
-
-        // Commit finalized rows of this tile row directly into dst_buf
-        let keep_bottom = if has_bottom { blend_px.min(out_th) } else { 0 };
-        let commit_rows = out_th - keep_bottom;
-        for ly in 0..commit_rows {
-            let gy = out_y0 + ly;
-            let d_row = gy * dst_w_us * 3;
-            let r_row = ly * dst_w_us;
-            for x in 0..dst_w_us {
-                let w = row_w[r_row + x];
-                let inv = if w > 1e-6 { 1.0 / w } else { 0.0 };
-                let rp3 = (r_row + x) * 3;
-                let dp3 = d_row + x * 3;
-                dst_buf[dp3] = (row_rgb[rp3] * inv + 0.5).clamp(0.0, 255.0) as u8;
-                dst_buf[dp3 + 1] = (row_rgb[rp3 + 1] * inv + 0.5).clamp(0.0, 255.0) as u8;
-                dst_buf[dp3 + 2] = (row_rgb[rp3 + 2] * inv + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        }
-
-        // Carry bottom overlap strip to the next tile row
-        if keep_bottom > 0 {
-            let start_row = commit_rows;
-            prev_strip_y0 = out_y0 + start_row;
-            prev_strip_h = keep_bottom;
-            prev_strip_rgb = row_rgb[start_row * dst_w_us * 3..].to_vec();
-            prev_strip_w = row_w[start_row * dst_w_us..].to_vec();
-        } else {
-            prev_strip_h = 0;
-            prev_strip_rgb.clear();
-            prev_strip_w.clear();
-        }
-    }
-
-    RgbImage::from_raw(dst_w, dst_h, dst_buf)
-        .ok_or_else(|| anyhow!("E_INTERNAL: 无法构造超分目标图像缓冲"))
+    let _ = validate_output_bounds(src_w, src_h, scale)?;
+    let never_cancel = AtomicBool::new(false);
+    crate::ort_runtime::run_tiled_rgb(
+        src,
+        scale,
+        tile_max,
+        overlap,
+        cancel.unwrap_or(&never_cancel),
+        process_tile,
+        |done, total| on_tile_done(done as usize, total as usize),
+    )
 }
 
 /// Runs end-to-end super-resolution on a local image file and writes the derived file atomically.

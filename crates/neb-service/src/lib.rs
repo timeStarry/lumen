@@ -373,8 +373,12 @@ impl Service {
         let data_dir = data_dir.as_ref();
         std::fs::create_dir_all(data_dir).context("Create application data directory")?;
         let _process_catalog = process_catalog_lock(data_dir, true)?;
+        let ai_packs = neb_core::AiPackManager::open(data_dir);
         let service = Self {
-            core: Arc::new(Core::open(data_dir.join("catalog"))?),
+            core: Arc::new(Core::open_with_ai_packs(
+                data_dir.join("catalog"),
+                ai_packs.clone(),
+            )?),
             storage: Arc::new(Mutex::new(StorageRegistry::open(data_dir.join("storage"))?)),
             ingest: Mutex::new(IngestService::open(data_dir.join("ingest"))?),
             import_progress: ImportProgressTracker::default(),
@@ -394,7 +398,7 @@ impl Service {
             capture_index: capture_index::CaptureIndexController::default(),
             fingerprints: fingerprint::FingerprintController::default(),
             remote_xmp: remote_xmp::RemoteXmpSyncer::new(),
-            ai_packs: neb_core::AiPackManager::open(data_dir),
+            ai_packs,
         };
         service.sync_locations()?;
         if !service.cache.has_other_sessions().unwrap_or(true) {
@@ -1745,6 +1749,8 @@ impl Service {
             let pack = self
                 .ai_packs
                 .install_from_file(pack_id, &path, expected_sha256)?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
             let snapshot = self.ai_packs.snapshot_filtered(false, implemented_only)?;
             return Ok(json!({
                 "pack": pack,
@@ -1758,6 +1764,8 @@ impl Service {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let pack = self.ai_packs.remove(pack_id)?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
             let snapshot = self.ai_packs.snapshot_filtered(false, implemented_only)?;
             return Ok(json!({
                 "pack": pack,
@@ -1767,6 +1775,8 @@ impl Service {
         if command == "ai.runtime.install" {
             let path = PathBuf::from(string(&params, "path")?);
             let runtime = self.ai_packs.install_runtime_from_file(&path)?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
             let snapshot = self.ai_packs.snapshot_filtered(false, true)?;
             return Ok(json!({
                 "runtime": runtime,
@@ -1775,6 +1785,8 @@ impl Service {
         }
         if command == "ai.runtime.remove" {
             let runtime = self.ai_packs.remove_runtime()?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
             let snapshot = self.ai_packs.snapshot_filtered(false, true)?;
             return Ok(json!({
                 "runtime": runtime,

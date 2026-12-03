@@ -1490,6 +1490,20 @@ export default function Viewer(props: {
     }
     await closeImmediate();
   }
+  function openAiSettingsSafely() {
+    if (!props.onOpenAiSettings) return;
+    setSuperResAsset(null);
+    void flushEditAndProceed(() => {
+      void (async () => {
+        if (desktop && viewerEnteredFullscreen) {
+          viewerEnteredFullscreen = false;
+          setIsFullscreen(false);
+          await getCurrentWindow().setFullscreen(false).catch(() => undefined);
+        }
+        props.onOpenAiSettings?.();
+      })();
+    });
+  }
   async function manager() {
     if (props.onClose) await close();
     else
@@ -3409,7 +3423,7 @@ export default function Viewer(props: {
           onDiscardSession={() => void discardEditSession()}
           onSaveWork={() => void saveEditedWork()}
           onSuperRes={() => void openSuperResDialog()}
-          onOpenAiSettings={props.onOpenAiSettings}
+          onOpenAiSettings={props.onOpenAiSettings ? openAiSettingsSafely : undefined}
           onEnsureSaved={async () => {
             await flushEditSave();
           }}
@@ -3494,14 +3508,7 @@ export default function Viewer(props: {
               setSuperResAsset(null);
               container.focus({ preventScroll: true });
             }}
-            onOpenAiSettings={
-              props.onOpenAiSettings
-                ? () => {
-                    setSuperResAsset(null);
-                    props.onOpenAiSettings?.();
-                  }
-                : undefined
-            }
+            onOpenAiSettings={props.onOpenAiSettings ? openAiSettingsSafely : undefined}
             onCompleted={(resp) => {
               setSuperResAsset(null);
               const created = resp.asset ?? null;

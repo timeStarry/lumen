@@ -208,8 +208,19 @@ pub struct AiPackManager {
 
 impl AiPackManager {
     pub fn open(data_dir: &Path) -> Self {
+        let packs_dir = data_dir.join("ai-packs");
+        // Best-effort sweep of Windows DLL tombstone dirs left behind by previous runtime removals.
+        if let Ok(entries) = fs::read_dir(&packs_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with("runtime.removed.") {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
         Self {
-            packs_dir: data_dir.join("ai-packs"),
+            packs_dir,
             cache_dir: data_dir.join("cache").join("ai-denoise"),
         }
     }
@@ -281,6 +292,17 @@ impl AiPackManager {
         Some((rt_path, load_mode, model_path, sha256))
     }
 
+    /// Compact fingerprint tag for preview/cache/ETag invalidation when `denoise_mode == "ai"`.
+    pub fn ai_denoise_fingerprint_tag(&self) -> String {
+        match self.resolved_runtime_and_model("nafnet-denoise") {
+            Some((_, _, _, sha)) => {
+                let prefix = &sha[..sha.len().min(12)];
+                format!(":aidn={prefix}")
+            }
+            None => ":aidn=fallback".to_owned(),
+        }
+    }
+
     fn system_runtime_candidate() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
@@ -306,9 +328,10 @@ impl AiPackManager {
 
         let managed_path = self.packs_dir.join("runtime").join(lib_name);
         let system_path = Self::system_runtime_candidate();
-        let has_system_runtime = system_path
-            .as_ref()
-            .is_some_and(|p| crate::ort_runtime::probe_runtime_cached(p, RuntimeLoadMode::SystemDir).is_ok());
+        // Check System32 presence via filesystem stat ONLY — never eagerly LoadLibrary/CreateEnv
+        // on System32 when a higher-priority env/managed/bundled runtime is active (prevents
+        // dual onnxruntime.dll / DirectML.dll conflicts inside the same process).
+        let has_system_runtime = system_path.is_some();
 
         let mut candidates: Vec<(PathBuf, &'static str, RuntimeLoadMode, bool)> = Vec::new();
         for env_key in ["LUMEN_ORT_LIB", "ORT_DYLIB_PATH"] {
@@ -355,7 +378,7 @@ impl AiPackManager {
             provider: "builtin".to_owned(),
             managed: false,
             source: "none".to_owned(),
-            has_system_runtime,
+            has_system_runtime: false,
             load_mode: RuntimeLoadMode::ManagedDir,
         }
     }
@@ -596,6 +619,8 @@ impl AiPackManager {
                 return Err(err);
             }
         };
+        // Evict any cached OrtRuntime/Session pointing at the old managed DLL BEFORE replacing it.
+        crate::ort_runtime::evict_runtime_under(&rt_dir);
         replace_file_atomically(&tmp, &dest)?;
 
         // On Windows, if DirectML.dll exists beside the imported onnxruntime.dll, copy it safely too.
@@ -625,8 +650,21 @@ impl AiPackManager {
     /// Removes the managed ONNX Runtime directory under `<data_dir>/ai-packs/runtime/`.
     pub fn remove_runtime(&self) -> Result<AiRuntimeStatus> {
         let rt_dir = self.packs_dir.join("runtime");
+        // Drop cached sessions + managed OrtRuntime BEFORE deleting DLLs (required on Windows).
+        crate::ort_runtime::evict_runtime_under(&rt_dir);
         if rt_dir.exists() {
-            fs::remove_dir_all(&rt_dir)?;
+            if let Err(err) = fs::remove_dir_all(&rt_dir) {
+                // On Windows, if an in-flight inference worker still holds an Arc<OrtRuntime>,
+                // move the directory to a tombstone name so it is immediately inactive and swept on next startup.
+                let tombstone = self
+                    .packs_dir
+                    .join(format!("runtime.removed.{}", uuid::Uuid::new_v4()));
+                fs::rename(&rt_dir, &tombstone).with_context(|| {
+                    format!(
+                        "E_IN_USE: 无法移除正在使用的 ONNX 运行库目录 ({err})"
+                    )
+                })?;
+            }
         }
         crate::ort_runtime::clear_runtime_caches();
         Ok(self.snapshot_filtered(false, true)?.runtime)
@@ -670,13 +708,15 @@ impl AiPackManager {
             meta.len() <= MAX_AI_PACK_BYTES,
             "E_LIMIT: Model file exceeds 256 MiB safety limit"
         );
-        if let Some(ext) = source_path.extension().and_then(|e| e.to_str()) {
-            let lower = ext.to_ascii_lowercase();
-            ensure!(
-                matches!(lower.as_str(), "onnx" | "nebpack" | "ort" | "bin"),
-                "E_INVALID: Unsupported model extension '.{ext}' (expected .onnx or .nebpack)"
-            );
-        }
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        ensure!(
+            matches!(ext.as_str(), "onnx" | "nebpack" | "ort" | "bin"),
+            "E_INVALID: Unsupported model extension '.{ext}' (expected .onnx or .nebpack)"
+        );
 
         let pack_dir = self.packs_dir.join(spec.id);
         fs::create_dir_all(&pack_dir)?;
@@ -699,19 +739,15 @@ impl AiPackManager {
             }
         }
         // When ONNX Runtime is available and the pack is a wired image-to-image ONNX slot,
-        // pre-validate the 4D NCHW C=3 signature BEFORE committing so corrupt/mismatched models
-        // are caught immediately at import time instead of failing silently later.
+        // pre-validate the 4D NCHW C=3 signature for ALL extensions BEFORE committing so
+        // corrupt or mismatched models cannot bypass validation via renamed extensions.
         let expected_scale = match spec.id {
             "sr-2x" => Some(2),
             "sr-4x" => Some(4),
             "nafnet-denoise" => Some(1),
             _ => None,
         };
-        let is_onnx_ext = source_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
-        if is_onnx_ext && expected_scale.is_some() {
+        if expected_scale.is_some() {
             if let Some((rt_path, load_mode, _)) = self.resolved_runtime() {
                 if let Err(err) = crate::ort_runtime::validate_image_model(
                     &rt_path,

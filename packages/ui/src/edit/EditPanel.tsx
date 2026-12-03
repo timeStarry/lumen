@@ -9,7 +9,7 @@ import {
   onMount,
   type JSX,
 } from 'solid-js';
-import { AI_PACKS_CHANGED_EVENT, execute, type AiPacksSnapshot } from '../api';
+import { execute, subscribeAiPacksChanged, type AiPacksSnapshot } from '../api';
 import Icon from '../Icon';
 import { describePairBadge, errorMessage, type Asset, type Crop, type PairVariant } from '../model';
 import {
@@ -190,28 +190,51 @@ export default function EditPanel(props: {
     void execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true })
       .then((snap) => setAiPacks(snap))
       .catch(() => undefined);
-    const onPacksChanged = (ev: Event) => {
-      const detail = (ev as CustomEvent<AiPacksSnapshot>).detail;
-      if (detail) {
-        setAiPacks(detail);
-      } else {
-        void execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true })
-          .then((snap) => setAiPacks(snap))
-          .catch(() => undefined);
-      }
-    };
-    window.addEventListener(AI_PACKS_CHANGED_EVENT, onPacksChanged);
-    onCleanup(() => window.removeEventListener(AI_PACKS_CHANGED_EVENT, onPacksChanged));
+    const unsub = subscribeAiPacksChanged((snap) => setAiPacks(snap));
+    onCleanup(unsub);
   });
 
-  const nafnetPack = createMemo(() =>
-    aiPacks()?.packs.find((p) => p.id === 'nafnet-denoise') ?? null,
+  const nafnetPack = createMemo(
+    () => aiPacks()?.packs.find((p) => p.id === 'nafnet-denoise') ?? null,
   );
   const aiDenoiseReady = createMemo(
-    () =>
-      Boolean(aiPacks()?.runtime.runtime_available) &&
-      nafnetPack()?.status === 'installed',
+    () => Boolean(aiPacks()?.runtime.runtime_available) && nafnetPack()?.status === 'installed',
   );
+  const aiDenoiseStatusCopy = createMemo(() => {
+    const snap = aiPacks();
+    if (!snap) {
+      return { text: '正在检测本地 AI 降噪引擎…', linkLabel: '' };
+    }
+    if (aiDenoiseReady()) {
+      return {
+        text: `本地 AI · ONNX ${snap.runtime.provider || 'CPU'}（编辑中为实时近似预览；完成后的高分预览、导出与超分生效，底图自动缓存）`,
+        linkLabel: '',
+      };
+    }
+    const pack = nafnetPack();
+    if (pack?.status === 'corrupted') {
+      return {
+        text: 'NAFNet 模型校验异常，已回退内置快速小波降噪',
+        linkLabel: '重新导入 →',
+      };
+    }
+    if (pack?.status === 'installed' && !snap.runtime.runtime_available) {
+      return {
+        text: '未检测到 ONNX 运行库，当前已回退内置快速小波降噪',
+        linkLabel: '配置运行库 →',
+      };
+    }
+    if (snap.runtime.runtime_available && pack?.status !== 'installed') {
+      return {
+        text: '未安装 NAFNet 深度降噪模型，当前已回退内置快速小波降噪',
+        linkLabel: '导入模型 →',
+      };
+    }
+    return {
+      text: '未安装 NAFNet 模型与 ONNX 运行库，当前已回退内置快速小波降噪',
+      linkLabel: '前往配置 →',
+    };
+  });
 
   const currentAutoMeta = createMemo<AutoHistoryMeta | null>(() => {
     const meta = props.historyEntry?.autoMeta ?? null;
@@ -1432,22 +1455,19 @@ export default function EditPanel(props: {
           <Show when={props.recipe.detail.denoise_mode === 'ai'}>
             <div
               class="edit-ai-denoise-status"
-              classList={{ 'is-ready': aiDenoiseReady(), 'is-fallback': !aiDenoiseReady() }}
+              classList={{
+                'is-ready': aiDenoiseReady(),
+                'is-fallback': Boolean(aiPacks()) && !aiDenoiseReady(),
+              }}
             >
-              <span class="edit-ai-denoise-text">
-                {aiDenoiseReady()
-                  ? `本地 AI · ONNX ${aiPacks()?.runtime.provider || 'CPU'}（自动缓存降噪底图）`
-                  : nafnetPack()?.status === 'corrupted'
-                    ? 'NAFNet 模型校验异常，已回退内置快速小波降噪'
-                    : '未安装 NAFNet 模型或 ONNX 运行库，已回退内置快速小波降噪'}
-              </span>
-              <Show when={!aiDenoiseReady() && props.onOpenAiSettings}>
+              <span class="edit-ai-denoise-text">{aiDenoiseStatusCopy().text}</span>
+              <Show when={aiDenoiseStatusCopy().linkLabel && props.onOpenAiSettings}>
                 <button
                   type="button"
                   class="edit-ai-denoise-link"
                   onClick={() => props.onOpenAiSettings?.()}
                 >
-                  导入模型 →
+                  {aiDenoiseStatusCopy().linkLabel}
                 </button>
               </Show>
             </div>

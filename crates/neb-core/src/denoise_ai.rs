@@ -13,14 +13,17 @@
 //! - Gallery small thumbnails (`allow_compute = false`) reuse warm cache if present and never
 //!   trigger cold ONNX inference while scrolling.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use image::RgbImage;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ColorType, ImageEncoder, RgbImage};
 use sha2::{Digest, Sha256};
 
 use crate::ai_packs::AiPackManager;
@@ -41,6 +44,8 @@ pub struct AiDenoiseContext<'a> {
     pub source_fingerprint: String,
     /// Preview/export scale bucket (`"p2560"`, `"full"`, `"thumb"`, etc.).
     pub tier_tag: &'static str,
+    /// Decode pipeline discriminator (`"raw"`, `"embedded"`, `"raster"`).
+    pub decode_source: &'static str,
     /// When `false` (gallery thumbnails), only warm cache entries are used — never cold ONNX.
     pub allow_compute: bool,
 }
@@ -58,6 +63,14 @@ struct MemCacheEntry {
 }
 
 static MEM_CACHE: OnceLock<Mutex<VecDeque<MemCacheEntry>>> = OnceLock::new();
+
+/// Fast check used by thumbnail paths to skip registry/stat I/O when no AI denoise frames are hot.
+pub fn has_memory_cache_entries() -> bool {
+    MEM_CACHE
+        .get()
+        .and_then(|c| c.lock().ok())
+        .is_some_and(|g| !g.is_empty())
+}
 
 /// Clears the 2-frame in-memory AI denoise hot cache (e.g. when pack is removed/replaced).
 pub fn clear_memory_cache() {
@@ -91,20 +104,34 @@ fn mem_cache_put(key: String, image: Arc<RgbImage>) {
     }
 }
 
+fn gamut_tag(g: KnownGamut) -> &'static str {
+    match g {
+        KnownGamut::Srgb => "srgb",
+        KnownGamut::DisplayP3 => "p3",
+        KnownGamut::AdobeRgb => "adobergb",
+    }
+}
+
 fn compute_cache_key(
     source_fingerprint: &str,
     model_sha256: &str,
     tier_tag: &str,
+    decode_source: &str,
+    source_gamut: KnownGamut,
     w: u32,
     h: u32,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"lumen-ai-denoise-v1|");
+    hasher.update(b"lumen-ai-denoise-v2|");
     hasher.update(source_fingerprint.as_bytes());
     hasher.update(b"|");
     hasher.update(model_sha256.as_bytes());
     hasher.update(b"|");
     hasher.update(tier_tag.as_bytes());
+    hasher.update(b"|");
+    hasher.update(decode_source.as_bytes());
+    hasher.update(b"|");
+    hasher.update(gamut_tag(source_gamut).as_bytes());
     hasher.update(format!("|{w}x{h}").as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -120,6 +147,10 @@ fn load_disk_cached_rgb(ai_packs: &AiPackManager, key: &str, w: u32, h: u32) -> 
     }
     let img = image::open(&path).ok()?.to_rgb8();
     if img.width() == w && img.height() == h {
+        // Touch mtime on hit so `prune_disk_cache` evicts true LRU instead of FIFO.
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
         Some(img)
     } else {
         let _ = fs::remove_file(&path);
@@ -134,18 +165,30 @@ fn store_disk_cached_rgb(ai_packs: &AiPackManager, key: &str, rgb: &RgbImage) {
     }
     let final_path = disk_cache_path(ai_packs, key);
     let tmp_path = dir.join(format!("{key}.{}.tmp.png", uuid::Uuid::new_v4()));
-    if rgb.save_with_format(&tmp_path, image::ImageFormat::Png).is_ok() {
-        if fs::rename(&tmp_path, &final_path).is_err() {
-            let _ = fs::remove_file(&final_path);
-            let _ = fs::rename(&tmp_path, &final_path);
-        }
-        prune_disk_cache(dir, DISK_CACHE_LIMIT_BYTES);
-    } else {
+    let encoded_ok = File::create(&tmp_path)
+        .ok()
+        .and_then(|file| {
+            let writer = BufWriter::new(file);
+            let encoder =
+                PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive);
+            encoder
+                .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+                .ok()
+        })
+        .is_some();
+    if !encoded_ok {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    // Cache entries for the same key are content-idempotent: if a concurrent writer already
+    // committed `final_path`, simply discard our temp file without deleting theirs.
+    if fs::rename(&tmp_path, &final_path).is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
+    prune_disk_cache(dir, DISK_CACHE_LIMIT_BYTES, &final_path);
 }
 
-fn prune_disk_cache(dir: &std::path::Path, limit_bytes: u64) {
+fn prune_disk_cache(dir: &Path, limit_bytes: u64, keep_path: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -154,6 +197,13 @@ fn prune_disk_cache(dir: &std::path::Path, limit_bytes: u64) {
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
+            continue;
+        }
+        let is_tmp = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".tmp.png"));
+        if is_tmp {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -165,7 +215,9 @@ fn prune_disk_cache(dir: &std::path::Path, limit_bytes: u64) {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             total = total.saturating_add(len);
-            files.push((path, len, mtime));
+            if path != keep_path {
+                files.push((path, len, mtime));
+            }
         }
     }
     if total <= limit_bytes {
@@ -195,10 +247,21 @@ pub fn resolve_ai_denoised_base(
     if w == 0 || h == 0 {
         return None;
     }
+    if !ctx.allow_compute && !has_memory_cache_entries() {
+        return None;
+    }
     let (rt_path, load_mode, model_path, model_sha256) =
         ctx.ai_packs.resolved_runtime_and_model(NAFNET_PACK_ID)?;
 
-    let cache_key = compute_cache_key(&ctx.source_fingerprint, &model_sha256, ctx.tier_tag, w, h);
+    let cache_key = compute_cache_key(
+        &ctx.source_fingerprint,
+        &model_sha256,
+        ctx.tier_tag,
+        ctx.decode_source,
+        source_gamut,
+        w,
+        h,
+    );
     if let Some(hit) = mem_cache_get(&cache_key) {
         return Some(AiDenoiseOutcome {
             clean_rgb: hit,
@@ -223,12 +286,13 @@ pub fn resolve_ai_denoised_base(
     let provider = session.provider().to_owned();
 
     // Open-source NAFNet weights are trained in sRGB gamma domain.
-    let srgb_in = if source_gamut == KnownGamut::Srgb {
-        src.clone()
+    // Borrow `src` directly when already sRGB to avoid a full-frame RGB clone (~135 MB at 45MP).
+    let srgb_in: Cow<'_, RgbImage> = if source_gamut == KnownGamut::Srgb {
+        Cow::Borrowed(src)
     } else {
         let mut copy = src.clone();
         convert_rgb_image(&mut copy, source_gamut, KnownGamut::Srgb);
-        copy
+        Cow::Owned(copy)
     };
 
     let tile_max = session
@@ -239,7 +303,7 @@ pub fn resolve_ai_denoised_base(
     let cancel = AtomicBool::new(false);
 
     let mut clean_rgb = run_tiled_rgb(
-        &srgb_in,
+        srgb_in.as_ref(),
         1,
         tile_max,
         overlap,
@@ -265,33 +329,34 @@ pub fn resolve_ai_denoised_base(
     })
 }
 
-/// Blends original linear RGB (`src_lin`) toward AI-denoised linear RGB (`clean_lin`) in
-/// opponent `(Y, Cr, Cb)` space so `chroma`, `luma`, and `detail` sliders adjust instantaneously
-/// without re-running ONNX inference.
-pub fn blend_ai_denoise_linear(
+/// Blends original linear RGB (`src_lin`) toward AI-denoised sRGB/gamut `u8` buffer (`clean_raw`)
+/// via the precomputed 256-entry `eotf` LUT in opponent `(Y, Cr, Cb)` space — zero intermediate
+/// `Vec<f32>` allocation (~545 MB peak RAM saved at 45MP).
+pub fn blend_ai_denoise_with_eotf(
     src_lin: &mut [f32],
-    clean_lin: &[f32],
+    clean_raw: &[u8],
+    eotf: &[f32; 256],
     chroma_nr: f32,
     luma_nr: f32,
     detail_preserve: f32,
 ) {
     let alpha_c = chroma_nr.clamp(0.0, 1.0);
-    // Detail preservation pulls back luma smoothing slightly so skin/foliage avoid plastic look.
-    let detail_factor = (1.15 - 0.55 * detail_preserve.clamp(0.0, 1.0)).clamp(0.25, 1.0);
+    // Smooth monotonic detail preservation across the full 0..100 slider range (zero deadzone).
+    let detail_factor = (1.0 - 0.65 * detail_preserve.clamp(0.0, 1.0)).clamp(0.35, 1.0);
     let alpha_y = (luma_nr.clamp(0.0, 1.0) * detail_factor).clamp(0.0, 1.0);
     if alpha_c <= 1e-4 && alpha_y <= 1e-4 {
         return;
     }
 
-    let n = (src_lin.len() / 3).min(clean_lin.len() / 3);
+    let n = (src_lin.len() / 3).min(clean_raw.len() / 3);
     for i in 0..n {
         let p = i * 3;
         let sr = src_lin[p];
         let sg = src_lin[p + 1];
         let sb = src_lin[p + 2];
-        let dr = clean_lin[p];
-        let dg = clean_lin[p + 1];
-        let db = clean_lin[p + 2];
+        let dr = eotf[clean_raw[p] as usize];
+        let dg = eotf[clean_raw[p + 1] as usize];
+        let db = eotf[clean_raw[p + 2] as usize];
 
         let sy = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
         let dy = 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
@@ -315,7 +380,7 @@ pub fn blend_ai_denoise_linear(
 }
 
 /// Builds a fast, filesystem-safe fingerprint for a local file (`canonical_path + len + mtime`).
-pub fn fingerprint_for_path(path: &std::path::Path) -> String {
+pub fn fingerprint_for_path(path: &Path) -> String {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (len, mtime) = fs::metadata(path)
         .map(|m| {

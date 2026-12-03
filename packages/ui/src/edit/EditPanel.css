@@ -695,13 +695,15 @@
 }
 
 .edit-ai-denoise-status.is-ready {
-  border-color: var(--nl-tint-info-strong);
-  color: var(--nl-info);
+  border-color: var(--nl-pick);
+  color: var(--nl-pick);
 }
 
 .edit-ai-denoise-link {
   border: 0;
-  padding: 0;
+  padding: var(--nl-s-1) var(--nl-s-1);
+  margin: calc(var(--nl-s-1) * -1);
+  border-radius: var(--nl-r-xs);
   background: transparent;
   color: var(--nl-info);
   font-size: var(--nl-t-11);
@@ -710,4 +712,9 @@
 
 .edit-ai-denoise-link:hover {
   text-decoration: underline;
+}
+
+.edit-ai-denoise-link:focus-visible {
+  outline: 2px solid var(--nl-ring);
+  outline-offset: 1px;
 }

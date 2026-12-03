@@ -1116,6 +1116,7 @@ pub fn preview_with_edit_ai(
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let rgb = frame.image.to_rgb8();
+    let decode_source = if prefer_raw { "raw" } else { "embedded" };
     let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
         ai_packs: packs,
         source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
@@ -1124,6 +1125,7 @@ pub fn preview_with_edit_ai(
             PreviewTier::P2560 => "p2560",
             _ => "thumb",
         },
+        decode_source,
         // Never trigger cold ONNX denoise on gallery small thumbnails while scrolling.
         allow_compute: matches!(tier, PreviewTier::P2560 | PreviewTier::Full),
     });
@@ -2142,6 +2144,7 @@ pub(crate) fn render_edited_rgb_for_export_ai(
             ai_packs: packs,
             source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
             tier_tag: "full",
+            decode_source: "full_decode",
             allow_compute: true,
         });
         pipeline::apply_edit_recipe_with_ai(
@@ -2236,6 +2239,7 @@ pub fn export_with_edit_ai(
             ai_packs: packs,
             source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
             tier_tag: "full",
+            decode_source: "full_decode",
             allow_compute: true,
         });
         let edited = pipeline::apply_edit_recipe_with_ai(

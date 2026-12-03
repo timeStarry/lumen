@@ -203,6 +203,56 @@ export interface CliProbeResult {
 }
 
 export const AI_PACKS_CHANGED_EVENT = 'lumen-ai-packs-changed';
+export const AI_OPEN_SETTINGS_EVENT = 'lumen-open-ai-settings';
+
+export function broadcastAiPacksChanged(snapshot: AiPacksSnapshot): void {
+  window.dispatchEvent(new CustomEvent(AI_PACKS_CHANGED_EVENT, { detail: snapshot }));
+  if (desktop) {
+    void import('@tauri-apps/api/event')
+      .then(({ emit }) => emit(AI_PACKS_CHANGED_EVENT, snapshot))
+      .catch(() => undefined);
+  }
+}
+
+export function subscribeAiPacksChanged(handler: (snapshot: AiPacksSnapshot) => void): () => void {
+  const onLocal = (ev: Event) => {
+    const detail = (ev as CustomEvent<AiPacksSnapshot>).detail;
+    if (detail) handler(detail);
+  };
+  window.addEventListener(AI_PACKS_CHANGED_EVENT, onLocal);
+  let unlistenTauri: (() => void) | null = null;
+  let active = true;
+  if (desktop) {
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<AiPacksSnapshot>(AI_PACKS_CHANGED_EVENT, (event) => {
+          if (active && event.payload) handler(event.payload);
+        }),
+      )
+      .then((unlisten) => {
+        if (!active) unlisten();
+        else unlistenTauri = unlisten;
+      })
+      .catch(() => undefined);
+  }
+  return () => {
+    active = false;
+    window.removeEventListener(AI_PACKS_CHANGED_EVENT, onLocal);
+    unlistenTauri?.();
+  };
+}
+
+export async function requestOpenAiSettingsInManager(): Promise<void> {
+  if (!desktop) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const { emit } = await import('@tauri-apps/api/event');
+    await invoke('show_manager');
+    await emit(AI_OPEN_SETTINGS_EVENT, { hash: '#settings-ai' });
+  } catch {
+    /* Standalone viewer stays usable if manager launch fails. */
+  }
+}
 
 export type AiPackCategory = 'level' | 'tone' | 'denoise' | 'super_res';
 export type AiPackStatus = 'not_installed' | 'installed' | 'corrupted';
