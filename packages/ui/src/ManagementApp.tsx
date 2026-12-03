@@ -2433,6 +2433,7 @@ export default function ManagementApp() {
       !event.altKey &&
       event.key === ','
     ) {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       event.preventDefault();
       history.replaceState(null, '', '#settings-appearance');
       window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -2440,6 +2441,7 @@ export default function ManagementApp() {
       return;
     }
     if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       event.preventDefault();
       history.replaceState(null, '', '#settings-shortcuts');
       window.dispatchEvent(new HashChangeEvent('hashchange'));

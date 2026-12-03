@@ -424,6 +424,9 @@ export default function Settings(props: {
   function updateQuery(next: string) {
     setQuery(next);
     setShowAllShortcuts(false);
+    if (next.trim().length > 0 && stageRef) {
+      stageRef.scrollTop = 0;
+    }
   }
 
   function clearHighlight() {
