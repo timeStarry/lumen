@@ -659,3 +659,55 @@
 .edit-reset-all-btn:not(:disabled):hover {
   color: var(--nl-reject);
 }
+
+.edit-denoise-engine {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-1);
+}
+
+.edit-denoise-engine-label {
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-2);
+}
+
+.edit-denoise-engine .nl-seg {
+  width: 100%;
+}
+
+.edit-denoise-engine .nl-seg button {
+  flex: 1;
+  justify-content: center;
+}
+
+.edit-ai-denoise-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--nl-s-1);
+  padding: var(--nl-s-2) var(--nl-s-3);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-sm);
+  background: var(--nl-canvas);
+  font-size: var(--nl-t-11);
+  line-height: 1.45;
+  color: var(--nl-text-2);
+}
+
+.edit-ai-denoise-status.is-ready {
+  border-color: var(--nl-tint-info-strong);
+  color: var(--nl-info);
+}
+
+.edit-ai-denoise-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--nl-info);
+  font-size: var(--nl-t-11);
+  cursor: pointer;
+}
+
+.edit-ai-denoise-link:hover {
+  text-decoration: underline;
+}

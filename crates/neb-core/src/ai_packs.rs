@@ -104,8 +104,8 @@ pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
         filename: "nafnet_denoise_v1.onnx",
         estimated_bytes: 28_500_000,
         fallback_engine: "builtin:haar_mad",
-        implemented: false,
-        description: "针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪，中间产物仅存受管缓存，绝不污染照片目录。",
+        implemented: true,
+        description: "针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪（支持 DirectML/CoreML 加速），中间底图仅存受管缓存，绝不污染照片目录。",
     },
 ];
 
@@ -141,6 +141,12 @@ pub struct AiRuntimeStatus {
     pub runtime_available: bool,
     #[serde(default)]
     pub runtime_managed: bool,
+    /// Where the active runtime came from: `"env" | "managed" | "bundled" | "system" | "none"`.
+    #[serde(default)]
+    pub runtime_source: String,
+    /// True when an OS-provided runtime (e.g. Windows System32) is available as fallback.
+    #[serde(default)]
+    pub has_system_runtime: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +187,17 @@ pub struct AiPackView {
 pub struct AiPacksSnapshot {
     pub runtime: AiRuntimeStatus,
     pub packs: Vec<AiPackView>,
+}
+
+struct RuntimeCandidateResolution {
+    available: bool,
+    path: Option<String>,
+    version: Option<String>,
+    provider: String,
+    managed: bool,
+    source: String,
+    has_system_runtime: bool,
+    load_mode: crate::ort_runtime::RuntimeLoadMode,
 }
 
 #[derive(Debug, Clone)]
@@ -236,14 +253,49 @@ impl AiPackManager {
     }
 
     /// Detects the first valid ONNX Runtime shared library candidate on this machine
-    /// (env override -> managed `<data_dir>/ai-packs/runtime/` -> sibling of binary),
-    /// using process-cached probing so a broken env var never shadows a valid managed runtime.
+    /// (`LUMEN_ORT_LIB`/`ORT_DYLIB_PATH` -> managed `<data_dir>/ai-packs/runtime/`
+    /// -> sibling of binary -> Windows `%SystemRoot%\System32\onnxruntime.dll`),
+    /// using process-cached probing so a broken candidate never shadows a valid fallback.
     pub fn detect_runtime(&self) -> (bool, Option<String>) {
-        let (ok, path, _, _, _) = self.probe_runtime_candidates();
-        (ok, path)
+        let probe = self.probe_runtime_candidates();
+        (probe.available, probe.path)
     }
 
-    fn probe_runtime_candidates(&self) -> (bool, Option<String>, Option<String>, String, bool) {
+    /// Resolves the active ONNX Runtime path, load mode, and execution provider if available.
+    pub fn resolved_runtime(&self) -> Option<(PathBuf, crate::ort_runtime::RuntimeLoadMode, String)> {
+        let probe = self.probe_runtime_candidates();
+        if probe.available {
+            Some((PathBuf::from(probe.path?), probe.load_mode, probe.provider))
+        } else {
+            None
+        }
+    }
+
+    /// Resolves `(runtime_path, load_mode, model_path, model_sha256)` when both runtime and `pack_id` are ready.
+    pub fn resolved_runtime_and_model(
+        &self,
+        pack_id: &str,
+    ) -> Option<(PathBuf, crate::ort_runtime::RuntimeLoadMode, PathBuf, String)> {
+        let (rt_path, load_mode, _) = self.resolved_runtime()?;
+        let (model_path, sha256) = self.resolve_installed_pack_with_hash(pack_id)?;
+        Some((rt_path, load_mode, model_path, sha256))
+    }
+
+    fn system_runtime_candidate() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))?;
+            let path = PathBuf::from(root).join("System32").join("onnxruntime.dll");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn probe_runtime_candidates(&self) -> RuntimeCandidateResolution {
+        use crate::ort_runtime::RuntimeLoadMode;
+
         let lib_name = if cfg!(target_os = "windows") {
             "onnxruntime.dll"
         } else if cfg!(target_os = "macos") {
@@ -253,33 +305,59 @@ impl AiPackManager {
         };
 
         let managed_path = self.packs_dir.join("runtime").join(lib_name);
-        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        let system_path = Self::system_runtime_candidate();
+        let has_system_runtime = system_path
+            .as_ref()
+            .is_some_and(|p| crate::ort_runtime::probe_runtime_cached(p, RuntimeLoadMode::SystemDir).is_ok());
+
+        let mut candidates: Vec<(PathBuf, &'static str, RuntimeLoadMode, bool)> = Vec::new();
         for env_key in ["LUMEN_ORT_LIB", "ORT_DYLIB_PATH"] {
             if let Some(raw) = std::env::var_os(env_key) {
                 let candidate = PathBuf::from(raw);
                 if candidate.is_file() {
-                    candidates.push((candidate, false));
+                    candidates.push((candidate, "env", RuntimeLoadMode::ManagedDir, false));
                 }
             }
         }
         if managed_path.is_file() {
-            candidates.push((managed_path, true));
+            candidates.push((managed_path, "managed", RuntimeLoadMode::ManagedDir, true));
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let sibling = dir.join(lib_name);
                 if sibling.is_file() {
-                    candidates.push((sibling, false));
+                    candidates.push((sibling, "bundled", RuntimeLoadMode::ManagedDir, false));
                 }
             }
         }
+        if let Some(sys) = system_path {
+            candidates.push((sys, "system", RuntimeLoadMode::SystemDir, false));
+        }
 
-        for (candidate, is_managed) in candidates {
-            if let Ok(probe) = crate::super_res::ort_ffi::probe_runtime_cached(&candidate) {
-                return (true, probe.path, probe.version, probe.provider, is_managed);
+        for (candidate, source, load_mode, is_managed) in candidates {
+            if let Ok(probe) = crate::ort_runtime::probe_runtime_cached(&candidate, load_mode) {
+                return RuntimeCandidateResolution {
+                    available: true,
+                    path: probe.path,
+                    version: probe.version,
+                    provider: probe.provider,
+                    managed: is_managed,
+                    source: source.to_owned(),
+                    has_system_runtime,
+                    load_mode,
+                };
             }
         }
-        (false, None, None, "builtin".to_owned(), false)
+        RuntimeCandidateResolution {
+            available: false,
+            path: None,
+            version: None,
+            provider: "builtin".to_owned(),
+            managed: false,
+            source: "none".to_owned(),
+            has_system_runtime,
+            load_mode: RuntimeLoadMode::ManagedDir,
+        }
     }
 
     fn inspect_pack(
@@ -399,8 +477,7 @@ impl AiPackManager {
         implemented_only: bool,
     ) -> Result<AiPacksSnapshot> {
         let registry = self.load_registry()?;
-        let (runtime_available, runtime_path, runtime_version, provider, runtime_managed) =
-            self.probe_runtime_candidates();
+        let rt = self.probe_runtime_candidates();
 
         let mut packs = Vec::with_capacity(AI_PACK_CATALOG.len());
         let mut total_installed_bytes = 0u64;
@@ -412,7 +489,7 @@ impl AiPackManager {
             let view = self.inspect_pack(
                 spec,
                 registry.packs.get(spec.id),
-                runtime_available,
+                rt.available,
                 verify_hashes,
             );
             if view.status == AiPackStatus::Installed {
@@ -424,11 +501,13 @@ impl AiPackManager {
         }
         Ok(AiPacksSnapshot {
             runtime: AiRuntimeStatus {
-                runtime_available,
-                runtime_managed,
-                runtime_path,
-                runtime_version,
-                provider,
+                runtime_available: rt.available,
+                runtime_managed: rt.managed,
+                runtime_source: rt.source,
+                has_system_runtime: rt.has_system_runtime,
+                runtime_path: rt.path,
+                runtime_version: rt.version,
+                provider: rt.provider,
                 packs_dir: self.packs_dir.to_string_lossy().into_owned(),
                 cache_dir: self.cache_dir.to_string_lossy().into_owned(),
                 total_installed_bytes,
@@ -438,8 +517,8 @@ impl AiPackManager {
         })
     }
 
-    /// Resolves the on-disk `.onnx` model path if `pack_id` is installed and intact.
-    pub fn resolve_installed_pack_path(&self, pack_id: &str) -> Option<PathBuf> {
+    /// Resolves the on-disk `.onnx` model path and recorded SHA-256 if `pack_id` is installed and intact.
+    pub fn resolve_installed_pack_with_hash(&self, pack_id: &str) -> Option<(PathBuf, String)> {
         let spec = find_pack_spec(pack_id)?;
         let registry = self.load_registry().ok()?;
         let rec = registry.packs.get(pack_id)?;
@@ -451,10 +530,15 @@ impl AiPackManager {
         let model_path = self.packs_dir.join(spec.id).join(safe_name);
         let meta = fs::metadata(&model_path).ok()?;
         if meta.len() == rec.size_bytes && meta.len() > 0 {
-            Some(model_path)
+            Some((model_path, rec.sha256.clone()))
         } else {
             None
         }
+    }
+
+    /// Resolves the on-disk `.onnx` model path if `pack_id` is installed and intact.
+    pub fn resolve_installed_pack_path(&self, pack_id: &str) -> Option<PathBuf> {
+        self.resolve_installed_pack_with_hash(pack_id).map(|(p, _)| p)
     }
 
     /// Imports an ONNX Runtime shared library (`onnxruntime.dll` / `.dylib` / `.so`) into
@@ -505,7 +589,7 @@ impl AiPackManager {
             return Err(err);
         }
         // Probe only AFTER isolating the file inside Lumen's managed runtime directory
-        let probe = match crate::super_res::ort_ffi::probe_runtime_lib(&tmp) {
+        let probe = match crate::ort_runtime::probe_runtime_lib(&tmp) {
             Ok(p) => p,
             Err(err) => {
                 let _ = fs::remove_file(&tmp);
@@ -529,6 +613,8 @@ impl AiPackManager {
             }
         }
 
+        crate::ort_runtime::clear_runtime_caches();
+
         let mut snap = self.snapshot_filtered(false, true)?;
         if snap.runtime.runtime_version.is_none() {
             snap.runtime.runtime_version = probe.version;
@@ -542,6 +628,7 @@ impl AiPackManager {
         if rt_dir.exists() {
             fs::remove_dir_all(&rt_dir)?;
         }
+        crate::ort_runtime::clear_runtime_caches();
         Ok(self.snapshot_filtered(false, true)?.runtime)
     }
 
@@ -611,7 +698,41 @@ impl AiPackManager {
                 );
             }
         }
+        // When ONNX Runtime is available and the pack is a wired image-to-image ONNX slot,
+        // pre-validate the 4D NCHW C=3 signature BEFORE committing so corrupt/mismatched models
+        // are caught immediately at import time instead of failing silently later.
+        let expected_scale = match spec.id {
+            "sr-2x" => Some(2),
+            "sr-4x" => Some(4),
+            "nafnet-denoise" => Some(1),
+            _ => None,
+        };
+        let is_onnx_ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+        if is_onnx_ext && expected_scale.is_some() {
+            if let Some((rt_path, load_mode, _)) = self.resolved_runtime() {
+                if let Err(err) = crate::ort_runtime::validate_image_model(
+                    &rt_path,
+                    load_mode,
+                    &tmp,
+                    expected_scale,
+                ) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
+        }
+
         replace_file_atomically(&tmp, &dest)?;
+        crate::ort_runtime::clear_session_cache();
+        if spec.category == AiPackCategory::Denoise {
+            crate::denoise_ai::clear_memory_cache();
+            if self.cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.cache_dir);
+            }
+        }
 
         let mut registry = self.load_registry()?;
         let source_label = source_path
@@ -643,9 +764,13 @@ impl AiPackManager {
         if pack_dir.exists() {
             fs::remove_dir_all(&pack_dir)?;
         }
-        if spec.category == AiPackCategory::Denoise && self.cache_dir.exists() {
-            let _ = fs::remove_dir_all(&self.cache_dir);
+        if spec.category == AiPackCategory::Denoise {
+            crate::denoise_ai::clear_memory_cache();
+            if self.cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.cache_dir);
+            }
         }
+        crate::ort_runtime::clear_session_cache();
         let mut registry = self.load_registry()?;
         registry.packs.remove(spec.id);
         self.save_registry(&registry)?;

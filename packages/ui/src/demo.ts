@@ -112,10 +112,10 @@ const demoAiPacks: AiPackView[] = [
     version: '1.0.0',
     filename: 'nafnet_denoise_v1.onnx',
     estimated_bytes: 28_500_000,
-    description: '针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪，中间产物仅存受管缓存，绝不污染照片目录。',
+    description: '针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪（支持 DirectML/CoreML 加速），中间底图仅存受管缓存，绝不污染照片目录。',
     fallback_engine: 'builtin:haar_mad',
     active_engine: 'builtin:haar_mad',
-    implemented: false,
+    implemented: true,
     status: 'not_installed',
   },
 ];
@@ -134,6 +134,8 @@ function demoAiPacksSnapshot(implementedOnly = true): AiPacksSnapshot {
     runtime: {
       runtime_available: demoRuntimeAvailable,
       runtime_managed: demoRuntimeAvailable,
+      runtime_source: demoRuntimeAvailable ? 'managed' : 'none',
+      has_system_runtime: false,
       runtime_path: demoRuntimePath,
       runtime_version: demoRuntimeAvailable ? '1.19.2' : null,
       provider: demoRuntimeAvailable ? 'DirectML' : 'builtin',

@@ -8,7 +8,7 @@ export type CommandAction =
   | { type: 'library-overview' }
   | { type: 'open-import' }
   | { type: 'open-storage' }
-  | { type: 'open-settings'; section: 'general' | 'cache' | 'shortcuts' | 'about' }
+  | { type: 'open-settings'; section: 'general' | 'edit' | 'cache' | 'ai' | 'shortcuts' | 'about' }
   | { type: 'select-collection'; collectionId: string }
   | { type: 'create-collection'; kind: 'manual' | 'smart' }
   | { type: 'select-folder'; path: string }
@@ -122,10 +122,19 @@ export function buildCommandItems(source: CommandPaletteSource): CommandItem[] {
       category: 'action',
       categoryLabel: '导航与操作',
       title: '设置 · 外观与浏览',
-      subtitle: '主题色、网格密度与 XMP 伴随文件同步策略',
+      subtitle: '主题色、动效、默认排序与选片浏览偏好',
       shortcut: '⌘,',
-      keywords: ['settings', 'theme', 'xmp', '设置', '外观', '主题'],
+      keywords: ['settings', 'theme', 'sort', '设置', '外观', '主题', '浏览'],
       action: { type: 'open-settings', section: 'general' },
+    },
+    {
+      id: 'act:settings-edit',
+      category: 'action',
+      categoryLabel: '导航与操作',
+      title: '设置 · 编辑与导出',
+      subtitle: 'RAW+JPG 默认编辑目标、XMP 伴随文件同步与成片导出目录',
+      keywords: ['edit', 'export', 'raw', 'xmp', 'jpg', '编辑', '导出', '成片'],
+      action: { type: 'open-settings', section: 'edit' },
     },
     {
       id: 'act:settings-cache',
@@ -135,6 +144,15 @@ export function buildCommandItems(source: CommandPaletteSource): CommandItem[] {
       subtitle: '管理本地预览与远端缓存配额、清理与目录迁移',
       keywords: ['cache', 'offline', 'quota', '缓存', '离线', '清理'],
       action: { type: 'open-settings', section: 'cache' },
+    },
+    {
+      id: 'act:settings-ai',
+      category: 'action',
+      categoryLabel: '导航与操作',
+      title: '设置 · 智能与 AI',
+      subtitle: 'ONNX 推理运行时、本地超分/降噪模型与 lumen-cli 集成',
+      keywords: ['ai', 'onnx', 'superres', 'denoise', 'cli', '智能', '超分', '降噪', '模型'],
+      action: { type: 'open-settings', section: 'ai' },
     },
     {
       id: 'act:settings-shortcuts',

@@ -1079,6 +1079,16 @@ pub fn preview_with_edit(
     tier: PreviewTier,
     prefer_raw: bool,
 ) -> Result<PreviewImage> {
+    preview_with_edit_ai(path, edit, tier, prefer_raw, None)
+}
+
+pub fn preview_with_edit_ai(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    tier: PreviewTier,
+    prefer_raw: bool,
+    ai_packs: Option<&crate::ai_packs::AiPackManager>,
+) -> Result<PreviewImage> {
     let Some(recipe) = edit.filter(|r| !r.is_identity()) else {
         return preview_with_options(path, None, tier, prefer_raw);
     };
@@ -1106,7 +1116,19 @@ pub fn preview_with_edit(
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let rgb = frame.image.to_rgb8();
-    let edited = pipeline::apply_edit_recipe(&rgb, recipe, src_gamut, src_gamut);
+    let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
+        ai_packs: packs,
+        source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+        tier_tag: match tier {
+            PreviewTier::Full => "full",
+            PreviewTier::P2560 => "p2560",
+            _ => "thumb",
+        },
+        // Never trigger cold ONNX denoise on gallery small thumbnails while scrolling.
+        allow_compute: matches!(tier, PreviewTier::P2560 | PreviewTier::Full),
+    });
+    let edited =
+        pipeline::apply_edit_recipe_with_ai(&rgb, recipe, src_gamut, src_gamut, ai_ctx.as_ref());
     frame.image = DynamicImage::ImageRgb8(edited);
     if let Some(crop) = recipe.geometry.crop {
         frame.coordinate_mapping.crop = crop;
@@ -2088,10 +2110,11 @@ pub fn export_with_options(
 
 /// Decodes full-resolution upright image, applies optional non-destructive `EditRecipe` + `Crop`,
 /// and converts into the requested `ExportColorSpace`, returning `(rgb8, out_icc, target_gamut)`.
-pub(crate) fn render_edited_rgb_for_export(
+pub(crate) fn render_edited_rgb_for_export_ai(
     path: &Path,
     edit: Option<&EditRecipe>,
     color_space: ExportColorSpace,
+    ai_packs: Option<&crate::ai_packs::AiPackManager>,
 ) -> Result<(RgbImage, Option<Vec<u8>>, crate::icc::KnownGamut)> {
     let has_non_crop = edit.is_some_and(EditRecipe::has_non_crop_edits);
     let legacy_crop = if has_non_crop {
@@ -2115,7 +2138,19 @@ pub(crate) fn render_edited_rgb_for_export(
         ),
     };
     let rgb = if let Some(recipe) = edit.filter(|r| r.has_non_crop_edits()) {
-        pipeline::apply_edit_recipe(&frame.image.to_rgb8(), recipe, source_gamut, target_gamut)
+        let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
+            ai_packs: packs,
+            source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+            tier_tag: "full",
+            allow_compute: true,
+        });
+        pipeline::apply_edit_recipe_with_ai(
+            &frame.image.to_rgb8(),
+            recipe,
+            source_gamut,
+            target_gamut,
+            ai_ctx.as_ref(),
+        )
     } else {
         let mut rgb = frame.image.to_rgb8();
         if source_gamut != target_gamut {
@@ -2131,6 +2166,16 @@ pub fn export_with_edit(
     edit: Option<&EditRecipe>,
     destination: &Path,
     options: ExportOptions,
+) -> Result<Value> {
+    export_with_edit_ai(path, edit, destination, options, None)
+}
+
+pub fn export_with_edit_ai(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    destination: &Path,
+    options: ExportOptions,
+    ai_packs: Option<&crate::ai_packs::AiPackManager>,
 ) -> Result<Value> {
     ensure!(
         matches!(extension(destination).as_str(), "jpg" | "jpeg"),
@@ -2187,8 +2232,19 @@ pub fn export_with_edit(
                 Some(crate::icc::adobe_rgb_1998_icc()),
             ),
         };
-        let edited =
-            pipeline::apply_edit_recipe(&frame.image.to_rgb8(), recipe, source_gamut, target_gamut);
+        let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
+            ai_packs: packs,
+            source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+            tier_tag: "full",
+            allow_compute: true,
+        });
+        let edited = pipeline::apply_edit_recipe_with_ai(
+            &frame.image.to_rgb8(),
+            recipe,
+            source_gamut,
+            target_gamut,
+            ai_ctx.as_ref(),
+        );
         let resized = match options.max_edge {
             Some(edge) if edited.width() > edge || edited.height() > edge => {
                 DynamicImage::ImageRgb8(edited)

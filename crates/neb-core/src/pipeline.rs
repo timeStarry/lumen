@@ -210,12 +210,24 @@ fn soft_highlight_rolloff(v: f32) -> f32 {
     }
 }
 
-/// Applies the complete `EditRecipe` in `f32` linear light.
+/// Applies the complete `EditRecipe` in `f32` linear light (built-in pure-Rust denoise).
 pub(crate) fn apply_edit_recipe(
     src: &RgbImage,
     recipe: &EditRecipe,
     source_gamut: KnownGamut,
     target_gamut: KnownGamut,
+) -> RgbImage {
+    apply_edit_recipe_with_ai(src, recipe, source_gamut, target_gamut, None)
+}
+
+/// Applies the complete `EditRecipe` in `f32` linear light with optional local ONNX AI Deep Denoise
+/// (`nafnet-denoise`) when `recipe.detail.denoise_mode == "ai"` and the pack/runtime are ready.
+pub fn apply_edit_recipe_with_ai(
+    src: &RgbImage,
+    recipe: &EditRecipe,
+    source_gamut: KnownGamut,
+    target_gamut: KnownGamut,
+    ai_denoise: Option<&crate::denoise_ai::AiDenoiseContext<'_>>,
 ) -> RgbImage {
     if recipe.is_identity() && source_gamut == target_gamut {
         return src.clone();
@@ -247,11 +259,38 @@ pub(crate) fn apply_edit_recipe(
     let chroma_nr = (recipe.detail.chroma / 100.0) as f32;
     let luma_nr = (recipe.detail.luma / 100.0) as f32;
     let detail_preserve = (recipe.detail.detail / 100.0) as f32;
-    if chroma_nr > 1e-4 {
-        apply_chroma_denoise(&mut buf, src_w, src_h, chroma_nr);
+    let mut applied_ai_denoise = false;
+    if (chroma_nr > 1e-4 || luma_nr > 1e-4) && recipe.detail.denoise_mode == "ai" {
+        if let Some(ctx) = ai_denoise {
+            if let Some(outcome) =
+                crate::denoise_ai::resolve_ai_denoised_base(src, source_gamut, ctx)
+            {
+                let clean_raw = outcome.clean_rgb.as_raw();
+                let mut clean_lin = vec![0.0_f32; src_w * src_h * 3];
+                par_rows_mut(&mut clean_lin, src_w * 3, |y, out_row| {
+                    let in_row = &clean_raw[y * src_w * 3..(y + 1) * src_w * 3];
+                    for i in 0..src_w * 3 {
+                        out_row[i] = eotf[in_row[i] as usize];
+                    }
+                });
+                crate::denoise_ai::blend_ai_denoise_linear(
+                    &mut buf,
+                    &clean_lin,
+                    chroma_nr,
+                    luma_nr,
+                    detail_preserve,
+                );
+                applied_ai_denoise = true;
+            }
+        }
     }
-    if luma_nr > 1e-4 {
-        apply_luma_denoise(&mut buf, src_w, src_h, luma_nr, detail_preserve);
+    if !applied_ai_denoise {
+        if chroma_nr > 1e-4 {
+            apply_chroma_denoise(&mut buf, src_w, src_h, chroma_nr);
+        }
+        if luma_nr > 1e-4 {
+            apply_luma_denoise(&mut buf, src_w, src_h, luma_nr, detail_preserve);
+        }
     }
 
     // 3. Combined Optics + Geometry inverse resample

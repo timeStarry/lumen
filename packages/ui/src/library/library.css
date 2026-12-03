@@ -197,6 +197,17 @@
   display: grid;
   gap: var(--nl-s-6);
 }
+.settings-tabs--narrow {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.settings-tabs--narrow::-webkit-scrollbar {
+  display: none;
+}
+.settings-tabs--narrow button {
+  padding: 0 var(--nl-s-2);
+}
 .storage-workspace {
   display: flex;
   flex-direction: column;

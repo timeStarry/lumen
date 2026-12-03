@@ -82,11 +82,7 @@ function CullingSettings() {
   const [watching, setWatching] = createSignal(readWatchLibraries());
   const [toolbarAutoHide, setToolbarAutoHide] = createSignal(readToolbarAutoHide(localStorage));
   const [fades, setFades] = createSignal(readOverlayFades(localStorage));
-  const [xmpAutoWrite, setXmpAutoWrite] = createSignal(true);
   onMount(() => {
-    void execute<XmpPolicy>('xmp.policy.get')
-      .then((res) => setXmpAutoWrite(res?.auto_write ?? true))
-      .catch(() => undefined);
     const syncPrefs = () => {
       setAutoMode(readAutoAdvanceMode());
       setDefaultSort(readDefaultLibrarySort());
@@ -194,22 +190,6 @@ function CullingSettings() {
           />
         }
       />
-      <ListRow
-        title="自动同步 .xmp 伴随文件"
-        description="修改本地或远端存储（WebDAV / S3）照片的星级、旗标或裁剪时自动无损更新同名 .xmp（完整保留 Lightroom / Camera Raw 原有显影参数，绝不改动原片）。"
-        control={
-          <Switch
-            label="自动同步 .xmp 伴随文件"
-            checked={xmpAutoWrite()}
-            onChange={(value) => {
-              setXmpAutoWrite(value);
-              void execute('xmp.policy.set', { auto_write: value }).catch(() =>
-                setXmpAutoWrite(!value),
-              );
-            }}
-          />
-        }
-      />
       <Show when={desktop}>
         <ListRow
           title="扫描后预生成缩略图"
@@ -247,7 +227,11 @@ function CullingSettings() {
 
 function EditAndExportSettings() {
   const [prefs, setPrefs] = createSignal<EditSavePreferences>(readEditSavePreferences());
+  const [xmpAutoWrite, setXmpAutoWrite] = createSignal(true);
   onMount(() => {
+    void execute<XmpPolicy>('xmp.policy.get')
+      .then((res) => setXmpAutoWrite(res?.auto_write ?? true))
+      .catch(() => undefined);
     const sync = () => setPrefs(readEditSavePreferences());
     window.addEventListener('storage', sync);
     window.addEventListener(EDIT_PREFS_CHANGED_EVENT, sync);
@@ -264,97 +248,122 @@ function EditAndExportSettings() {
     if (chosen) update({ fixedDirectory: chosen });
   }
   return (
-    <Group title="编辑与导出成片（JPEG）">
-      <ListRow
-        title="配对 RAW + JPG 编辑目标"
-        labelFor="edit-pair-target"
-        description="开启同目录 RAW + JPG 合并显示时，按 E 进入编辑的默认源文件。两份文件的非破坏配方彼此独立，也可随时在编辑面板顶栏徽标中切换。"
-        control={
-          <Select
-            id="edit-pair-target"
-            size="sm"
-            value={prefs().pairTarget}
-            onChange={(value) => update({ pairTarget: value as PairEditTarget })}
-            options={PAIR_EDIT_TARGET_OPTIONS}
-          />
-        }
-      />
-      <ListRow
-        title="成片默认导出位置"
-        labelFor="edit-save-mode"
-        description="点击「导出成片」或按 Ctrl+Shift+E 导出成片（JPEG）时的默认保存目录（自动防重名，绝不覆盖原片）。"
-        control={
-          <Select
-            id="edit-save-mode"
-            size="sm"
-            value={prefs().saveMode}
-            onChange={(value) => update({ saveMode: value as SaveDestinationMode })}
-            options={SAVE_DESTINATION_MODE_OPTIONS}
-          />
-        }
-      />
-      <Show when={prefs().saveMode === 'subfolder'}>
+    <>
+      <Group title="编辑与元数据">
         <ListRow
-          title="导出子文件夹名称"
-          labelFor="edit-save-subfolder"
-          description="首次导出成片时将在原片所在目录下自动创建此子文件夹，保持原片目录整洁。"
+          title="配对 RAW + JPG 编辑目标"
+          labelFor="edit-pair-target"
+          description="开启同目录 RAW + JPG 合并显示时，按 E 进入编辑的默认源文件。两份文件的非破坏配方彼此独立，也可随时在编辑面板顶栏徽标中切换。"
           control={
-            <TextInput
-              id="edit-save-subfolder"
+            <Select
+              id="edit-pair-target"
               size="sm"
-              aria-label="导出子文件夹名称"
-              value={prefs().subfolderName}
-              onInput={(e) => update({ subfolderName: e.currentTarget.value })}
-              placeholder="Lumen 导出"
+              value={prefs().pairTarget}
+              onChange={(value) => update({ pairTarget: value as PairEditTarget })}
+              options={PAIR_EDIT_TARGET_OPTIONS}
             />
           }
         />
-      </Show>
-      <Show when={prefs().saveMode === 'fixed'}>
         <ListRow
-          title="固定导出文件夹"
-          labelFor="edit-save-fixed-dir"
-          description={prefs().fixedDirectory || '尚未指定固定目录，导出成片时将自动提示选择。'}
+          title="自动同步 .xmp 伴随文件"
+          description="修改本地或远端存储（WebDAV / S3）照片的星级、旗标或裁剪时自动无损更新同名 .xmp（完整保留 Lightroom / Camera Raw 原有显影参数，绝不改动原片）。"
           control={
-            <>
-              <TextInput
-                id="edit-save-fixed-dir"
-                size="sm"
-                aria-label="固定导出文件夹"
-                value={prefs().fixedDirectory}
-                onInput={(e) => update({ fixedDirectory: e.currentTarget.value })}
-                placeholder="例如 D:\Photos\Exports"
-              />
-              <Show when={desktop}>
-                <Button size="sm" variant="secondary" onClick={() => void pickFixedDir()}>
-                  浏览…
-                </Button>
-              </Show>
-            </>
+            <Switch
+              label="自动同步 .xmp 伴随文件"
+              checked={xmpAutoWrite()}
+              onChange={(value) => {
+                setXmpAutoWrite(value);
+                void execute('xmp.policy.set', { auto_write: value }).catch(() =>
+                  setXmpAutoWrite(!value),
+                );
+              }}
+            />
           }
         />
-      </Show>
-      <ListRow
-        title="导出成片前每次询问"
-        description="开启时点击「导出成片」会打开导出弹窗并预填默认目录；关闭后将按上次导出预设直接静默出片，绝不覆盖原片。"
-        control={
-          <Switch
-            label="导出成片前每次询问"
-            checked={prefs().askBeforeSave}
-            onChange={(value) => update({ askBeforeSave: value })}
+      </Group>
+      <Group title="导出成片（JPEG）">
+        <ListRow
+          title="成片默认导出位置"
+          labelFor="edit-save-mode"
+          description="点击「导出成片」或按 Ctrl+Shift+E 导出成片（JPEG）时的默认保存目录（自动防重名，绝不覆盖原片）。"
+          control={
+            <Select
+              id="edit-save-mode"
+              size="sm"
+              value={prefs().saveMode}
+              onChange={(value) => update({ saveMode: value as SaveDestinationMode })}
+              options={SAVE_DESTINATION_MODE_OPTIONS}
+            />
+          }
+        />
+        <Show when={prefs().saveMode === 'subfolder'}>
+          <ListRow
+            title="导出子文件夹名称"
+            labelFor="edit-save-subfolder"
+            description="首次导出成片时将在原片所在目录下自动创建此子文件夹，保持原片目录整洁。"
+            control={
+              <TextInput
+                id="edit-save-subfolder"
+                size="sm"
+                aria-label="导出子文件夹名称"
+                value={prefs().subfolderName}
+                onInput={(e) => update({ subfolderName: e.currentTarget.value })}
+                placeholder="Lumen 导出"
+              />
+            }
           />
-        }
-      />
-    </Group>
+        </Show>
+        <Show when={prefs().saveMode === 'fixed'}>
+          <ListRow
+            title="固定导出文件夹"
+            labelFor="edit-save-fixed-dir"
+            description={prefs().fixedDirectory || '尚未指定固定目录，导出成片时将自动提示选择。'}
+            control={
+              <>
+                <TextInput
+                  id="edit-save-fixed-dir"
+                  size="sm"
+                  aria-label="固定导出文件夹"
+                  value={prefs().fixedDirectory}
+                  onInput={(e) => update({ fixedDirectory: e.currentTarget.value })}
+                  placeholder="例如 D:\Photos\Exports"
+                />
+                <Show when={desktop}>
+                  <Button size="sm" variant="secondary" onClick={() => void pickFixedDir()}>
+                    浏览…
+                  </Button>
+                </Show>
+              </>
+            }
+          />
+        </Show>
+        <ListRow
+          title="导出成片前每次询问"
+          description="开启时点击「导出成片」会打开导出弹窗并预填默认目录；关闭后将按上次导出预设直接静默出片，绝不覆盖原片。"
+          control={
+            <Switch
+              label="导出成片前每次询问"
+              checked={prefs().askBeforeSave}
+              onChange={(value) => update({ askBeforeSave: value })}
+            />
+          }
+        />
+      </Group>
+    </>
   );
 }
 const SETTINGS_SECTIONS = [
   { id: 'settings-appearance', label: '外观与浏览' },
+  { id: 'settings-edit', label: '编辑与导出' },
   { id: 'settings-cache', label: '缓存与离线' },
   { id: 'settings-ai', label: '智能与 AI' },
   { id: 'settings-shortcuts', label: '快捷键' },
   { id: 'settings-about', label: '关于' },
 ] as const;
+const SETTINGS_HASH_ALIASES: Record<string, string> = {
+  '#settings-general': 'settings-appearance',
+  '#settings-export': 'settings-edit',
+};
 /** Settings holds only app-wide preferences and this machine's resources.
  *  Everything owned by a location, library, card or preset is edited where it lives. */
 export default function Settings(props: {
@@ -362,6 +371,7 @@ export default function Settings(props: {
   onNavigate?: (section: WorkspaceSection) => void;
 }) {
   const fromHash = () =>
+    SETTINGS_HASH_ALIASES[location.hash] ??
     SETTINGS_SECTIONS.find((section) => location.hash === `#${section.id}`)?.id ??
     SETTINGS_SECTIONS[0].id;
   const [current, setCurrent] = createSignal<string>(fromHash());
@@ -436,6 +446,10 @@ export default function Settings(props: {
               />
             </Group>
             <CullingSettings />
+          </div>
+        </Show>
+        <Show when={current() === 'settings-edit'}>
+          <div id="settings-edit" class="settings-group" data-testid="settings-edit-section">
             <EditAndExportSettings />
           </div>
         </Show>

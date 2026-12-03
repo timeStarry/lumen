@@ -1,5 +1,15 @@
-import { For, Show, createEffect, createMemo, createSignal, on, type JSX } from 'solid-js';
-import { execute } from '../api';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
+import { AI_PACKS_CHANGED_EVENT, execute, type AiPacksSnapshot } from '../api';
 import Icon from '../Icon';
 import { describePairBadge, errorMessage, type Asset, type Crop, type PairVariant } from '../model';
 import {
@@ -143,6 +153,7 @@ export default function EditPanel(props: {
   onDiscardSession?: () => void;
   onSaveWork?: () => void;
   onSuperRes?: () => void;
+  onOpenAiSettings?: () => void;
   onEnsureSaved?: () => Promise<void>;
   onFinish?: () => void;
   onToggleCrop: () => void;
@@ -173,6 +184,34 @@ export default function EditPanel(props: {
   const [autoStylePref, setAutoStylePref] = createSignal<AutoStyle>('natural');
   const [autoStrengthPref, setAutoStrengthPref] = createSignal(80);
   const [opticalInfo, setOpticalInfo] = createSignal<OpticalAnalysisSummary | null>(null);
+  const [aiPacks, setAiPacks] = createSignal<AiPacksSnapshot | null>(null);
+
+  onMount(() => {
+    void execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true })
+      .then((snap) => setAiPacks(snap))
+      .catch(() => undefined);
+    const onPacksChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<AiPacksSnapshot>).detail;
+      if (detail) {
+        setAiPacks(detail);
+      } else {
+        void execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true })
+          .then((snap) => setAiPacks(snap))
+          .catch(() => undefined);
+      }
+    };
+    window.addEventListener(AI_PACKS_CHANGED_EVENT, onPacksChanged);
+    onCleanup(() => window.removeEventListener(AI_PACKS_CHANGED_EVENT, onPacksChanged));
+  });
+
+  const nafnetPack = createMemo(() =>
+    aiPacks()?.packs.find((p) => p.id === 'nafnet-denoise') ?? null,
+  );
+  const aiDenoiseReady = createMemo(
+    () =>
+      Boolean(aiPacks()?.runtime.runtime_available) &&
+      nafnetPack()?.status === 'installed',
+  );
 
   const currentAutoMeta = createMemo<AutoHistoryMeta | null>(() => {
     const meta = props.historyEntry?.autoMeta ?? null;
@@ -816,7 +855,7 @@ export default function EditPanel(props: {
             />
           </div>
           <p class="edit-variant-drawer-note">
-            RAW 保留更高宽容度，JPG 为机身直出成片；可在「设置 → 外观与浏览」配置默认编辑目标。
+            RAW 保留更高宽容度，JPG 为机身直出成片；可在「设置 → 编辑与导出」配置默认编辑目标。
           </p>
         </div>
       </Show>
@@ -1366,6 +1405,53 @@ export default function EditPanel(props: {
             })
           }
         >
+          <div class="edit-denoise-engine">
+            <span class="edit-denoise-engine-label">降噪引擎</span>
+            <Segmented
+              size="sm"
+              role="radiogroup"
+              label="降噪引擎"
+              value={props.recipe.detail.denoise_mode === 'ai' ? 'ai' : 'fast'}
+              options={[
+                { value: 'fast', label: '快速小波' },
+                { value: 'ai', label: 'AI 深度' },
+              ]}
+              onChange={(mode) => {
+                const nextMode = mode === 'ai' ? 'ai' : 'fast';
+                updateRecipe((d) => {
+                  d.detail.denoise_mode = nextMode;
+                  // Backend canonicalizes denoise_mode back to 'fast' when both chroma & luma are 0.
+                  if (nextMode === 'ai' && d.detail.chroma <= 0 && d.detail.luma <= 0) {
+                    d.detail.chroma = 25;
+                    d.detail.luma = 35;
+                  }
+                }, true);
+              }}
+            />
+          </div>
+          <Show when={props.recipe.detail.denoise_mode === 'ai'}>
+            <div
+              class="edit-ai-denoise-status"
+              classList={{ 'is-ready': aiDenoiseReady(), 'is-fallback': !aiDenoiseReady() }}
+            >
+              <span class="edit-ai-denoise-text">
+                {aiDenoiseReady()
+                  ? `本地 AI · ONNX ${aiPacks()?.runtime.provider || 'CPU'}（自动缓存降噪底图）`
+                  : nafnetPack()?.status === 'corrupted'
+                    ? 'NAFNet 模型校验异常，已回退内置快速小波降噪'
+                    : '未安装 NAFNet 模型或 ONNX 运行库，已回退内置快速小波降噪'}
+              </span>
+              <Show when={!aiDenoiseReady() && props.onOpenAiSettings}>
+                <button
+                  type="button"
+                  class="edit-ai-denoise-link"
+                  onClick={() => props.onOpenAiSettings?.()}
+                >
+                  导入模型 →
+                </button>
+              </Show>
+            </div>
+          </Show>
           <ParameterSlider
             label="去杂色（彩噪）"
             value={props.recipe.detail.chroma}

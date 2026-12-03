@@ -3409,6 +3409,7 @@ export default function Viewer(props: {
           onDiscardSession={() => void discardEditSession()}
           onSaveWork={() => void saveEditedWork()}
           onSuperRes={() => void openSuperResDialog()}
+          onOpenAiSettings={props.onOpenAiSettings}
           onEnsureSaved={async () => {
             await flushEditSave();
           }}

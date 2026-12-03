@@ -6,7 +6,7 @@ use exif::{In, Tag, Value};
 use image::RgbImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KnownGamut {
+pub enum KnownGamut {
     Srgb,
     DisplayP3,
     AdobeRgb,

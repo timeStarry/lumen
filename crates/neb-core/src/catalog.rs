@@ -36,6 +36,8 @@ pub struct Core {
     previews: PreviewMemory,
     // Recent `asset.list` / `asset.ids` snapshots, valid while their revision holds.
     list_memo: Mutex<Vec<ListMemo>>,
+    // Managed optional local AI packs & ONNX Runtime probe for AI deep denoise in previews/exports.
+    ai_packs: crate::AiPackManager,
 }
 
 const LEGACY_V8_ASSET_COLUMNS: &str = "id,library_id,path,filename,extension,kind,size,modified_at,width,height,rating,metadata_json,crop_json,availability,source_key,created_at,captured_at,captured_at_checked,flag,key";
@@ -572,6 +574,7 @@ impl Core {
             database: Mutex::new(database),
             previews: PreviewMemory::new(PREVIEW_MEMORY_ENTRIES, PREVIEW_MEMORY_BYTES),
             list_memo: Mutex::new(Vec::new()),
+            ai_packs: crate::AiPackManager::open(data_dir.as_ref()),
         })
     }
 
@@ -840,7 +843,7 @@ impl Core {
                 );
                 let path = self.checked_asset_path(&asset)?;
                 let effective = asset.effective_edit();
-                imaging::export_with_edit(
+                imaging::export_with_edit_ai(
                     &path,
                     effective.as_ref(),
                     Path::new(&args.destination),
@@ -850,6 +853,7 @@ impl Core {
                         color_space: args.color_space,
                         create_parent_dir: args.create_parent_dir,
                     },
+                    Some(&self.ai_packs),
                 )
             }
             "asset.export_original" => {
@@ -2368,11 +2372,12 @@ impl Core {
         } else {
             asset.effective_edit()
         };
-        let image = Arc::new(imaging::preview_with_edit(
+        let image = Arc::new(imaging::preview_with_edit_ai(
             path,
             effective.as_ref(),
             tier,
             prefer_raw,
+            Some(&self.ai_packs),
         )?);
         self.previews.put(key, Arc::clone(&image));
         Ok(image)

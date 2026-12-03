@@ -7,8 +7,33 @@
 .ai-status-cluster {
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
   gap: var(--nl-s-2);
+}
+
+.ai-packs-group > .nl-list {
+  overflow: hidden;
+}
+
+.ai-pack-category-head {
+  padding: var(--nl-s-2) var(--nl-s-4);
+  background: var(--nl-canvas);
+  border-top: 1px solid var(--nl-line);
+  border-bottom: 1px solid var(--nl-line);
+  font-size: var(--nl-t-11);
+  font-weight: 500;
+  color: var(--nl-text-3);
+}
+
+.ai-pack-category-head:first-child {
+  border-top: 0;
+}
+
+@media (max-width: 640px) {
+  .ai-status-cluster {
+    flex-wrap: wrap;
+  }
 }
 
 .ai-code-card {
@@ -66,6 +91,7 @@
 
 .ai-pack-remove-btn:hover:not(:disabled) {
   color: var(--nl-reject);
+  background: var(--nl-tint-reject);
 }
 
 .ai-pack-footnote {

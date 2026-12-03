@@ -475,17 +475,17 @@ where
     check_cancelled(cancel)?;
 
     // Determine engine up front (try ONNX if runtime + installed pack are ready, else honest fallback)
-    let mut onnx_session: Option<ort_ffi::OrtSuperResSession> = None;
+    let mut onnx_session: Option<std::sync::Arc<ort_ffi::OrtSuperResSession>> = None;
     let mut engine = builtin::BUILTIN_ENGINE_ID.to_owned();
     let mut execution_provider = "builtin".to_owned();
     let mut fallback_reason: Option<String> = None;
 
     if let Some(packs) = ai_packs {
-        let (rt_ok, rt_path) = packs.detect_runtime();
+        let rt_res = packs.resolved_runtime();
         let model_path = packs.resolve_installed_pack_path(pack_id);
-        match (rt_ok, rt_path, model_path) {
-            (true, Some(rt), Some(model)) => {
-                match ort_ffi::OrtSuperResSession::open(Path::new(&rt), &model) {
+        match (rt_res, model_path) {
+            (Some((rt, load_mode, _)), Some(model)) => {
+                match ort_ffi::OrtSuperResSession::open_cached(&rt, load_mode, &model) {
                     Ok(sess) => {
                         engine = format!("onnx:{pack_id}");
                         execution_provider = sess.provider().to_owned();
@@ -496,16 +496,16 @@ where
                     }
                 }
             }
-            (false, _, None) => {
+            (None, None) => {
                 fallback_reason = Some(format!(
                     "未安装 ONNX Runtime 与 {}× 模型包",
                     options.scale
                 ));
             }
-            (false, _, Some(_)) | (true, None, Some(_)) => {
+            (None, Some(_)) => {
                 fallback_reason = Some("未检测到 ONNX Runtime 运行库".to_owned());
             }
-            (true, _, None) => {
+            (Some(_), None) => {
                 fallback_reason = Some(format!("未安装 {}× 超分模型包", options.scale));
             }
         }
@@ -524,8 +524,12 @@ where
 
     // 1. Decode full-res upright + apply non-destructive EditRecipe & Crop
     let active_edit = options.apply_edits.then_some(edit).flatten();
-    let (mut src_rgb, out_icc, target_gamut) =
-        imaging::render_edited_rgb_for_export(source_path, active_edit, options.color_space)?;
+    let (mut src_rgb, out_icc, target_gamut) = imaging::render_edited_rgb_for_export_ai(
+        source_path,
+        active_edit,
+        options.color_space,
+        ai_packs,
+    )?;
     let (src_w, src_h) = src_rgb.dimensions();
     let (_dst_w, _dst_h) = validate_output_bounds(src_w, src_h, options.scale)?;
     check_cancelled(cancel)?;
@@ -556,7 +560,7 @@ where
             tile_max,
             overlap,
             cancel,
-            |tile, tw, th| sess.infer_tile(tile, tw, th, options.scale),
+            |tile, tw, th| sess.infer_tile(tile, tw, th, options.scale, 1),
             |done, total| {
                 total_tiles_done = total;
                 let pct = 5 + ((done * 87) / total.max(1)).min(87);

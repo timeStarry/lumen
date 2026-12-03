@@ -202,12 +202,17 @@ export interface CliProbeResult {
   summary: string;
 }
 
+export const AI_PACKS_CHANGED_EVENT = 'lumen-ai-packs-changed';
+
 export type AiPackCategory = 'level' | 'tone' | 'denoise' | 'super_res';
 export type AiPackStatus = 'not_installed' | 'installed' | 'corrupted';
+export type AiRuntimeSource = 'env' | 'managed' | 'bundled' | 'system' | 'none';
 
 export interface AiRuntimeStatus {
   runtime_available: boolean;
   runtime_managed?: boolean;
+  runtime_source?: AiRuntimeSource | string;
+  has_system_runtime?: boolean;
   runtime_path?: string | null;
   runtime_version?: string | null;
   provider?: string;

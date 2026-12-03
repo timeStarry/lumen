@@ -9,6 +9,7 @@ pub mod cache;
 pub mod capture_time;
 mod catalog;
 mod cr3;
+pub mod denoise_ai;
 pub mod edit;
 mod embedded_preview;
 mod focus_points;
@@ -22,6 +23,7 @@ mod macos_imageio;
 mod macos_video;
 mod model;
 mod nikon_raw;
+pub mod ort_runtime;
 pub mod pipeline;
 pub mod preview;
 pub mod recycle;
@@ -47,6 +49,7 @@ pub use edit::{
 };
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};
+pub use icc::KnownGamut;
 pub use imaging::{
     analyze_image_file, analyze_optical_file, analyze_optical_jpeg, apply_edit_to_preview_jpeg,
     downsample_preview, encode_srgb_jpeg, export_original_file, export_original_from_reader,

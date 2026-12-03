@@ -13,11 +13,12 @@ fn ai_packs_lifecycle_install_verify_tamper_and_remove() {
     let initial = manager.snapshot(false).unwrap();
     assert_eq!(initial.packs.len(), 5);
     let implemented_only = manager.snapshot_filtered(false, true).unwrap();
-    assert_eq!(implemented_only.packs.len(), 2);
-    assert!(implemented_only
-        .packs
-        .iter()
-        .all(|p| p.implemented && p.category == AiPackCategory::SuperRes));
+    assert_eq!(implemented_only.packs.len(), 3);
+    assert!(implemented_only.packs.iter().all(|p| p.implemented
+        && matches!(
+            p.category,
+            AiPackCategory::SuperRes | AiPackCategory::Denoise
+        )));
     assert_eq!(initial.runtime.installed_count, 0);
     assert_eq!(initial.runtime.total_installed_bytes, 0);
     assert!(initial
@@ -33,8 +34,8 @@ fn ai_packs_lifecycle_install_verify_tamper_and_remove() {
         "builtin:haar_mad"
     );
 
-    // Prepare a synthetic .onnx payload
-    let model_src = src_dir.join("nafnet_v1.onnx");
+    // Prepare a synthetic .nebpack payload (exercises SHA-256 lifecycle & tamper checks)
+    let model_src = src_dir.join("nafnet_v1.nebpack");
     let payload = b"ONNX-SYNTHETIC-WEIGHTS-V1-0123456789abcdef";
     fs::write(&model_src, payload).unwrap();
 

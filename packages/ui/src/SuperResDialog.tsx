@@ -1,5 +1,6 @@
-import { Show, createMemo, createSignal, onMount } from 'solid-js';
+import { Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import {
+  AI_PACKS_CHANGED_EVENT,
   cancelSuperRes,
   desktop,
   execute,
@@ -44,6 +45,12 @@ export default function SuperResDialog(props: {
     void execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true })
       .then((snap) => setPacks(snap))
       .catch(() => undefined);
+    const onPacksChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<AiPacksSnapshot>).detail;
+      if (detail) setPacks(detail);
+    };
+    window.addEventListener(AI_PACKS_CHANGED_EVENT, onPacksChanged);
+    onCleanup(() => window.removeEventListener(AI_PACKS_CHANGED_EVENT, onPacksChanged));
     // Fetch full dimensions if opened from Gallery on an uninspected photo
     if (!props.asset.width || !props.asset.height) {
       void execute<Asset>('asset.get', { id: props.asset.id })

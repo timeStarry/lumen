@@ -2117,7 +2117,9 @@ export default function ManagementApp() {
       case 'open-settings': {
         const tabMap = {
           general: 'settings-appearance',
+          edit: 'settings-edit',
           cache: 'settings-cache',
+          ai: 'settings-ai',
           shortcuts: 'settings-shortcuts',
           about: 'settings-about',
         } as const;
@@ -4072,7 +4074,8 @@ export default function ManagementApp() {
             onClose={() => setSuperResAsset(null)}
             onOpenAiSettings={() => {
               setSuperResAsset(null);
-              location.hash = '#settings-ai';
+              history.replaceState(null, '', '#settings-ai');
+              window.dispatchEvent(new HashChangeEvent('hashchange'));
               setSection('settings');
             }}
             onCompleted={(resp) => {
@@ -4118,7 +4121,8 @@ export default function ManagementApp() {
             onAssetChanged={(asset) => void acceptAsset(asset)}
             onOpenAiSettings={() => {
               closeOverlay();
-              location.hash = '#settings-ai';
+              history.replaceState(null, '', '#settings-ai');
+              window.dispatchEvent(new HashChangeEvent('hashchange'));
               setSection('settings');
             }}
             onTrashed={() => {
