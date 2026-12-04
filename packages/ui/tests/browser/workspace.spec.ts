@@ -8,7 +8,7 @@ test('real browser files support review, crop invalidation, reset and JPEG expor
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/');
   await expect(page.getByRole('heading', { name: '图片库尚无照片' })).toBeVisible();
-  await expect(page.getByText('浏览器演示', { exact: true })).toBeVisible();
+  await expect(page.getByText('演示', { exact: true })).toBeVisible();
   await page.screenshot({ path: 'test-results/workspace-empty.png' });
   const encoded = await page.evaluate(() => {
     const canvas = document.createElement('canvas');
@@ -64,15 +64,15 @@ test('real browser files support review, crop invalidation, reset and JPEG expor
 
   const downloadEvent = page.waitForEvent('download');
   await viewer.locator('.nl-viewer-bar').getByRole('button', { name: '更多' }).click();
-  await page.getByRole('menuitem', { name: '导出 JPEG…' }).click();
-  const exportDialog = page.getByRole('dialog', { name: '导出 JPEG 交付件' });
+  await page.getByRole('menuitem', { name: '导出成片（JPEG）…' }).click();
+  const exportDialog = page.getByRole('dialog', { name: '导出成片（JPEG）' });
   await expect(exportDialog).toBeVisible();
   // Verify the ExportDialog <Select> inside Viewer does not render a nested double focus ring.
   const presetCombo = exportDialog.getByLabel('导出预设');
   await presetCombo.focus();
   const focusOutline = await presetCombo.evaluate((el) => getComputedStyle(el).outlineStyle);
   expect(focusOutline).toBe('none');
-  await exportDialog.getByRole('button', { name: '导出 JPEG', exact: true }).click();
+  await exportDialog.getByRole('button', { name: '导出成片', exact: true }).click();
   const download = await downloadEvent;
   expect(download.suggestedFilename()).toBe('review-fixture-edited.jpg');
   const data = await fs.readFile((await download.path())!);

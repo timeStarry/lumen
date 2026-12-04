@@ -190,6 +190,12 @@
   background: var(--nl-v-line);
 }
 
+@media (pointer: coarse) {
+  .compare-bar .compare-bar-btn {
+    height: var(--nl-h-sm);
+  }
+}
+
 @media (max-width: 860px) {
   .cull-compare,
   .cull-compare.count-4 {

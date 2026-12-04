@@ -14,6 +14,10 @@ test('stage 3: XMP sidecar policy/sync and preset-driven JPEG delivery export', 
     .getByRole('navigation', { name: '主导航' })
     .getByRole('button', { name: '设置', exact: true })
     .click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: '编辑与导出', exact: true })
+    .click();
   const xmpSwitch = page.getByRole('switch', { name: '自动同步 .xmp 伴随文件' });
   await expect(xmpSwitch).toBeVisible();
   await expect(xmpSwitch).toBeChecked();
@@ -65,6 +69,10 @@ test('stage 3: XMP sidecar policy/sync and preset-driven JPEG delivery export', 
     .getByRole('navigation', { name: '主导航' })
     .getByRole('button', { name: '设置', exact: true })
     .click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: '编辑与导出', exact: true })
+    .click();
   await page.getByRole('switch', { name: '自动同步 .xmp 伴随文件' }).click();
   await page
     .getByRole('navigation', { name: '主导航' })
@@ -85,14 +93,16 @@ test('stage 3: XMP sidecar policy/sync and preset-driven JPEG delivery export', 
   await expect(viewer).not.toBeVisible();
   await expect(rated5).toBeVisible();
 
-  // 4. Select both photos to surface BatchDock ("导出 JPEG…"), configure custom prefix + 1080 resize,
+  // 4. Select both photos to surface BatchDock ("导出" menu), configure custom prefix + 1080 resize,
   //    save as a custom preset, and verify downloaded JPEG dimensions & filename!
   await page.getByRole('button', { name: 'editorial-shot-2.png，0 星' }).click({ modifiers: ['Shift'] });
-  await expect(page.getByRole('button', { name: '导出原片…' })).toBeVisible();
-  await expect(page.getByRole('button', { name: '导出 JPEG…' })).toBeVisible();
-  await page.getByRole('button', { name: '导出 JPEG…' }).click();
+  const dock = page.getByRole('toolbar', { name: '批量操作' });
+  await dock.getByRole('button', { name: '导出' }).click();
+  await expect(dock.getByRole('menuitem', { name: '导出原片…' })).toBeVisible();
+  await expect(dock.getByRole('menuitem', { name: '导出成片（JPEG）…' })).toBeVisible();
+  await dock.getByRole('menuitem', { name: '导出成片（JPEG）…' }).click();
 
-  const dialog = page.getByRole('dialog', { name: /导出 2 张照片/ });
+  const dialog = page.getByRole('dialog', { name: /导出 2 张成片/ });
   await expect(dialog).toBeVisible();
 
   await selectChoice(dialog.getByLabel('导出预设'), 'social_2k');

@@ -76,12 +76,26 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: cargo test --workspace --locked
 
+      - name: Build bundled lumen-cli Universal sidecar
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin -p neb-cli
+          cargo build --release --locked --target x86_64-apple-darwin -p neb-cli
+          mkdir -p crates/neb-app/bin
+          cp target/aarch64-apple-darwin/release/lumen-cli crates/neb-app/bin/lumen-cli-aarch64-apple-darwin
+          cp target/x86_64-apple-darwin/release/lumen-cli crates/neb-app/bin/lumen-cli-x86_64-apple-darwin
+          lipo -create \
+            crates/neb-app/bin/lumen-cli-aarch64-apple-darwin \
+            crates/neb-app/bin/lumen-cli-x86_64-apple-darwin \
+            -output crates/neb-app/bin/lumen-cli-universal-apple-darwin
+          chmod +x crates/neb-app/bin/lumen-cli-aarch64-apple-darwin crates/neb-app/bin/lumen-cli-x86_64-apple-darwin crates/neb-app/bin/lumen-cli-universal-apple-darwin
+
       - name: Build signed macOS Universal DMG and updater bundle
         working-directory: crates/neb-app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm exec tauri build --ci --target universal-apple-darwin --bundles app,dmg -- --locked
+        run: pnpm exec tauri build --ci --config crates/neb-app/tauri.release.conf.json --target universal-apple-darwin --bundles app,dmg -- --locked
 
       - name: Verify Universal binary, bundle signature and updater signature
         env:
@@ -91,6 +105,9 @@ jobs:
           archs="$(lipo -archs target/universal-apple-darwin/release/lumen)"
           echo "Universal binary architectures: $archs"
           [[ " $archs " == *" x86_64 "* ]] && [[ " $archs " == *" arm64 "* ]]
+          cli_archs="$(lipo -archs target/universal-apple-darwin/release/bundle/macos/Lumen.app/Contents/MacOS/lumen-cli)"
+          echo "Universal CLI architectures: $cli_archs"
+          [[ " $cli_archs " == *" x86_64 "* ]] && [[ " $cli_archs " == *" arm64 "* ]]
           codesign --verify --deep --strict -vvv target/universal-apple-darwin/release/bundle/macos/Lumen.app
           updater_tar="target/universal-apple-darwin/release/bundle/macos/Lumen.app.tar.gz"
           cargo run --locked -p neb-app --example verify_update -- "$updater_tar" "${updater_tar}.sig" crates/neb-app/tauri.conf.json
@@ -197,12 +214,19 @@ jobs:
           node scripts/smoke.mjs --ui
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build bundled Windows lumen-cli sidecar
+        run: |
+          cargo build --release -p neb-cli --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force crates/neb-app/bin | Out-Null
+          Copy-Item -LiteralPath target/release/lumen-cli.exe -Destination crates/neb-app/bin/lumen-cli-x86_64-pc-windows-msvc.exe -Force
+
       - name: Build signed NSIS installer
         working-directory: crates/neb-app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm exec tauri build --bundles nsis -- --locked
+        run: pnpm exec tauri build --config crates/neb-app/tauri.release.conf.json --bundles nsis -- --locked
 
       - name: Check Authenticode signature
         id: authenticode

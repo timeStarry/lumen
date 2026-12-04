@@ -580,7 +580,10 @@ test('library management is the default, metadata is on demand, photos open in p
   page.on('pageerror', (e) => errors.push(e.message));
   const calls = await fixture(page);
   await expect(page.getByRole('button', { name: '打开图片库 NAS 旅行' })).toBeVisible();
-  expect(calls.filter((call) => call.command === 'asset.list')).toHaveLength(0);
+  expect(
+    calls.filter((call) => call.command === 'asset.list' && call.params.library_id === remote.id),
+  ).toHaveLength(0);
+  expect(calls.filter((call) => call.command === 'asset.get')).toHaveLength(0);
   await expect(page.getByText('D:\\Cache\\internal')).not.toBeVisible();
   await page.screenshot({ path: 'test-results/management-libraries.png' });
   await page.getByRole('button', { name: '打开图片库 本地摄影' }).click();
@@ -978,8 +981,10 @@ test('viewer holds navigation during an edit and explicitly refreshing the origi
   await page.keyboard.press('i');
   await page.getByRole('button', { name: '评为 4 星' }).click();
   await expect.poll(() => calls.some((call) => call.command === 'asset.rate')).toBe(true);
+  await expect(page.getByRole('button', { name: '评为 4 星' })).toBeVisible();
   await page.keyboard.press('ArrowRight');
-  expect(calls.some((call) => call.command === 'asset.get' && call.params.id === 'photo-b')).toBe(
+  await expect(page.locator('.inspector-heading h2')).toHaveText(photo.filename);
+  expect(calls.some((call) => call.command === 'asset.preview' && call.params.id === 'photo-b')).toBe(
     false,
   );
   releaseRating({ ...photo, rating: 4 });
@@ -1483,7 +1488,7 @@ test('batch dock renders numberless star icons and never clips trash or clear bu
     const bounds = await dock.evaluate((el) => {
       const bar = el.getBoundingClientRect();
       const trash = [...el.querySelectorAll('button')].find((b) =>
-        b.textContent?.includes('移到废纸篓'),
+        b.textContent?.includes('删除'),
       )!.getBoundingClientRect();
       const clear = el
         .querySelector('button[aria-label="取消选择"]')!

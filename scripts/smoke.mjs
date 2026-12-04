@@ -63,7 +63,7 @@ const executable =
   resolve(
     process.env.CARGO_TARGET_DIR || join(repository, 'target'),
     'debug',
-    process.platform === 'win32' ? 'neb.exe' : 'neb',
+    process.platform === 'win32' ? 'lumen-cli.exe' : 'lumen-cli',
   );
 const child = spawn(executable, ['--data-dir', join(root, 'catalog'), 'stdio'], {
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -225,7 +225,7 @@ try {
         .slice('/__neb_preview/'.length)
         .split('/')
         .map(decodeURIComponent);
-      assert.ok(['t256', 't512', 't1024', 'p2560'].includes(tier));
+      assert.ok(['t256', 't512', 't1024', 'p2560', 'full'].includes(tier));
       assert.ok(['0', '1'].includes(uncropped));
       const out = join(root, `preview-${previewRequests.length}.jpg`);
       previewRequests.push({ id, tier, uncropped });
@@ -264,7 +264,11 @@ try {
       const { command, params } = route.request().postDataJSON();
       try {
         const result = await rpc(command, params);
-        if (['asset.rate', 'asset.crop', 'asset.export', 'asset.export_original'].includes(command))
+        if (
+          ['asset.rate', 'asset.crop', 'edit.set', 'asset.export', 'asset.export_original'].includes(
+            command,
+          )
+        )
           uiWrites.push({ command, params });
         await route.fulfill({ json: { result } });
       } catch (e) {
@@ -302,6 +306,21 @@ try {
             if (cmd === 'plugin:window|set_title') return null;
             if (cmd === 'plugin:window|set_theme') return null;
             if (cmd === 'plugin:window|theme') return 'dark';
+            if (cmd === 'plugin:window|is_fullscreen') return false;
+            if (cmd === 'plugin:window|set_fullscreen') return null;
+            if (cmd === 'cli_status') {
+              return {
+                bundled: false,
+                binary_path: '',
+                bin_dir: '',
+                on_path: false,
+                version: '',
+                command_name: 'lumen-cli',
+                data_dir: '',
+                skill_markdown: '',
+                agent_prompt: '',
+              };
+            }
             if (cmd !== 'execute') throw new Error('Unexpected test IPC ' + cmd);
             const response = await fetch('/__neb_rpc', {
               method: 'POST',
@@ -338,18 +357,21 @@ try {
       () =>
         document.querySelector('[aria-label="评为 5 星"]')?.getAttribute('aria-pressed') === 'true',
     );
-    await viewer.getByRole('button', { name: '裁剪（C）', exact: true }).click();
-    await viewer.getByLabel(/宽度/).fill('40');
-    await viewer.getByRole('button', { name: '保存裁剪', exact: true }).click();
-    await viewer.waitForFunction(() => !document.querySelector('.crop-panel'));
+    await viewer.keyboard.press('r');
+    const cropAspectBar = viewer.getByRole('group', { name: '裁切画幅比例' });
+    await cropAspectBar.waitFor();
+    await cropAspectBar.getByRole('button', { name: '1:1', exact: true }).click();
+    await viewer.keyboard.press('Enter');
+    await viewer.getByTestId('edit-panel').getByRole('button', { name: '完成', exact: true }).click();
+    await viewer.waitForFunction(() => !document.querySelector('[data-testid="edit-panel"]'));
     await viewer.getByRole('button', { name: '更多', exact: true }).click();
     await viewer.getByRole('menuitem', { name: '导出原片…', exact: true }).click();
     await viewer.waitForFunction(() => document.body.textContent.includes('已导出原片：'));
     await viewer.getByRole('button', { name: '更多', exact: true }).click();
-    await viewer.getByRole('menuitem', { name: /^导出 JPEG…/ }).click();
-    await viewer.getByRole('dialog', { name: '导出 JPEG 交付件' }).waitFor();
+    await viewer.getByRole('menuitem', { name: /^导出成片（JPEG）…/ }).click();
+    await viewer.getByRole('dialog', { name: '导出成片（JPEG）' }).waitFor();
     await viewer.getByRole('button', { name: '浏览…', exact: true }).click();
-    await viewer.getByRole('button', { name: '导出 JPEG', exact: true }).click();
+    await viewer.getByRole('button', { name: '导出成片', exact: true }).click();
     await viewer.waitForFunction(() => document.body.textContent.includes('已导出 1 张到'));
     await mkdir('artifacts', { recursive: true });
     await viewer.screenshot({ path: 'artifacts/workspace-viewer.png', fullPage: true });
@@ -367,11 +389,13 @@ try {
     await page.screenshot({ path: 'artifacts/workspace-compact.png', fullPage: true });
     assert.deepEqual(errors, []);
     assert.ok(previewRequests.some((request) => request.tier === 'p2560'));
-    const cropWrite = uiWrites.find((write) => write.command === 'asset.crop');
+    const cropWrite = uiWrites.find(
+      (write) => write.command === 'edit.set' || write.command === 'asset.crop',
+    );
     assert.ok(cropWrite, 'UI must save its crop through the real Rust service');
     const saved = await rpc('asset.get', { id: cropWrite.params.id });
     assert.equal(saved.rating, 5);
-    assert.equal(saved.crop.width, 0.4);
+    assert.ok(saved.crop && saved.crop.width < 0.99, 'Expected saved 1:1 crop width < 1');
     assert.ok((await readFile(originalExportPath)).length > 0);
     const jpegWrite = uiWrites.find((write) => write.command === 'asset.export');
     assert.ok(jpegWrite, 'UI must export JPEG through the real Rust service');

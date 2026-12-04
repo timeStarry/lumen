@@ -176,7 +176,7 @@ fn build_resize_sr_onnx(scale: f32) -> Vec<u8> {
 /// Real opset-17 depthwise 3×3 smoothing `Conv` 1× denoise ONNX model: `[1,3,H,W] -> [1,3,H,W]`.
 fn build_conv_denoise_onnx() -> Vec<u8> {
     let w_val = 1.0_f32 / 9.0_f32;
-    let weights = vec![w_val; 3 * 1 * 3 * 3];
+    let weights = vec![w_val; 3 * 3 * 3];
     let w_init = pb_tensor_f32("W", &[3, 1, 3, 3], &weights);
 
     let mut node = Vec::new();
@@ -287,7 +287,11 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
 
     let packs = AiPackManager::open(&data_dir);
     let snap = packs.snapshot_filtered(false, true).unwrap();
-    assert_eq!(snap.packs.len(), 3, "sr-2x, sr-4x, and nafnet-denoise must be implemented");
+    assert_eq!(
+        snap.packs.len(),
+        3,
+        "sr-2x, sr-4x, and nafnet-denoise must be implemented"
+    );
 
     if !snap.runtime.runtime_available {
         eprintln!(
@@ -308,14 +312,18 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
     let bad_ch = models_dir.join("bad_ch.onnx");
     fs::write(&bad_ch, build_bad_channel_onnx()).unwrap();
     assert!(
-        packs.install_from_file("nafnet-denoise", &bad_ch, None).is_err(),
+        packs
+            .install_from_file("nafnet-denoise", &bad_ch, None)
+            .is_err(),
         "4-channel model must be rejected at import time"
     );
 
     let wrong_scale = models_dir.join("static_1x.onnx");
     fs::write(&wrong_scale, build_static_1x_onnx()).unwrap();
     assert!(
-        packs.install_from_file("sr-2x", &wrong_scale, None).is_err(),
+        packs
+            .install_from_file("sr-2x", &wrong_scale, None)
+            .is_err(),
         "static 1x model must be rejected when imported into sr-2x slot"
     );
 
@@ -338,7 +346,9 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
     assert_eq!(v2.active_engine, "onnx:sr-2x");
     let v4 = packs.install_from_file("sr-4x", &sr4_path, None).unwrap();
     assert_eq!(v4.active_engine, "onnx:sr-4x");
-    let vd = packs.install_from_file("nafnet-denoise", &dn_path, None).unwrap();
+    let vd = packs
+        .install_from_file("nafnet-denoise", &dn_path, None)
+        .unwrap();
     assert_eq!(vd.active_engine, "onnx:nafnet-denoise");
 
     // 3. Multi-tile (>512px) smooth gradient image to verify 2× real ONNX super-res & seam feathering
@@ -377,17 +387,16 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
     .unwrap();
     eprintln!(
         "[ONNX E2E] sr-2x result: engine={} ep={} dims={}x{} tiles={}",
-        sr_res.engine,
-        sr_res.execution_provider,
-        sr_res.width,
-        sr_res.height,
-        sr_res.tiles,
+        sr_res.engine, sr_res.execution_provider, sr_res.width, sr_res.height, sr_res.tiles,
     );
     assert_eq!(sr_res.engine, "onnx:sr-2x");
     assert_ne!(sr_res.execution_provider, "builtin");
     assert_eq!(sr_res.width, src_w * 2);
     assert_eq!(sr_res.height, src_h * 2);
-    assert!(sr_res.tiles >= 2, "560px width must exercise multi-tile feathering");
+    assert!(
+        sr_res.tiles >= 2,
+        "560px width must exercise multi-tile feathering"
+    );
     assert!(progress_events >= 3);
     assert!(sr_res.fallback_reason.is_none());
 
@@ -463,8 +472,9 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
         allow_compute: false,
         ..ctx.clone()
     };
-    let second = denoise_ai::resolve_ai_denoised_base(&noisy, neb_core::KnownGamut::Srgb, &thumb_ctx)
-        .expect("warm cache must serve thumbnail context without recomputing");
+    let second =
+        denoise_ai::resolve_ai_denoised_base(&noisy, neb_core::KnownGamut::Srgb, &thumb_ctx)
+            .expect("warm cache must serve thumbnail context without recomputing");
     assert!(second.cache_hit);
 
     // Monotonic slider blending via apply_edit_recipe_with_ai (luma=30 vs luma=100)
@@ -488,8 +498,10 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
         neb_core::KnownGamut::Srgb,
         Some(&ctx),
     );
-    let diff_low = (out_low.get_pixel(26, 20).0[0] as i32 - out_low.get_pixel(27, 20).0[0] as i32).abs();
-    let diff_high = (out_high.get_pixel(26, 20).0[0] as i32 - out_high.get_pixel(27, 20).0[0] as i32).abs();
+    let diff_low =
+        (out_low.get_pixel(26, 20).0[0] as i32 - out_low.get_pixel(27, 20).0[0] as i32).abs();
+    let diff_high =
+        (out_high.get_pixel(26, 20).0[0] as i32 - out_high.get_pixel(27, 20).0[0] as i32).abs();
     assert!(
         diff_high < diff_low,
         "higher luma slider must smooth checkerboard more strongly ({diff_high} < {diff_low})"

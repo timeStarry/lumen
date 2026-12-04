@@ -32,12 +32,11 @@ export default function BatchDock(props: {
 }) {
   const [hoverRating, setHoverRating] = createSignal(0);
   const [openMenu, setOpenMenu] = createSignal<'edit' | 'export' | null>(null);
-  let dockRef: HTMLElement | undefined;
 
   onMount(() => {
     const onPointerDown = (e: PointerEvent) => {
       if (!openMenu()) return;
-      if (dockRef && e.target instanceof Node && !dockRef.contains(e.target)) {
+      if (!(e.target instanceof Element && e.target.closest('.batch-dock'))) {
         setOpenMenu(null);
       }
     };
@@ -59,13 +58,6 @@ export default function BatchDock(props: {
   return (
     <Show when={props.count > 1}>
       <FloatingDock label="批量操作" class="library-batch batch-dock">
-        <span
-          ref={(el) => {
-            dockRef = el.parentElement ?? el;
-          }}
-          style={{ display: 'none' }}
-          aria-hidden="true"
-        />
         <b class="batch-dock-count">已选 {props.count.toLocaleString()} 张</b>
         <span class="batch-dock-sep" aria-hidden="true" />
         <span

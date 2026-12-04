@@ -3089,7 +3089,9 @@ export default function ManagementApp() {
     void registerAssetListener();
     onCleanup(() => {
       disposed = true;
-      unlisten?.();
+      void Promise.resolve()
+        .then(() => unlisten?.())
+        .catch(() => undefined);
       stopOpenSettingsWatch?.();
       stopLibraryWatch?.();
       stopPregenerateWatch?.();

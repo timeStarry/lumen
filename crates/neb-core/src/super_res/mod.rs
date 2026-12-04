@@ -16,8 +16,8 @@ pub mod ort_ffi;
 
 pub use cache::{
     clear_memory_cache, gamut_from_tag, gamut_to_tag, has_memory_cache_entries,
-    lookup_super_res_base, probe_super_res_cache_meta, resolve_super_res_base,
-    SuperResBaseContext, SuperResBaseMeta, SuperResBaseOutcome,
+    lookup_super_res_base, probe_super_res_cache_meta, resolve_super_res_base, SuperResBaseContext,
+    SuperResBaseMeta, SuperResBaseOutcome,
 };
 
 use std::fs;
@@ -57,12 +57,7 @@ pub enum SuperResFormat {
 
 impl SuperResFormat {
     pub fn parse(raw: Option<&str>) -> Result<Self> {
-        match raw
-            .unwrap_or("jpg")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        match raw.unwrap_or("jpg").trim().to_ascii_lowercase().as_str() {
             "jpg" | "jpeg" => Ok(Self::Jpeg),
             "png" => Ok(Self::Png),
             "tif" | "tiff" => Ok(Self::Tiff),
@@ -169,7 +164,10 @@ pub fn pack_id_for_scale(scale: u32) -> Result<&'static str> {
 }
 
 pub fn validate_output_bounds(src_w: u32, src_h: u32, scale: u32) -> Result<(u32, u32)> {
-    ensure!(scale == 2 || scale == 4, "E_INVALID: 超分辨率倍率仅支持 2× 或 4×");
+    ensure!(
+        scale == 2 || scale == 4,
+        "E_INVALID: 超分辨率倍率仅支持 2× 或 4×"
+    );
     ensure!(src_w > 0 && src_h > 0, "E_INVALID: 源图像尺寸无效");
     let dst_w = src_w.saturating_mul(scale);
     let dst_h = src_h.saturating_mul(scale);
@@ -237,7 +235,11 @@ pub fn allocate_destination_path(
                 .output_dir
                 .as_ref()
                 .ok_or_else(|| anyhow!("E_INVALID: 自定义保存模式必须指定 output_dir"))?;
-            ensure!(dir.is_dir(), "E_NOT_FOUND: 输出目录不存在：{}", dir.display());
+            ensure!(
+                dir.is_dir(),
+                "E_NOT_FOUND: 输出目录不存在：{}",
+                dir.display()
+            );
             (dir.clone(), false)
         }
     };
@@ -335,10 +337,7 @@ where
                 }
             }
             (None, None) => {
-                fallback_reason = Some(format!(
-                    "未安装 ONNX Runtime 与 {}× 模型包",
-                    options.scale
-                ));
+                fallback_reason = Some(format!("未安装 ONNX Runtime 与 {}× 模型包", options.scale));
             }
             (None, Some(_)) => {
                 fallback_reason = Some("未检测到 ONNX Runtime 运行库".to_owned());
@@ -378,8 +377,7 @@ where
     check_cancelled(cancel)?;
 
     // 2. For ONNX models trained in sRGB, run inference in sRGB then convert back to target gamut
-    let onnx_needs_gamut_roundtrip =
-        onnx_session.is_some() && target_gamut != KnownGamut::Srgb;
+    let onnx_needs_gamut_roundtrip = onnx_session.is_some() && target_gamut != KnownGamut::Srgb;
     if onnx_needs_gamut_roundtrip {
         icc::convert_rgb_image(&mut src_rgb, target_gamut, KnownGamut::Srgb);
     }
@@ -426,7 +424,15 @@ where
             tile_max,
             overlap,
             cancel,
-            |tile, tw, th| Ok(builtin::upscale_tile(tile, tw, th, options.scale, target_gamut)),
+            |tile, tw, th| {
+                Ok(builtin::upscale_tile(
+                    tile,
+                    tw,
+                    th,
+                    options.scale,
+                    target_gamut,
+                ))
+            },
             |done, total| {
                 total_tiles_done = total;
                 let pct = 5 + ((done * 87) / total.max(1)).min(87);
@@ -640,7 +646,10 @@ mod tests {
         assert!(err.to_string().contains("E_LIMIT"));
 
         // 6000x4000 (24 MP) x 2 -> 12000x8000 (96 MP) allowed
-        assert_eq!(validate_output_bounds(6000, 4000, 2).unwrap(), (12000, 8000));
+        assert_eq!(
+            validate_output_bounds(6000, 4000, 2).unwrap(),
+            (12000, 8000)
+        );
 
         // Mid-tile cancellation aborts cleanly
         let src = RgbImage::from_pixel(128, 128, Rgb([120, 140, 160]));
@@ -665,9 +674,7 @@ mod tests {
     fn super_res_file_writes_unique_non_overwriting_files_in_all_formats() {
         let dir = tempdir().unwrap();
         let src_path = dir.path().join("DSC_0001.jpg");
-        let img = RgbImage::from_fn(48, 32, |x, y| {
-            Rgb([(x * 4) as u8, (y * 6) as u8, 128])
-        });
+        let img = RgbImage::from_fn(48, 32, |x, y| Rgb([(x * 4) as u8, (y * 6) as u8, 128]));
         img.save(&src_path).unwrap();
 
         let opts = SuperResOptions::default();
@@ -702,7 +709,11 @@ mod tests {
         let cache_root = dir.path().join("data");
         let packs = crate::ai_packs::AiPackManager::open(&cache_root);
         let img = image::RgbImage::from_fn(160, 120, |x, y| {
-            image::Rgb([((x * 3) % 256) as u8, ((y * 2) % 256) as u8, ((x + y) % 256) as u8])
+            image::Rgb([
+                ((x * 3) % 256) as u8,
+                ((y * 2) % 256) as u8,
+                ((x + y) % 256) as u8,
+            ])
         });
         image::DynamicImage::ImageRgb8(img).save(&src_path).unwrap();
 

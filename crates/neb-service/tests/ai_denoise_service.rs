@@ -25,7 +25,7 @@ fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 fn pb_varint_field(out: &mut Vec<u8>, field: u32, v: u64) {
-    pb_varint(out, ((field as u64) << 3) | 0);
+    pb_varint(out, (field as u64) << 3);
     pb_varint(out, v);
 }
 fn pb_bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
@@ -38,7 +38,12 @@ fn pb_str_field(out: &mut Vec<u8>, field: u32, s: &str) {
 }
 fn pb_vi_nchw(name: &str) -> Vec<u8> {
     let mut shape = Vec::new();
-    for (fixed, sym) in [(Some(1i64), None), (Some(3), None), (None, Some("H")), (None, Some("W"))] {
+    for (fixed, sym) in [
+        (Some(1i64), None),
+        (Some(3), None),
+        (None, Some("H")),
+        (None, Some("W")),
+    ] {
         let mut d = Vec::new();
         if let Some(v) = fixed {
             pb_varint_field(&mut d, 1, v as u64);
@@ -96,7 +101,9 @@ fn service_shares_ai_packs_with_core_and_invalidates_preview_etag_on_install_rem
             json!({ "verify": false, "implemented_only": true }),
         )
         .unwrap();
-    let rt_available = snap["runtime"]["runtime_available"].as_bool().unwrap_or(false);
+    let rt_available = snap["runtime"]["runtime_available"]
+        .as_bool()
+        .unwrap_or(false);
     if !rt_available {
         return;
     }

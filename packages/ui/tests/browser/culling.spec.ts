@@ -350,7 +350,14 @@ test('the viewer top bar has one entry per action', async ({ page }) => {
   await expect(bar.getByRole('button', { name: '重新读取原图' })).toHaveCount(0);
   await expect(bar.getByRole('button', { name: /切换全屏/ })).toHaveCount(0);
   await bar.getByRole('button', { name: '更多', exact: true }).click();
-  for (const name of ['导出原片…', '导出 JPEG…', '全屏', '复制文件路径', '编辑叠加信息…', '移到废纸篓'])
+  for (const name of [
+    '导出原片…',
+    '导出成片（JPEG）…',
+    '全屏',
+    '复制文件路径',
+    '编辑叠加信息…',
+    '移到废纸篓',
+  ])
     await expect(page.getByRole('menuitem', { name })).toBeVisible();
 });
 

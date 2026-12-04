@@ -214,6 +214,13 @@ export function broadcastAiPacksChanged(snapshot: AiPacksSnapshot): void {
   }
 }
 
+function safeUnlisten(fn: (() => void | Promise<void>) | null | undefined): void {
+  if (!fn) return;
+  void Promise.resolve()
+    .then(() => fn())
+    .catch(() => undefined);
+}
+
 export function subscribeAiPacksChanged(handler: (snapshot: AiPacksSnapshot) => void): () => void {
   const onLocal = (ev: Event) => {
     const detail = (ev as CustomEvent<AiPacksSnapshot>).detail;
@@ -230,7 +237,7 @@ export function subscribeAiPacksChanged(handler: (snapshot: AiPacksSnapshot) => 
         }),
       )
       .then((unlisten) => {
-        if (!active) unlisten();
+        if (!active) safeUnlisten(unlisten);
         else unlistenTauri = unlisten;
       })
       .catch(() => undefined);
@@ -238,7 +245,7 @@ export function subscribeAiPacksChanged(handler: (snapshot: AiPacksSnapshot) => 
   return () => {
     active = false;
     window.removeEventListener(AI_PACKS_CHANGED_EVENT, onLocal);
-    unlistenTauri?.();
+    safeUnlisten(unlistenTauri);
   };
 }
 
@@ -340,7 +347,7 @@ function buildDemoCliStatus(): CliStatus {
     binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
     bin_dir: 'C:\\Users\\demo\\AppData\\Local\\Lumen',
     on_path: demoCliOnPath,
-    version: 'lumen-cli 0.2.7',
+    version: 'lumen-cli 0.3.0',
     command_name: 'lumen-cli',
     data_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop',
     skill_markdown: DEMO_SKILL_MD,
@@ -375,7 +382,7 @@ export function probeCli(): Promise<CliProbeResult> {
       ok: true,
       binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
       latency_ms: 14,
-      version: 'lumen-cli 0.2.7',
+      version: 'lumen-cli 0.3.0',
       summary: 'CLI 通道正常（响应 14 ms）',
     });
   }
@@ -488,13 +495,13 @@ export async function prepareSuperResBase(
     }
   });
   if (signal?.aborted) {
-    unlisten();
+    safeUnlisten(unlisten);
     throw new Error('E_CANCELLED: 已取消超分辨率重建');
   }
   try {
     return await invoke<PrepareSuperResBaseResult>('prepare_super_res_base', { request });
   } finally {
-    unlisten();
+    safeUnlisten(unlisten);
   }
 }
 

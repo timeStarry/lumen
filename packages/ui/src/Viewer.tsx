@@ -450,10 +450,12 @@ export default function Viewer(props: {
   const index = createMemo(() => ids().indexOf(slotId()));
   createEffect(
     on([ids, index, stripVisible, mode], ([list, at, stripOn, now]) => {
-      if ((!stripOn && now !== 'cull') || queueLoading()) return;
+      if ((list.length <= 1 && now !== 'cull') || (!stripOn && now !== 'cull') || queueLoading())
+        return;
+      const currentId = id();
       const missing = list
         .slice(Math.max(0, at - 20), at + 21)
-        .filter((each) => !items()[each] && !requested.has(each));
+        .filter((each) => each !== currentId && !items()[each] && !requested.has(each));
       for (const each of missing) {
         requested.add(each);
         void execute<Asset>('asset.get', { id: each })
@@ -1197,8 +1199,13 @@ export default function Viewer(props: {
           }
         })
         .then((unlisten) => {
-          if (viewerDisposed) unlisten();
-          else unlistenCloseRequested = unlisten;
+          if (viewerDisposed) {
+            void Promise.resolve()
+              .then(() => unlisten())
+              .catch(() => undefined);
+          } else {
+            unlistenCloseRequested = unlisten;
+          }
         })
         .catch(() => undefined);
     }
@@ -1210,7 +1217,9 @@ export default function Viewer(props: {
     window.addEventListener('resize', syncFullscreen);
     document.addEventListener('fullscreenchange', syncFullscreen);
     onCleanup(() => {
-      unlistenCloseRequested?.();
+      void Promise.resolve()
+        .then(() => unlistenCloseRequested?.())
+        .catch(() => undefined);
       queueDisposed = true;
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
@@ -1501,7 +1510,7 @@ export default function Viewer(props: {
       return;
     }
     if (target.kind !== 'raw') {
-      if (fromKeyboard) hud.show('当前为普通原图，无需切换 RAW 显影', 'photo');
+      if (fromKeyboard) hud.show('当前为普通原图，无需切换 RAW 原片', 'photo');
       return;
     }
     if (target.source_key && !target.cache_pinned) {
@@ -3219,17 +3228,20 @@ export default function Viewer(props: {
                 onClick={toggleStripVisible}
               />
             </Show>
-            <IconButton
-              size="sm"
-              icon="focus-2"
-              class="focus-toggle"
-              label={focusUnavailableReason() || '显示对焦点（Shift+F）· 实线选定，虚线活动'}
-              shortcut="Shift+F"
-              pressed={focusVisible()}
-              disabled={!!focusUnavailableReason()}
+            <button
+              type="button"
+              class="nl-icon-btn nl-icon-btn--sm focus-toggle"
+              classList={{ active: focusVisible() && !focusUnavailableReason() }}
+              aria-label="显示对焦点（Shift+F）"
+              aria-keyshortcuts="Shift+F"
+              aria-pressed={focusVisible() && !focusUnavailableReason()}
+              aria-disabled={focusUnavailableReason() ? 'true' : 'false'}
               aria-describedby={focusHelpId}
+              title={focusUnavailableReason() || '显示对焦点（Shift+F）· 实线选定，虚线活动'}
               onClick={toggleFocus}
-            />
+            >
+              <Icon name="focus-2" size={16} />
+            </button>
             <span id={focusHelpId} class="visually-hidden">
               {focusUnavailableReason() ||
                 '显示相机记录的对焦区域。实线为选定区域，虚线为活动区域。'}

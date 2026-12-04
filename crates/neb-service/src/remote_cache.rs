@@ -650,14 +650,11 @@ impl Service {
             // uncropped p2560 base preview in memory/disk instead of re-reading and re-demosaicing
             // the 25MB+ RAW file from disk/SMB on every slider auto-save.
             if !uncropped && tier.is_grid() {
-                if let Some(recipe) = asset
-                    .effective_edit()
-                    .filter(|r| {
-                        r.has_non_crop_edits()
-                            && r.super_res.scale == 1
-                            && r.detail.denoise_mode != "ai"
-                    })
-                {
+                if let Some(recipe) = asset.effective_edit().filter(|r| {
+                    r.has_non_crop_edits()
+                        && r.super_res.scale == 1
+                        && r.detail.denoise_mode != "ai"
+                }) {
                     if let Ok((_, uncropped_fp)) =
                         self.core.preview_fingerprint_with_path(&asset.id, true)
                     {
@@ -747,18 +744,24 @@ impl Service {
         // (e.g. p2560 already fetched when opening/editing the photo) and apply the EditRecipe
         // locally in ~5ms instead of re-downloading the photo from NAS/WebDAV/S3 on every edit.
         if !uncropped && !prefer_raw {
-            if let Some(recipe) = asset
-                .effective_edit()
-                .filter(neb_core::EditRecipe::has_non_crop_edits)
-            {
+            if let Some(recipe) = asset.effective_edit().filter(|r| {
+                r.has_non_crop_edits() && r.super_res.scale == 1 && r.detail.denoise_mode != "ai"
+            }) {
                 let candidate_tiers = match tier {
-                    PreviewTier::Full => &[PreviewTier::Full, PreviewTier::P2560][..],
+                    PreviewTier::Full => &[PreviewTier::Full][..],
                     PreviewTier::P2560 => &[PreviewTier::P2560, PreviewTier::Full][..],
-                    PreviewTier::T1024 => &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::Full][..],
-                    PreviewTier::T512 => &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::T512][..],
-                    PreviewTier::T256 => {
-                        &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::T512, PreviewTier::T256][..]
+                    PreviewTier::T1024 => {
+                        &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::Full][..]
                     }
+                    PreviewTier::T512 => {
+                        &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::T512][..]
+                    }
+                    PreviewTier::T256 => &[
+                        PreviewTier::P2560,
+                        PreviewTier::T1024,
+                        PreviewTier::T512,
+                        PreviewTier::T256,
+                    ][..],
                 };
                 for &cand in candidate_tiers {
                     let base_key = self.preview_key_with_mode(asset, cand, true, false)?;
@@ -934,8 +937,17 @@ impl Service {
         self.previews.put(key, Arc::clone(&image));
 
         if let Some(companion) = companion_p2560 {
-            let companion_key =
-                self.preview_key_with_mode(&fresh, PreviewTier::P2560, uncropped, prefer_raw)?;
+            let companion_uncropped = uncropped
+                || (lease.is_none()
+                    && asset
+                        .effective_edit()
+                        .is_some_and(|e| e.has_non_crop_edits()));
+            let companion_key = self.preview_key_with_mode(
+                &fresh,
+                PreviewTier::P2560,
+                companion_uncropped,
+                prefer_raw,
+            )?;
             let companion = Arc::new(companion);
             if !memory_only {
                 let _ = self

@@ -187,11 +187,11 @@ fn apply_edge_aware_detail(linear_rgb: &mut [f32], w: usize, h: usize, strength:
     }
     let n = w * h;
     let mut luma = vec![0.0f32; n];
-    for i in 0..n {
+    for (i, slot) in luma.iter_mut().enumerate().take(n) {
         let p = i * 3;
         let y = (0.2126 * linear_rgb[p] + 0.7152 * linear_rgb[p + 1] + 0.0722 * linear_rgb[p + 2])
             .max(0.0);
-        luma[i] = y.powf(0.45);
+        *slot = y.powf(0.45);
     }
 
     let blur1 = gaussian_blur_1ch(&luma, w, h, 0.85);

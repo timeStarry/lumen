@@ -34,6 +34,7 @@ const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: i32 = 10;
 // OrtLoggingLevel
 const ORT_LOGGING_LEVEL_WARNING: i32 = 2;
 // ExecutionMode
+#[cfg(target_os = "windows")]
 const ORT_SEQUENTIAL: i32 = 0;
 // OrtAllocatorType / OrtMemType
 const ORT_ARENA_ALLOCATOR: i32 = 1;
@@ -101,7 +102,9 @@ mod api_slot {
     pub const CREATE_SESSION: usize = 7;
     pub const RUN: usize = 9;
     pub const CREATE_SESSION_OPTIONS: usize = 10;
+    #[cfg(target_os = "windows")]
     pub const SET_SESSION_EXECUTION_MODE: usize = 13;
+    #[cfg(target_os = "windows")]
     pub const DISABLE_MEM_PATTERN: usize = 17;
     pub const SET_INTRA_OP_NUM_THREADS: usize = 24;
     pub const SESSION_GET_INPUT_COUNT: usize = 30;
@@ -170,21 +173,23 @@ impl OrtApiTable {
         if status.is_null() {
             return Ok(());
         }
-        let msg = if let Some(get_msg) =
-            self.slot_unchecked::<unsafe extern "system" fn(*const OrtStatus) -> *const c_char>(
-                api_slot::GET_ERROR_MESSAGE,
-            ) {
-            let msg_ptr = get_msg(status);
-            if msg_ptr.is_null() {
-                "Unknown ONNX Runtime error".to_owned()
+        let msg =
+            if let Some(get_msg) = self
+                .slot_unchecked::<unsafe extern "system" fn(*const OrtStatus) -> *const c_char>(
+                    api_slot::GET_ERROR_MESSAGE,
+                )
+            {
+                let msg_ptr = get_msg(status);
+                if msg_ptr.is_null() {
+                    "Unknown ONNX Runtime error".to_owned()
+                } else {
+                    CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
+                }
             } else {
-                CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
-            }
-        } else {
-            "Unknown ONNX Runtime error".to_owned()
-        };
-        if let Some(release) =
-            self.slot_unchecked::<unsafe extern "system" fn(*mut OrtStatus)>(api_slot::RELEASE_STATUS)
+                "Unknown ONNX Runtime error".to_owned()
+            };
+        if let Some(release) = self
+            .slot_unchecked::<unsafe extern "system" fn(*mut OrtStatus)>(api_slot::RELEASE_STATUS)
         {
             release(status);
         }
@@ -293,6 +298,7 @@ fn resolve_api_table(lib: &Library) -> Result<(OrtApiTable, String)> {
 }
 
 fn detect_default_provider(lib: &Library) -> String {
+    let _ = lib;
     #[cfg(target_os = "windows")]
     {
         if unsafe {
@@ -373,8 +379,9 @@ impl OrtRuntime {
     }
 }
 
-static PROBE_CACHE: OnceLock<Mutex<HashMap<(FileCacheKey, RuntimeLoadMode), std::result::Result<RuntimeProbe, String>>>> =
-    OnceLock::new();
+type ProbeCacheMap =
+    HashMap<(FileCacheKey, RuntimeLoadMode), std::result::Result<RuntimeProbe, String>>;
+static PROBE_CACHE: OnceLock<Mutex<ProbeCacheMap>> = OnceLock::new();
 
 static RUNTIME_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static RUNTIME_CACHE: OnceLock<Mutex<HashMap<FileCacheKey, Arc<OrtRuntime>>>> = OnceLock::new();
@@ -699,11 +706,9 @@ impl OrtImageSession {
                 &mut mem_info,
             ));
             if mem_res.is_err() || mem_info.is_null() {
-                if let Some(rel) = api
-                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
-                        api_slot::RELEASE_SESSION,
-                    )
-                {
+                if let Some(rel) = api.slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
+                    api_slot::RELEASE_SESSION,
+                ) {
                     rel(session);
                 }
                 mem_res?;
@@ -770,8 +775,9 @@ impl OrtImageSession {
             "E_INVALID: ONNX 模型至少需要 1 个输入和 1 个输出张量"
         );
 
-        let get_alloc: unsafe extern "system" fn(*mut *mut OrtAllocator) -> *mut OrtStatus =
-            self.api.slot(api_slot::GET_ALLOCATOR_WITH_DEFAULT_OPTIONS)?;
+        let get_alloc: unsafe extern "system" fn(*mut *mut OrtAllocator) -> *mut OrtStatus = self
+            .api
+            .slot(api_slot::GET_ALLOCATOR_WITH_DEFAULT_OPTIONS)?;
         let mut alloc: *mut OrtAllocator = ptr::null_mut();
         self.api.check(get_alloc(&mut alloc))?;
         ensure!(!alloc.is_null(), "E_ONNX: Default allocator is null");
@@ -792,7 +798,9 @@ impl OrtImageSession {
             .check(get_in_name(self.session, 0, alloc, &mut raw_in_name))?;
         ensure!(!raw_in_name.is_null(), "E_ONNX: Input tensor name is null");
         let in_str = CStr::from_ptr(raw_in_name).to_string_lossy().into_owned();
-        let _ = self.api.check(alloc_free(alloc, raw_in_name as *mut c_void));
+        let _ = self
+            .api
+            .check(alloc_free(alloc, raw_in_name as *mut c_void));
         self.input_name = CString::new(in_str)?;
 
         let get_out_name: unsafe extern "system" fn(
@@ -804,7 +812,10 @@ impl OrtImageSession {
         let mut raw_out_name: *mut c_char = ptr::null_mut();
         self.api
             .check(get_out_name(self.session, 0, alloc, &mut raw_out_name))?;
-        ensure!(!raw_out_name.is_null(), "E_ONNX: Output tensor name is null");
+        ensure!(
+            !raw_out_name.is_null(),
+            "E_ONNX: Output tensor name is null"
+        );
         let out_str = CStr::from_ptr(raw_out_name).to_string_lossy().into_owned();
         let _ = self
             .api
@@ -812,7 +823,8 @@ impl OrtImageSession {
         self.output_name = CString::new(out_str)?;
 
         // Inspect input tensor type & shape: require 4D NCHW with C == 3, FLOAT or FLOAT16
-        let (in_elem, in_dims) = self.inspect_tensor_slot(api_slot::SESSION_GET_INPUT_TYPE_INFO, "输入")?;
+        let (in_elem, in_dims) =
+            self.inspect_tensor_slot(api_slot::SESSION_GET_INPUT_TYPE_INFO, "输入")?;
         self.is_fp16 = match in_elem {
             ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => false,
             ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => true,
@@ -851,7 +863,10 @@ impl OrtImageSession {
         let mut type_info_ptr: *mut OrtTypeInfo = ptr::null_mut();
         self.api
             .check(get_type(self.session, 0, &mut type_info_ptr))?;
-        ensure!(!type_info_ptr.is_null(), "E_ONNX: {label} type info is null");
+        ensure!(
+            !type_info_ptr.is_null(),
+            "E_ONNX: {label} type info is null"
+        );
         let type_info = TypeInfoGuard {
             api: self.api,
             ptr: type_info_ptr,
@@ -862,7 +877,8 @@ impl OrtImageSession {
             *mut *const OrtTensorTypeAndShapeInfo,
         ) -> *mut OrtStatus = self.api.slot(api_slot::CAST_TYPE_INFO_TO_TENSOR_INFO)?;
         let mut tensor_info: *const OrtTensorTypeAndShapeInfo = ptr::null();
-        self.api.check(cast_tensor(type_info.ptr, &mut tensor_info))?;
+        self.api
+            .check(cast_tensor(type_info.ptr, &mut tensor_info))?;
         ensure!(
             !tensor_info.is_null(),
             "E_INVALID: ONNX 模型{label}不是张量类型"
@@ -892,7 +908,8 @@ impl OrtImageSession {
             usize,
         ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS)?;
         let mut dims = [0i64; 4];
-        self.api.check(get_dims(tensor_info, dims.as_mut_ptr(), 4))?;
+        self.api
+            .check(get_dims(tensor_info, dims.as_mut_ptr(), 4))?;
         ensure!(
             dims[0] == -1 || dims[0] == 1,
             "E_INVALID: ONNX 模型{label} batch 维度必须为 1 或动态（实际为 {}）",
@@ -947,7 +964,11 @@ impl OrtImageSession {
             let pad_w = tile_w.div_ceil(align) * align;
             let pad_h = tile_h.div_ceil(align) * align;
             if pad_w != tile_w || pad_h != tile_h {
-                (pad_h, pad_w, reflect_pad_rgb(tile_rgb, tile_w, tile_h, pad_w, pad_h))
+                (
+                    pad_h,
+                    pad_w,
+                    reflect_pad_rgb(tile_rgb, tile_w, tile_h, pad_w, pad_h),
+                )
             } else {
                 (tile_h, tile_w, tile_rgb.to_vec())
             }
@@ -1063,7 +1084,10 @@ impl OrtImageSession {
             let mut out_shape_ptr: *mut OrtTensorTypeAndShapeInfo = ptr::null_mut();
             self.api
                 .check(get_shape_fn(out_val.ptr, &mut out_shape_ptr))?;
-            ensure!(!out_shape_ptr.is_null(), "E_ONNX: Output shape info is null");
+            ensure!(
+                !out_shape_ptr.is_null(),
+                "E_ONNX: Output shape info is null"
+            );
             let out_shape = TensorShapeGuard {
                 api: self.api,
                 ptr: out_shape_ptr,
@@ -1074,7 +1098,8 @@ impl OrtImageSession {
                 *mut i32,
             ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE)?;
             let mut out_elem = 0i32;
-            self.api.check(get_elem_type(out_shape.ptr, &mut out_elem))?;
+            self.api
+                .check(get_elem_type(out_shape.ptr, &mut out_elem))?;
 
             let get_rank: unsafe extern "system" fn(
                 *const OrtTensorTypeAndShapeInfo,
@@ -1098,7 +1123,10 @@ impl OrtImageSession {
             let exp_h = (in_h * expected_scale) as i64;
             let exp_w = (in_w * expected_scale) as i64;
             ensure!(
-                out_dims[0] == 1 && out_dims[1] == 3 && out_dims[2] == exp_h && out_dims[3] == exp_w,
+                out_dims[0] == 1
+                    && out_dims[1] == 3
+                    && out_dims[2] == exp_h
+                    && out_dims[3] == exp_w,
                 "E_INVALID: 模型输出尺寸与当前所选 {}× 不匹配（期望 1×3×{}×{}，实际 {}×{}×{}×{}）",
                 expected_scale,
                 exp_h,
@@ -1115,7 +1143,10 @@ impl OrtImageSession {
             ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_MUTABLE_DATA)?;
             let mut out_data_ptr: *mut c_void = ptr::null_mut();
             self.api.check(get_data(out_val.ptr, &mut out_data_ptr))?;
-            ensure!(!out_data_ptr.is_null(), "E_ONNX: Output tensor buffer is null");
+            ensure!(
+                !out_data_ptr.is_null(),
+                "E_ONNX: Output tensor buffer is null"
+            );
 
             let full_out_w = (in_w * expected_scale) as usize;
             let full_out_h = (in_h * expected_scale) as usize;
@@ -1197,6 +1228,7 @@ unsafe fn create_session_with_ep_fallback(
         ) -> *mut OrtStatus = api.slot(api_slot::SET_INTRA_OP_NUM_THREADS)?;
         let _ = api.check(set_threads(opts.ptr, threads));
 
+        #[allow(unused_mut)]
         let mut provider = "CPU".to_owned();
         if use_hw_ep {
             #[cfg(target_os = "windows")]
@@ -1204,12 +1236,14 @@ unsafe fn create_session_with_ep_fallback(
                 if let Ok(append_dml) = runtime._lib.get::<unsafe extern "system" fn(
                     *mut OrtSessionOptions,
                     c_int,
-                ) -> *mut OrtStatus>(
+                )
+                    -> *mut OrtStatus>(
                     b"OrtSessionOptionsAppendExecutionProvider_DML\0",
                 ) {
                     let disable_mem: unsafe extern "system" fn(
                         *mut OrtSessionOptions,
-                    ) -> *mut OrtStatus = api.slot(api_slot::DISABLE_MEM_PATTERN)?;
+                    )
+                        -> *mut OrtStatus = api.slot(api_slot::DISABLE_MEM_PATTERN)?;
                     let set_mode: unsafe extern "system" fn(
                         *mut OrtSessionOptions,
                         c_int,
@@ -1226,7 +1260,8 @@ unsafe fn create_session_with_ep_fallback(
                 if let Ok(append_coreml) = runtime._lib.get::<unsafe extern "system" fn(
                     *mut OrtSessionOptions,
                     u32,
-                ) -> *mut OrtStatus>(
+                )
+                    -> *mut OrtStatus>(
                     b"OrtSessionOptionsAppendExecutionProvider_CoreML\0",
                 ) {
                     if api.check(append_coreml(opts.ptr, 0)).is_ok() {
@@ -1252,13 +1287,23 @@ unsafe fn create_session_with_ep_fallback(
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            api.check(create_session(runtime.env, wide.as_ptr(), opts.ptr, &mut session))
+            api.check(create_session(
+                runtime.env,
+                wide.as_ptr(),
+                opts.ptr,
+                &mut session,
+            ))
         };
         #[cfg(not(windows))]
         let session_res = {
             use std::os::unix::ffi::OsStrExt;
             let cpath = CString::new(model_path.as_os_str().as_bytes())?;
-            api.check(create_session(runtime.env, cpath.as_ptr(), opts.ptr, &mut session))
+            api.check(create_session(
+                runtime.env,
+                cpath.as_ptr(),
+                opts.ptr,
+                &mut session,
+            ))
         };
         drop(opts);
         session_res?;
@@ -1270,9 +1315,8 @@ unsafe fn create_session_with_ep_fallback(
         Ok(ok) => Ok(ok),
         Err(hw_err) if runtime.default_provider != "CPU" => {
             // Hardware EP (DirectML/CoreML) failed to compile graph; retry cleanly on ORT CPU.
-            try_create(false).map_err(|cpu_err| {
-                anyhow!("{hw_err}（CPU 回退重试同样失败：{cpu_err}）")
-            })
+            try_create(false)
+                .map_err(|cpu_err| anyhow!("{hw_err}（CPU 回退重试同样失败：{cpu_err}）"))
         }
         Err(err) => Err(err),
     }
@@ -1386,12 +1430,11 @@ where
                 .map(|y| feather_weight(y, out_th, top_feather, bottom_feather))
                 .collect();
 
-            for ty in 0..out_th {
-                let wy_v = wy[ty];
+            for (ty, &wy_v) in wy.iter().enumerate().take(out_th) {
                 let strip_row = ty * (dst_w as usize);
                 let tile_row = ty * out_tw;
-                for tx in 0..out_tw {
-                    let w = wy_v * wx[tx];
+                for (tx, &wx_v) in wx.iter().enumerate().take(out_tw) {
+                    let w = wy_v * wx_v;
                     let t_idx = (tile_row + tx) * 3;
                     let s_idx = strip_row + out_x0 + tx;
                     let sa = s_idx * 3;

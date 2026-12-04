@@ -16,7 +16,7 @@ const { values } = parseArgs({
     library: { type: 'string' },
     tier: { type: 'string', default: 't512' },
     count: { type: 'string', default: '200' },
-    bin: { type: 'string', default: 'target/release/neb' },
+    bin: { type: 'string', default: 'target/release/lumen-cli' },
   },
 });
 if (!values['data-dir'] || !values.library) {

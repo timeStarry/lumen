@@ -106,7 +106,7 @@ pub fn capabilities() -> serde_json::Value {
         "catalog": "sqlite_fts5",
         "raster": raster,
         "raw": {
-            "engine": "rawloader 0.37.2 + rawler 0.8.0 (Nikon Z5 II) + bounded CR3/TIFF embedded preview",
+            "engine": "rawloader 0.37.2 + rawler 0.8.0 (Nikon Z5 II / Nikon Z 30) + bounded CR3/TIFF embedded preview",
             "mode": "embedded_camera_jpeg_default_with_optional_sensor_demosaic",
             "preview_fallback": "bounded_standard_tiff_and_cr3_embedded_jpeg; viewing and rendered RGB histograms only",
             "formats": ["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "raw"],
@@ -142,8 +142,8 @@ pub fn capabilities() -> serde_json::Value {
             "fallback": "builtin_pure_rust"
         },
         "cli": {
-            "binary": "neb",
-            "skill_command": "neb skill",
+            "binary": "lumen-cli",
+            "skill_command": "lumen-cli skill",
             "vision_profiles": ["ai-triage", "ai-edit", "ai-detail"]
         },
         "export": {

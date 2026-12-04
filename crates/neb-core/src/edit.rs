@@ -1065,7 +1065,9 @@ mod tests {
             serde_json::from_str(r#"{"version":1,"tone":{"exposure":0.5}}"#).unwrap();
         assert_eq!(legacy.super_res.scale, 1);
         assert!(legacy.super_res.is_identity());
-        assert!(!serde_json::to_string(&legacy).unwrap().contains("super_res"));
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("super_res"));
 
         // scale = 2 marks recipe non-identity and pixel-edited
         let mut sr = EditRecipe::default();

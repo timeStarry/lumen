@@ -776,7 +776,8 @@ impl Service {
         if uncropped && super_res_scale > 1 {
             let (key, etag) = (|| -> Result<(String, String)> {
                 let asset = self.core.asset(id)?;
-                let key = self.super_res_base_preview_key(&asset, tier, super_res_scale, max_edge)?;
+                let key =
+                    self.super_res_base_preview_key(&asset, tier, super_res_scale, max_edge)?;
                 let etag = Self::etag_for_key(&key);
                 Ok((key, etag))
             })()
@@ -1832,8 +1833,7 @@ impl Service {
         if command == "asset.super_res" {
             let id = string(&params, "id")?;
             let options = parse_super_res_options(&params)?;
-            return self
-                .super_res_with_progress_inner(id, options, None, |_| {});
+            return self.super_res_with_progress_inner(id, options, None, |_| {});
         }
         if command == "edit.batch_auto" {
             let ids: Vec<String> = params
@@ -2508,10 +2508,7 @@ fn location_of(source: &StorageConfig) -> neb_core::Location {
 }
 
 fn parse_super_res_options(params: &Value) -> Result<neb_core::SuperResOptions> {
-    let scale = params
-        .get("scale")
-        .and_then(Value::as_u64)
-        .unwrap_or(2) as u32;
+    let scale = params.get("scale").and_then(Value::as_u64).unwrap_or(2) as u32;
     let format = neb_core::SuperResFormat::parse(params.get("format").and_then(Value::as_str))?;
     let quality = params
         .get("quality")
@@ -2564,9 +2561,8 @@ impl Service {
         on_progress: impl FnMut(neb_core::SuperResProgress),
     ) -> std::result::Result<Value, CommandError> {
         let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
-        let _library_guard =
-            process_library_lock(&self.data_dir, &asset.library_id, false)
-                .map_err(CommandError::from)?;
+        let _library_guard = process_library_lock(&self.data_dir, &asset.library_id, false)
+            .map_err(CommandError::from)?;
         (|| -> Result<Value> {
             ensure!(
                 matches!(scale, 2 | 4),
@@ -2613,9 +2609,8 @@ impl Service {
         on_progress: impl FnMut(neb_core::SuperResProgress),
     ) -> std::result::Result<Value, CommandError> {
         let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
-        let _library_guard =
-            process_library_lock(&self.data_dir, &asset.library_id, false)
-                .map_err(CommandError::from)?;
+        let _library_guard = process_library_lock(&self.data_dir, &asset.library_id, false)
+            .map_err(CommandError::from)?;
         self.super_res_with_progress_inner(asset_id, options, cancel, on_progress)
             .map_err(CommandError::from)
     }

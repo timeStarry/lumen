@@ -50,9 +50,12 @@ export function needsCatalogReconcile(
 ): boolean {
   if (!change || (options.library_id && next.library_id !== options.library_id)) return false;
   if (change === 'edit' || change === 'crop') {
-    const prevEdited = Boolean(previous?.has_edits || previous?.edit || previous?.crop);
+    if (!previous) return true;
+    const isPaired = Boolean(previous.variants?.length || next.variants?.length);
+    if (!isPaired) return false;
+    const prevEdited = Boolean(previous.has_edits || previous.edit || previous.crop);
     const nextEdited = Boolean(next.has_edits || next.edit || next.crop);
-    return !previous || prevEdited !== nextEdited;
+    return prevEdited !== nextEdited;
   }
   if (options.collection_id) {
     if (change === 'rating' || change === 'flag' || change === 'color_label' || change === 'keywords')

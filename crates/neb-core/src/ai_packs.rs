@@ -279,7 +279,9 @@ impl AiPackManager {
     }
 
     /// Resolves the active ONNX Runtime path, load mode, and execution provider if available.
-    pub fn resolved_runtime(&self) -> Option<(PathBuf, crate::ort_runtime::RuntimeLoadMode, String)> {
+    pub fn resolved_runtime(
+        &self,
+    ) -> Option<(PathBuf, crate::ort_runtime::RuntimeLoadMode, String)> {
         let probe = self.probe_runtime_candidates();
         if probe.available {
             Some((PathBuf::from(probe.path?), probe.load_mode, probe.provider))
@@ -292,7 +294,12 @@ impl AiPackManager {
     pub fn resolved_runtime_and_model(
         &self,
         pack_id: &str,
-    ) -> Option<(PathBuf, crate::ort_runtime::RuntimeLoadMode, PathBuf, String)> {
+    ) -> Option<(
+        PathBuf,
+        crate::ort_runtime::RuntimeLoadMode,
+        PathBuf,
+        String,
+    )> {
         let (rt_path, load_mode, _) = self.resolved_runtime()?;
         let (model_path, sha256) = self.resolve_installed_pack_with_hash(pack_id)?;
         Some((rt_path, load_mode, model_path, sha256))
@@ -583,7 +590,8 @@ impl AiPackManager {
 
     /// Resolves the on-disk `.onnx` model path if `pack_id` is installed and intact.
     pub fn resolve_installed_pack_path(&self, pack_id: &str) -> Option<PathBuf> {
-        self.resolve_installed_pack_with_hash(pack_id).map(|(p, _)| p)
+        self.resolve_installed_pack_with_hash(pack_id)
+            .map(|(p, _)| p)
     }
 
     /// Imports an ONNX Runtime shared library (`onnxruntime.dll` / `.dylib` / `.so`) into
@@ -686,9 +694,7 @@ impl AiPackManager {
                     .packs_dir
                     .join(format!("runtime.removed.{}", uuid::Uuid::new_v4()));
                 fs::rename(&rt_dir, &tombstone).with_context(|| {
-                    format!(
-                        "E_IN_USE: 无法移除正在使用的 ONNX 运行库目录 ({err})"
-                    )
+                    format!("E_IN_USE: 无法移除正在使用的 ONNX 运行库目录 ({err})")
                 })?;
             }
         }
@@ -864,7 +870,10 @@ fn replace_file_atomically(tmp: &Path, dst: &Path) -> Result<()> {
             if dst.exists() {
                 let backup = dst.with_extension(format!("bak.{}", uuid::Uuid::new_v4()));
                 fs::rename(dst, &backup).with_context(|| {
-                    format!("E_IO: Cannot stage backup before replacing {}", dst.display())
+                    format!(
+                        "E_IO: Cannot stage backup before replacing {}",
+                        dst.display()
+                    )
                 })?;
                 if let Err(err) = fs::rename(tmp, dst) {
                     let _ = fs::rename(&backup, dst);

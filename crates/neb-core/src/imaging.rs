@@ -7,12 +7,12 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use exif::{In, Tag};
+#[cfg(test)]
+use image::Rgb;
 use image::{
     codecs::jpeg::JpegEncoder, metadata::Orientation, DynamicImage, ImageDecoder, ImageEncoder,
     ImageReader, RgbImage,
 };
-#[cfg(test)]
-use image::Rgb;
 use serde_json::{json, Value};
 
 use crate::{
@@ -1175,7 +1175,13 @@ pub fn preview_with_edit_ai(
     if !recipe.has_non_crop_edits() {
         // Keep crop-only RAW edits WYSIWYG with Darkroom true-RAW preview (safe embedded fallback).
         if kind(&ext) == Some("raw") && recipe.geometry.crop.is_some() {
-            let mut frame = render_frame(path, recipe.geometry.crop, Some(tier.pixels()), false, prefer_raw)?;
+            let mut frame = render_frame(
+                path,
+                recipe.geometry.crop,
+                Some(tier.pixels()),
+                false,
+                prefer_raw,
+            )?;
             frame.image = downsample(frame.image, tier.pixels());
             return encode_preview_tier_owned(frame, tier);
         }
@@ -1281,13 +1287,7 @@ pub fn preview_with_edit_ai(
     } else {
         !prefer_raw && tier.prefers_embedded()
     };
-    let mut frame = render_frame(
-        path,
-        None,
-        Some(decode_cap),
-        use_embedded,
-        prefer_raw,
-    )?;
+    let mut frame = render_frame(path, None, Some(decode_cap), use_embedded, prefer_raw)?;
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let rgb = frame.image.to_rgb8();
@@ -1417,9 +1417,14 @@ where
         scale,
         allow_compute: true,
     };
-    let outcome =
-        crate::super_res::resolve_super_res_base(&src_rgb, source_gamut, &ctx, cancel, &mut on_progress)?
-            .ok_or_else(|| anyhow!("E_INTERNAL: 超分辨率底图准备未返回结果"))?;
+    let outcome = crate::super_res::resolve_super_res_base(
+        &src_rgb,
+        source_gamut,
+        &ctx,
+        cancel,
+        &mut on_progress,
+    )?
+    .ok_or_else(|| anyhow!("E_INTERNAL: 超分辨率底图准备未返回结果"))?;
     Ok(PreparedSuperResBase {
         cached: outcome.cache_hit,
         source_width: outcome.meta.source_width,
@@ -2426,7 +2431,12 @@ pub enum ExportColorSpace {
 
 impl ExportColorSpace {
     pub fn parse(raw: Option<&str>) -> Option<Self> {
-        match raw.unwrap_or("preserve").trim().to_ascii_lowercase().as_str() {
+        match raw
+            .unwrap_or("preserve")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "" | "preserve" => Some(Self::Preserve),
             "srgb" => Some(Self::Srgb),
             "display_p3" | "p3" => Some(Self::DisplayP3),
@@ -2694,7 +2704,8 @@ pub fn export_with_edit_ai(
             e.error
         )
     })?;
-    let display_path = dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let display_path =
+        dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
     Ok(json!({
         "path": display_path.to_string_lossy(),
         "width": width,
@@ -2754,7 +2765,8 @@ pub fn export_original_from_reader(
             e.error
         )
     })?;
-    let display_path = dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let display_path =
+        dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
     Ok(json!({
         "path": display_path.to_string_lossy(),
         "bytes": copied,

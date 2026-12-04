@@ -172,7 +172,12 @@ fn store_disk_cached_rgb(ai_packs: &AiPackManager, key: &str, rgb: &RgbImage) {
             let encoder =
                 PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive);
             encoder
-                .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    ColorType::Rgb8.into(),
+                )
                 .ok()
         })
         .is_some();

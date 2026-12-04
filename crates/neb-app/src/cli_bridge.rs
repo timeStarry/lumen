@@ -101,6 +101,7 @@ pub(crate) fn path_contains_dir(
         .any(|seg| normalize_path_segment(seg, case_insensitive) == target)
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn add_dir_to_path_str(
     path_env: &str,
     dir: &str,
@@ -120,6 +121,7 @@ pub(crate) fn add_dir_to_path_str(
     (parts.join(&sep.to_string()), true)
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn remove_dir_from_path_str(
     path_env: &str,
     dir: &str,
@@ -323,8 +325,12 @@ pub async fn cli_install_path(service: State<'_, Arc<Service>>) -> Result<CliSta
         {
             let _ = bin;
             let dir_str = clean_display_path(&dir);
-            let current = read_user_path()
-                .map_err(|m| err("E_OPERATION", format!("读取用户 PATH 失败，已中止写入：{m}")))?;
+            let current = read_user_path().map_err(|m| {
+                err(
+                    "E_OPERATION",
+                    format!("读取用户 PATH 失败，已中止写入：{m}"),
+                )
+            })?;
             let (next, changed) = add_dir_to_path_str(&current, &dir_str, ';', true);
             if changed {
                 write_user_path(&next).map_err(|m| err("E_OPERATION", m))?;
@@ -364,8 +370,12 @@ pub async fn cli_uninstall_path(
         #[cfg(target_os = "windows")]
         {
             let dir_str = clean_display_path(&dir);
-            let current = read_user_path()
-                .map_err(|m| err("E_OPERATION", format!("读取用户 PATH 失败，已中止移出：{m}")))?;
+            let current = read_user_path().map_err(|m| {
+                err(
+                    "E_OPERATION",
+                    format!("读取用户 PATH 失败，已中止移出：{m}"),
+                )
+            })?;
             let (next, changed) = remove_dir_from_path_str(&current, &dir_str, ';', true);
             if changed {
                 write_user_path(&next).map_err(|m| err("E_OPERATION", m))?;

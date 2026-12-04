@@ -144,11 +144,7 @@ pub fn gamut_from_tag(tag: &str) -> KnownGamut {
     }
 }
 
-pub fn compute_cache_key(
-    source_fingerprint: &str,
-    engine_or_model_sha: &str,
-    scale: u8,
-) -> String {
+pub fn compute_cache_key(source_fingerprint: &str, engine_or_model_sha: &str, scale: u8) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"lumen-ai-sr-v2|");
     hasher.update(source_fingerprint.as_bytes());
@@ -204,7 +200,12 @@ fn write_disk_entry(cache_dir: &Path, key: &str, img: &RgbImage, meta: &SuperRes
         let encoder =
             PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive);
         encoder
-            .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgb8.into())
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ColorType::Rgb8.into(),
+            )
             .map_err(|_| ())?;
         let meta_bytes = serde_json::to_vec(meta).map_err(|_| ())?;
         fs::write(&meta_tmp, meta_bytes).map_err(|_| ())?;
@@ -381,7 +382,11 @@ pub fn lookup_super_res_base(
             compute_cache_key(source_fingerprint, builtin::BUILTIN_ENGINE_ID, scale),
         ]
     } else {
-        vec![compute_cache_key(source_fingerprint, &resolved.key_identity, scale)]
+        vec![compute_cache_key(
+            source_fingerprint,
+            &resolved.key_identity,
+            scale,
+        )]
     };
     let cache_dir = ai_packs.sr_cache_dir();
     for key in keys {
@@ -467,7 +472,9 @@ where
                             cache_hit: true,
                         }));
                     }
-                } else if let Some((img, meta)) = read_disk_entry(ctx.ai_packs.sr_cache_dir(), &fb_key) {
+                } else if let Some((img, meta)) =
+                    read_disk_entry(ctx.ai_packs.sr_cache_dir(), &fb_key)
+                {
                     if meta.source_width == src_w && meta.source_height == src_h {
                         let arc = Arc::new(img);
                         mem_cache_put(fb_key, Arc::clone(&arc), meta.clone());
@@ -491,8 +498,7 @@ where
         execution_provider: execution_provider.clone(),
     });
 
-    let onnx_needs_gamut_roundtrip =
-        onnx_session.is_some() && source_gamut != KnownGamut::Srgb;
+    let onnx_needs_gamut_roundtrip = onnx_session.is_some() && source_gamut != KnownGamut::Srgb;
     let working_src = if onnx_needs_gamut_roundtrip {
         let mut cloned = src.clone();
         icc::convert_rgb_image(&mut cloned, source_gamut, KnownGamut::Srgb);

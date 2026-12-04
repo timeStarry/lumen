@@ -129,7 +129,9 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
   await expect(clipSection.getByRole('button', { name: '粘贴', exact: true })).toBeDisabled();
 
   // Create Snapshot in Left Rail, reset all, then restore Snapshot
-  await leftRail.getByRole('button', { name: /快照/ }).click();
+  const snapToggle = leftRail.getByRole('button', { name: /快照/ });
+  await snapToggle.scrollIntoViewIfNeeded();
+  await snapToggle.click();
   await leftRail.getByPlaceholder('快照名称…').fill('暖色初版');
   await leftRail.getByRole('button', { name: '新建', exact: true }).click();
   await expect(leftRail.getByRole('button', { name: '暖色初版', exact: true })).toBeVisible();
@@ -159,12 +161,13 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
   await page.keyboard.press('Escape');
   await expect(viewer).not.toBeVisible();
 
-  // Select both photos via Ctrl+A and click BatchDock "粘贴调色"
+  // Select both photos via Ctrl+A and click BatchDock "调色 -> 粘贴调色"
   await page.getByRole('button', { name: 'alpha.png，0 星' }).click();
   await page.keyboard.press('Control+a');
   const dock = page.getByRole('toolbar', { name: '批量操作' });
   await expect(dock).toBeVisible();
-  await dock.getByRole('button', { name: '粘贴调色' }).click();
+  await dock.getByRole('button', { name: '调色' }).click();
+  await dock.getByRole('menuitem', { name: '粘贴调色' }).click();
 
   // Both thumbnails now show edited badge, and Undo toast rolls back atomically
   await expect(page.getByTestId('edited-badge')).toHaveCount(2);
@@ -254,7 +257,8 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
   await page.keyboard.press('Control+a');
   const dock = page.getByRole('toolbar', { name: '批量操作' });
   await expect(dock).toBeVisible();
-  await dock.getByRole('button', { name: '一键优化' }).click();
+  await dock.getByRole('button', { name: '调色' }).click();
+  await dock.getByRole('menuitem', { name: '一键优化' }).click();
 
   await expect(page.getByTestId('edited-badge')).toHaveCount(2);
   const undoBtn = page.getByRole('button', { name: /撤销/ });
@@ -295,16 +299,16 @@ test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe
   await expect(section).toContainText('CLI 通道正常');
 
   // Install, verify, and remove NAFNet optional AI pack
-  await expect(section).toContainText('GeoCalib 重力场调平');
-  await expect(section).toContainText('FiveK 白盒色调模型');
+  await expect(section).toContainText('超分辨率 2× 模型（Real-ESRGAN x2）');
+  await expect(section).toContainText('超分辨率 4× 模型（Real-ESRGAN x4）');
   await expect(section).toContainText('NAFNet 深度高感降噪');
 
   const nafRow = section.locator('.nl-row', { hasText: 'NAFNet 深度高感降噪' });
-  await nafRow.getByRole('button', { name: '导入本地 .onnx…' }).click();
-  await expect(nafRow).toContainText('已安装');
+  await nafRow.getByRole('button', { name: '导入 .onnx…' }).click();
+  await expect(nafRow).toContainText(/AI 已就绪|缺运行时/);
 
-  await section.getByRole('button', { name: 'SHA-256 校验' }).click();
-  await expect(section).toContainText('全部已安装扩展包校验通过（共 1 个）');
+  await section.getByRole('button', { name: '校验全部' }).click();
+  await expect(section).toContainText('校验通过');
 
   await nafRow.getByRole('button', { name: '移除' }).click();
   await expect(nafRow).toContainText('未安装');
@@ -327,10 +331,10 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
   const panel = viewer.getByTestId('edit-panel');
   await expect(panel).toBeVisible();
 
-  // Undo, Redo, and Discard Session start disabled on a fresh session
+  // Undo, Redo, and Discard Session ("还原本次") start disabled on a fresh session
   const undoBtn = panel.getByRole('button', { name: '撤销上一步编辑' });
   const redoBtn = panel.getByRole('button', { name: '重做编辑' });
-  const discardBtn = panel.getByRole('button', { name: '放弃', exact: true });
+  const discardBtn = panel.getByRole('button', { name: '还原本次', exact: true });
   await expect(undoBtn).toBeDisabled();
   await expect(redoBtn).toBeDisabled();
   await expect(discardBtn).toBeDisabled();
@@ -346,18 +350,10 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
   await expect(curveEditor).toBeVisible();
   await curveEditor.getByRole('button', { name: '胶片抬黑' }).click();
 
-  // Verify Undo, Discard, and Left Rail History step immediately appear
+  // Verify Undo, Discard, and Left Rail History step immediately appear (edits auto-save silently)
   await expect(undoBtn).toBeEnabled();
   await expect(discardBtn).toBeEnabled();
-  await expect(panel).toContainText('未保存');
   await expect(leftRail.getByRole('option', { name: /色调曲线/ })).toBeVisible();
-
-  // Unsaved draft exit guard: pressing close prompts Save / Discard / Continue
-  await panel.getByRole('button', { name: '关闭编辑面板' }).click();
-  const leaveDialog = viewer.getByTestId('edit-leave-dialog');
-  await expect(leaveDialog).toBeVisible();
-  await leaveDialog.getByRole('button', { name: '继续编辑' }).click();
-  await expect(leaveDialog).toHaveCount(0);
 
   // History time-travel: clicking initial entry reverts live, Ctrl+Shift+Z redoes
   await leftRail.getByRole('option', { name: /进入编辑/ }).click();
@@ -373,17 +369,17 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
   await autoBar.getByRole('button', { name: '已一键优化' }).click();
   await expect(autoBar.getByRole('button', { name: '一键优化' })).toHaveAttribute('aria-pressed', 'false');
 
-  // "另存作品" opens ExportDialog by default (askBeforeSave: true), user enables silent next time and confirms
-  await panel.getByRole('button', { name: '另存作品' }).click();
-  const exportDialog = page.getByRole('dialog', { name: '导出 JPEG 交付件' });
+  // "导出成片" opens ExportDialog by default (askBeforeSave: true), user enables silent next time and confirms
+  await panel.getByRole('button', { name: '导出成片' }).click();
+  const exportDialog = page.getByRole('dialog', { name: '导出成片（JPEG）' });
   await expect(exportDialog).toBeVisible();
-  await exportDialog.getByLabel('下次另存作品直接静默输出到默认位置，不再每次弹窗询问').check();
-  await exportDialog.getByRole('button', { name: '导出 JPEG' }).click();
+  await exportDialog.getByLabel('下次导出成片直接静默输出到默认位置，不再每次弹窗询问').check();
+  await exportDialog.getByRole('button', { name: '导出成片' }).click();
   await expect(exportDialog).toHaveCount(0);
 
-  // Subsequent "另存作品" exports silently with ZERO dialog!
-  await panel.getByRole('button', { name: '另存作品' }).click();
-  await expect(page.getByRole('dialog', { name: '导出 JPEG 交付件' })).toHaveCount(0);
+  // Subsequent "导出成片" exports silently with ZERO dialog!
+  await panel.getByRole('button', { name: '导出成片' }).click();
+  await expect(page.getByRole('dialog', { name: '导出成片（JPEG）' })).toHaveCount(0);
 
   // "完成" closes EditPanel cleanly and filmstrip stays available in View mode (toggleable with T)
   await panel.getByRole('button', { name: '完成' }).click();

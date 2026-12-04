@@ -172,14 +172,19 @@ test('focus is detected automatically while display stays opt-in and follows zoo
   await page.getByRole('button', { name: '放大', exact: true }).click();
   const enlarged = (await selected.boundingBox())!;
   expect(enlarged.width).toBeCloseTo(before.width * 1.25, 0);
+  // Zoom further so the image exceeds the stage and bounded panning can travel (+40, +30).
+  await page.getByRole('button', { name: '放大', exact: true }).click();
+  await page.getByRole('button', { name: '放大', exact: true }).click();
+  await page.getByRole('button', { name: '放大', exact: true }).click();
+  const beforePan = (await selected.boundingBox())!;
   const wrap = (await page.locator('.photo-wrap').boundingBox())!;
   await page.mouse.move(wrap.x + wrap.width / 2, wrap.y + wrap.height / 2);
   await page.mouse.down();
   await page.mouse.move(wrap.x + wrap.width / 2 + 40, wrap.y + wrap.height / 2 + 30);
   await page.mouse.up();
   const moved = (await selected.boundingBox())!;
-  expect(moved.x - enlarged.x).toBeCloseTo(40, 0);
-  expect(moved.y - enlarged.y).toBeCloseTo(30, 0);
+  expect(moved.x - beforePan.x).toBeCloseTo(40, 0);
+  expect(moved.y - beforePan.y).toBeCloseTo(30, 0);
   await page.keyboard.press('3');
   await expect
     .poll(() => calls.filter((call) => call.command === 'plugin:event|emit').at(-1)?.params.payload)
@@ -197,7 +202,7 @@ test('focus is detected automatically while display stays opt-in and follows zoo
   // Select 1:1 crop preset on 800x600 -> x=0.125, width=0.75, then commit and close Edit panel
   await page.getByRole('group', { name: '裁切画幅比例' }).getByRole('button', { name: '1:1' }).click();
   await page.keyboard.press('Enter');
-  await page.getByRole('button', { name: '关闭编辑面板' }).click();
+  await page.getByTestId('edit-panel').getByRole('button', { name: '完成', exact: true }).click();
   await expect(toggle).toHaveAttribute('aria-disabled', 'false');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('.focus-region.selected')).toBeVisible();
