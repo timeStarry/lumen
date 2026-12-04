@@ -11,6 +11,8 @@ use image::{
     codecs::jpeg::JpegEncoder, metadata::Orientation, DynamicImage, ImageDecoder, ImageEncoder,
     ImageReader, RgbImage,
 };
+#[cfg(test)]
+use image::Rgb;
 use serde_json::{json, Value};
 
 use crate::{
@@ -424,7 +426,7 @@ fn raw_header_with_exif(path: &Path, exif: Option<&exif::Exif>) -> Result<rawloa
 }
 
 fn raw_decoder_label(path: &Path, raw: &rawloader::RawImage) -> &'static str {
-    if extension(path) == "nef" && raw.model == crate::nikon_raw::MODEL {
+    if extension(path) == "nef" && crate::nikon_raw::is_supported_model(&raw.model) {
         crate::nikon_raw::DECODER
     } else {
         "rawloader 0.37.2 · basic sensor rendering"
