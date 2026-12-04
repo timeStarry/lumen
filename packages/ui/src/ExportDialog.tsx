@@ -38,6 +38,8 @@ export default function ExportDialog(props: {
   suggestedDirectory?: string;
   createParentDir?: boolean;
   showQuickSaveOption?: boolean;
+  superResScale?: 1 | 2 | 4;
+  superResDims?: { width: number; height: number };
   busy?: boolean;
   onClose: () => void;
   onConfirm: (recipe: ExportRecipe, directory: string, createParentDir?: boolean) => void;
@@ -192,7 +194,22 @@ export default function ExportDialog(props: {
           </div>
         </Show>
 
-        <Field label="长边尺寸限制" help="仅等比缩小大图，不会放大低像素照片。">
+        <Field
+          label="长边尺寸限制"
+          help={(() => {
+            const sr = props.superResScale ?? 1;
+            const edge = recipe().maxEdge;
+            if (props.count === 1 && sr > 1) {
+              if (!edge) {
+                return props.superResDims
+                  ? `已启用 ${sr}× 超分辨率，将按 ${props.superResDims.width} × ${props.superResDims.height} 完整输出。`
+                  : `已启用 ${sr}× 超分辨率，将按完整放大尺寸输出。`;
+              }
+              return `当前照片已启用 ${sr}× 超分辨率，但长边限制为 ${edge} px；如需保留超分尺寸请选「原尺寸」。`;
+            }
+            return '仅等比缩小大图，不会放大低像素照片。';
+          })()}
+        >
           {() => (
             <div class="export-edge-row">
               <Segmented

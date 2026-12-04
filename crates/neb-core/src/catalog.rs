@@ -2426,7 +2426,13 @@ impl Core {
                 } else {
                     String::new()
                 };
-                return Ok(format!("{base}:e={}{ai_tag}", edit.stable_hash()));
+                let sr_tag = if edit.super_res.scale > 1 {
+                    self.ai_packs
+                        .ai_super_res_fingerprint_tag(edit.super_res.scale)
+                } else {
+                    String::new()
+                };
+                return Ok(format!("{base}:e={}{ai_tag}{sr_tag}", edit.stable_hash()));
             }
         }
         Ok(base)

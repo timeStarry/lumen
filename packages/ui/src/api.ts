@@ -296,9 +296,6 @@ export interface AiPacksSnapshot {
   packs: AiPackView[];
 }
 
-export type SuperResFormat = 'jpg' | 'png' | 'tiff';
-export type SuperResOutputMode = 'alongside' | 'subfolder' | 'custom';
-
 export interface SuperResProgressEvent {
   job_id: string;
   asset_id: string;
@@ -310,23 +307,16 @@ export interface SuperResProgressEvent {
   execution_provider: string;
 }
 
-export interface SuperResRenderResult {
-  path: string;
+export interface PrepareSuperResBaseResult {
+  cached: boolean;
   source_width: number;
   source_height: number;
   width: number;
   height: number;
-  scale: number;
-  format: string;
+  scale: 2 | 4;
   engine: string;
   execution_provider: string;
   fallback_reason?: string | null;
-  tiles: number;
-}
-
-export interface SuperResResponse {
-  result: SuperResRenderResult;
-  asset?: import('./model').Asset | null;
 }
 
 const DEMO_SKILL_MD = `# Lumen AI Editing & Culling CLI Guide (\`lumen-cli\`)
@@ -426,53 +416,62 @@ export async function chooseRuntimeFile(): Promise<string | null> {
   return typeof selected === 'string' ? selected : null;
 }
 
-export async function runSuperRes(
+const demoCancelledJobs = new Set<string>();
+
+export async function prepareSuperResBase(
   request: {
     job_id: string;
     id: string;
     scale: 2 | 4;
-    format: SuperResFormat;
-    quality?: number;
-    color_space?: string;
-    apply_edits?: boolean;
-    output_mode: SuperResOutputMode;
-    subfolder_name?: string;
-    output_dir?: string;
+    check_only?: boolean;
   },
   onProgress?: (ev: SuperResProgressEvent) => void,
-): Promise<SuperResResponse> {
+): Promise<PrepareSuperResBaseResult> {
   if (!desktop) {
-    onProgress?.({
-      job_id: request.job_id,
-      asset_id: request.id,
-      phase: 'upscale',
-      completed_tiles: 1,
-      total_tiles: 2,
-      percent: 48,
-      engine: 'builtin:lanczos_detail',
-      execution_provider: 'builtin',
-    });
-    const res = await execute<SuperResResponse>('asset.super_res', {
+    demoCancelledJobs.delete(request.job_id);
+    const res = await execute<PrepareSuperResBaseResult>('asset.super_res.prepare', {
       id: request.id,
       scale: request.scale,
-      format: request.format,
-      quality: request.quality ?? 95,
-      color_space: request.color_space ?? 'preserve',
-      apply_edits: request.apply_edits ?? true,
-      output_mode: request.output_mode,
-      subfolder_name: request.subfolder_name ?? 'SuperRes',
-      output_dir: request.output_dir,
+      check_only: !!request.check_only,
     });
-    onProgress?.({
-      job_id: request.job_id,
-      asset_id: request.id,
-      phase: 'done',
-      completed_tiles: res.result.tiles || 2,
-      total_tiles: res.result.tiles || 2,
-      percent: 100,
-      engine: res.result.engine,
-      execution_provider: res.result.execution_provider,
-    });
+    if (!res.cached && !request.check_only) {
+      for (const [phase, done, total, percent] of [
+        ['decode', 0, 4, 8] as const,
+        ['upscale', 2, 4, 52] as const,
+        ['upscale', 4, 4, 90] as const,
+        ['cache', 4, 4, 96] as const,
+      ]) {
+        if (demoCancelledJobs.has(request.job_id)) {
+          demoCancelledJobs.delete(request.job_id);
+          throw new Error('E_CANCELLED: 已取消超分辨率重建');
+        }
+        onProgress?.({
+          job_id: request.job_id,
+          asset_id: request.id,
+          phase,
+          completed_tiles: done,
+          total_tiles: total,
+          percent,
+          engine: res.engine,
+          execution_provider: res.execution_provider,
+        });
+        await new Promise((r) => setTimeout(r, 45));
+      }
+      if (demoCancelledJobs.has(request.job_id)) {
+        demoCancelledJobs.delete(request.job_id);
+        throw new Error('E_CANCELLED: 已取消超分辨率重建');
+      }
+      onProgress?.({
+        job_id: request.job_id,
+        asset_id: request.id,
+        phase: 'done',
+        completed_tiles: 4,
+        total_tiles: 4,
+        percent: 100,
+        engine: res.engine,
+        execution_provider: res.execution_provider,
+      });
+    }
     return res;
   }
   const { listen } = await import('@tauri-apps/api/event');
@@ -482,13 +481,16 @@ export async function runSuperRes(
     }
   });
   try {
-    return await invoke<SuperResResponse>('super_res_asset', { request });
+    return await invoke<PrepareSuperResBaseResult>('prepare_super_res_base', { request });
   } finally {
     unlisten();
   }
 }
 
 export function cancelSuperRes(jobId?: string): Promise<boolean> {
-  if (!desktop) return Promise.resolve(false);
+  if (!desktop) {
+    if (jobId) demoCancelledJobs.add(jobId);
+    return Promise.resolve(true);
+  }
   return invoke<boolean>('cancel_super_res', { jobId: jobId ?? null });
 }

@@ -10,7 +10,15 @@ use crate::{Crop, EditBatchSummary, EditPreset, EditRecipe, EditSnapshot};
 use super::{id, parse, Core};
 
 const VALID_SECTIONS: &[&str] = &[
-    "all", "geometry", "optics", "wb", "tone", "curve", "color", "detail",
+    "all",
+    "geometry",
+    "optics",
+    "wb",
+    "tone",
+    "curve",
+    "color",
+    "detail",
+    "super_res",
 ];
 const DEFAULT_PRESET_SECTIONS: &[&str] = &["wb", "tone", "curve", "color", "detail"];
 

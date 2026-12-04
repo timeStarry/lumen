@@ -514,9 +514,17 @@ fn render_frame(
         // the requested preview. Exports pass None and render all sensor pixels.
         let raw_limit = scaled_decode_limit(max_side, crop);
         if force_raw_sensor {
-            let (image, orientation) = render_sensor(path, raw_limit)
+            let (image, orientation, full_w, full_h) = render_sensor(path, raw_limit)
                 .context("此 RAW 格式暂不支持传感器原始显影，请使用相机内嵌预览模式查看。")?;
-            return finish_frame(image, "raw_demosaic", orientation, crop, None);
+            return finish_frame_with_full_dims(
+                image,
+                full_w,
+                full_h,
+                "raw_demosaic",
+                orientation,
+                crop,
+                None,
+            );
         }
         let mut embedded = if prefers_embedded && max_side.is_some() {
             let emb_limit = crop.is_none().then_some(max_side).flatten();
@@ -556,9 +564,15 @@ fn render_frame(
             );
         }
         return match render_sensor(path, raw_limit) {
-            Ok((image, orientation)) => {
-                finish_frame(image, "raw_demosaic", orientation, crop, None)
-            }
+            Ok((image, orientation, full_w, full_h)) => finish_frame_with_full_dims(
+                image,
+                full_w,
+                full_h,
+                "raw_demosaic",
+                orientation,
+                crop,
+                None,
+            ),
             Err(raw_error) if max_side.is_some() => {
                 let emb = crate::embedded_preview::read_embedded(path).with_context(|| {
                     format!("RAW sensor decoding unavailable ({raw_error:#}); embedded preview fallback failed")
@@ -709,7 +723,7 @@ fn finish_frame_with_full_dims(
     })
 }
 
-fn render_sensor(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, u8)> {
+fn render_sensor(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, u8, u32, u32)> {
     let exif = (extension(path) == "nef")
         .then(|| read_parsed_exif(path))
         .flatten();
@@ -724,10 +738,12 @@ fn render_sensor(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, u8
         .map_err(|_| anyhow!("E_DECODE: RAW sensor decoder rejected this file"))?
         .context("E_UNSUPPORTED_CODEC: RAW decoding failed; this camera or compression may be unsupported")?
     };
-    let orientation = Orientation::from_exif(raw.orientation.to_u16() as u8)
-        .unwrap_or(Orientation::NoTransforms)
-        .to_exif();
-    Ok((develop_raw(&raw, max_side)?, orientation))
+    let (raw_w, raw_h) = raw_dimensions(&raw)?;
+    let orient_enum =
+        Orientation::from_exif(raw.orientation.to_u16() as u8).unwrap_or(Orientation::NoTransforms);
+    let (full_w, full_h) = oriented_dimensions(raw_w, raw_h, orient_enum);
+    let orientation = orient_enum.to_exif();
+    Ok((develop_raw(&raw, max_side)?, orientation, full_w, full_h))
 }
 
 /// Deliberately simple, deterministic RAW development: channel-specific black /
@@ -1099,6 +1115,80 @@ pub fn preview_with_edit_ai(
     if kind(&ext) == Some("video") {
         return video_preview(path, tier);
     }
+
+    // If super-resolution is enabled on this recipe and a warm L1/L2 super-res base exists,
+    // reuse it on viewer/full tiers (`allow_compute = false` — never cold-run ONNX in previews).
+    if recipe.super_res.scale > 1 && matches!(tier, PreviewTier::P2560 | PreviewTier::Full) {
+        if let Some(packs) = ai_packs {
+            let source_fp = crate::denoise_ai::fingerprint_for_path(path);
+            if let Some(sr) =
+                crate::super_res::lookup_super_res_base(&source_fp, recipe.super_res.scale, packs)
+            {
+                let src_gamut = crate::super_res::gamut_from_tag(&sr.meta.gamut);
+                let icc = match src_gamut {
+                    crate::icc::KnownGamut::Srgb => Some(crate::icc::srgb_icc()),
+                    crate::icc::KnownGamut::DisplayP3 => Some(crate::icc::display_p3_icc()),
+                    crate::icc::KnownGamut::AdobeRgb => Some(crate::icc::adobe_rgb_1998_icc()),
+                };
+                let max_preview = if tier == PreviewTier::Full {
+                    crate::super_res::MAX_SR_OUTPUT_EDGE
+                } else {
+                    if let Some(crop) = recipe.geometry.crop {
+                        let min_scale = crop.width.min(crop.height).max(0.2);
+                        ((f64::from(tier.pixels()) / min_scale).ceil() as u32)
+                            .clamp(tier.pixels(), 4096)
+                    } else {
+                        tier.pixels()
+                    }
+                };
+                let working_rgb =
+                    if sr.image.width() > max_preview || sr.image.height() > max_preview {
+                        downsample(DynamicImage::ImageRgb8((*sr.image).clone()), max_preview)
+                            .to_rgb8()
+                    } else {
+                        (*sr.image).clone()
+                    };
+                let edited = pipeline::apply_edit_recipe_with_ai(
+                    &working_rgb,
+                    recipe,
+                    src_gamut,
+                    src_gamut,
+                    None,
+                );
+                let frame = RenderedFrame {
+                    image: DynamicImage::ImageRgb8(edited),
+                    source: if sr.meta.decode_source == "raw_demosaic" {
+                        "raw_demosaic"
+                    } else if sr.meta.decode_source == "embedded_jpeg" {
+                        "embedded_jpeg"
+                    } else {
+                        "raster"
+                    },
+                    coordinate_mapping: CoordinateMapping {
+                        orientation: sr.meta.orientation,
+                        full_width: sr.meta.width,
+                        full_height: sr.meta.height,
+                        crop: recipe.geometry.crop.unwrap_or(Crop {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1.0,
+                            height: 1.0,
+                        }),
+                    },
+                    icc,
+                };
+                if tier == PreviewTier::Full {
+                    return encode_preview_custom_cap(
+                        frame,
+                        crate::super_res::MAX_SR_OUTPUT_EDGE,
+                        tier.jpeg_quality(),
+                    );
+                }
+                return encode_preview_tier_owned(frame, tier);
+            }
+        }
+    }
+
     // Decode uncropped source at sufficient resolution so crops stay sharp after resampling.
     let decode_cap = if let Some(crop) = recipe.geometry.crop {
         let min_scale = crop.width.min(crop.height).max(0.2);
@@ -1106,17 +1196,28 @@ pub fn preview_with_edit_ai(
     } else {
         tier.pixels()
     };
+    // For edited RAWs, use true RAW sensor demosaic (`prefers_embedded = false`) with automatic
+    // embedded fallback (`force_raw_sensor = false`) so exiting Edit mode matches Darkroom & Export WYSIWYG.
+    let use_embedded = if kind(&ext) == Some("raw") && recipe.has_non_crop_edits() {
+        false
+    } else {
+        !prefer_raw && tier.prefers_embedded()
+    };
     let mut frame = render_frame(
         path,
         None,
         Some(decode_cap),
-        !prefer_raw && tier.prefers_embedded(),
+        use_embedded,
         prefer_raw,
     )?;
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let rgb = frame.image.to_rgb8();
-    let decode_source = if prefer_raw { "raw" } else { "embedded" };
+    let decode_source = match frame.source {
+        "raw_demosaic" => "raw",
+        "embedded_jpeg" => "embedded",
+        _ => "raster",
+    };
     let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
         ai_packs: packs,
         source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
@@ -1136,6 +1237,157 @@ pub fn preview_with_edit_ai(
         frame.coordinate_mapping.crop = crop;
     }
     encode_preview_tier_owned(frame, tier)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PreparedSuperResBase {
+    pub cached: bool,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: u8,
+    pub engine: String,
+    pub execution_provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+fn decode_full_source_for_super_res(path: &Path) -> Result<RenderedFrame> {
+    // Prefer true full-res RAW sensor decode; if a RAW codec is unsupported (e.g. CR3 / HE*),
+    // fall back gracefully to full-res embedded preview so non-destructive edit matches darkroom view.
+    match render_frame(path, None, None, false, false) {
+        Ok(frame) => Ok(frame),
+        Err(err) if kind(&extension(path)) == Some("raw") => {
+            let emb = crate::embedded_preview::read_embedded(path).with_context(|| {
+                format!("RAW 原始解码不可用（{err:#}），且未能读取相机内嵌预览")
+            })?;
+            let icc = emb
+                .icc
+                .or_else(|| is_file_adobe_rgb(path).then(crate::icc::adobe_rgb_1998_icc));
+            finish_frame_with_full_dims(
+                emb.image,
+                emb.full_width,
+                emb.full_height,
+                "embedded_jpeg",
+                emb.orientation,
+                None,
+                icc,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Prepares (or probes) the managed cached super-resolution base for a local image file.
+/// On L1/L2 cache hit, returns immediately (`cached: true`) without emitting progress events or decoding RAW.
+pub fn prepare_super_res_base_for_path<P>(
+    path: &Path,
+    scale: u8,
+    check_only: bool,
+    ai_packs: &crate::ai_packs::AiPackManager,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: P,
+) -> Result<PreparedSuperResBase>
+where
+    P: FnMut(crate::super_res::SuperResProgress),
+{
+    let source_fp = crate::denoise_ai::fingerprint_for_path(path);
+    if let Some(meta) = crate::super_res::probe_super_res_cache_meta(&source_fp, scale, ai_packs) {
+        return Ok(PreparedSuperResBase {
+            cached: true,
+            source_width: meta.source_width,
+            source_height: meta.source_height,
+            width: meta.width,
+            height: meta.height,
+            scale: meta.scale,
+            engine: meta.engine,
+            execution_provider: meta.execution_provider,
+            fallback_reason: meta.fallback_reason,
+        });
+    }
+    if check_only {
+        bail!("E_CACHE_MISS: 超分辨率底图尚未生成");
+    }
+
+    let frame = decode_full_source_for_super_res(path)?;
+    let source_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let src_rgb = frame.image.to_rgb8();
+    let ctx = crate::super_res::SuperResBaseContext {
+        ai_packs,
+        source_fingerprint: source_fp,
+        decode_source: frame.source,
+        orientation: frame.coordinate_mapping.orientation,
+        scale,
+        allow_compute: true,
+    };
+    let outcome =
+        crate::super_res::resolve_super_res_base(&src_rgb, source_gamut, &ctx, cancel, &mut on_progress)?
+            .ok_or_else(|| anyhow!("E_INTERNAL: 超分辨率底图准备未返回结果"))?;
+    Ok(PreparedSuperResBase {
+        cached: outcome.cache_hit,
+        source_width: outcome.meta.source_width,
+        source_height: outcome.meta.source_height,
+        width: outcome.meta.width,
+        height: outcome.meta.height,
+        scale: outcome.meta.scale,
+        engine: outcome.meta.engine,
+        execution_provider: outcome.meta.execution_provider,
+        fallback_reason: outcome.meta.fallback_reason,
+    })
+}
+
+/// Serves an uncropped super-resolution base preview strictly from L1/L2 managed cache (`allow_compute = false`).
+/// Returns `E_CACHE_MISS` if uncached so protocol threads never block on cold ONNX inference.
+pub fn preview_super_res_base_cached(
+    path: &Path,
+    scale: u8,
+    tier: PreviewTier,
+    max_edge_cap: Option<u32>,
+    ai_packs: &crate::ai_packs::AiPackManager,
+) -> Result<PreviewImage> {
+    let source_fp = crate::denoise_ai::fingerprint_for_path(path);
+    let Some(outcome) = crate::super_res::lookup_super_res_base(&source_fp, scale, ai_packs) else {
+        bail!("E_CACHE_MISS: 超分辨率缓存底图未就绪，请重新准备");
+    };
+    let gamut = crate::super_res::gamut_from_tag(&outcome.meta.gamut);
+    let icc = match gamut {
+        crate::icc::KnownGamut::Srgb => Some(crate::icc::srgb_icc()),
+        crate::icc::KnownGamut::DisplayP3 => Some(crate::icc::display_p3_icc()),
+        crate::icc::KnownGamut::AdobeRgb => Some(crate::icc::adobe_rgb_1998_icc()),
+    };
+    let target_cap = if tier == PreviewTier::Full {
+        max_edge_cap
+            .unwrap_or(crate::super_res::MAX_SR_OUTPUT_EDGE)
+            .clamp(256, crate::super_res::MAX_SR_OUTPUT_EDGE)
+    } else {
+        let base = tier.pixels();
+        max_edge_cap.map(|c| base.min(c.max(256))).unwrap_or(base)
+    };
+    let frame = RenderedFrame {
+        image: DynamicImage::ImageRgb8((*outcome.image).clone()),
+        source: if outcome.meta.decode_source == "raw_demosaic" {
+            "raw_demosaic"
+        } else if outcome.meta.decode_source == "embedded_jpeg" {
+            "embedded_jpeg"
+        } else {
+            "raster"
+        },
+        coordinate_mapping: CoordinateMapping {
+            orientation: outcome.meta.orientation,
+            full_width: outcome.meta.width,
+            full_height: outcome.meta.height,
+            crop: Crop {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+        },
+        icc,
+    };
+    encode_preview_custom_cap(frame, target_cap, tier.jpeg_quality())
 }
 
 /// Applies an `EditRecipe` onto an already-rendered JPEG preview (e.g., remote cached base preview).
@@ -1461,9 +1713,17 @@ fn video_preview(path: &Path, tier: PreviewTier) -> Result<PreviewImage> {
 }
 
 fn encode_preview_tier_owned(frame: RenderedFrame, tier: PreviewTier) -> Result<PreviewImage> {
-    let image = downsample(frame.image, tier.pixels());
+    encode_preview_custom_cap(frame, tier.pixels(), tier.jpeg_quality())
+}
+
+fn encode_preview_custom_cap(
+    frame: RenderedFrame,
+    max_edge: u32,
+    quality: u8,
+) -> Result<PreviewImage> {
+    let image = downsample(frame.image, max_edge);
     let mut bytes = Cursor::new(Vec::new());
-    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, tier.jpeg_quality());
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality);
     if let Some(icc) = frame.icc {
         encoder.set_icc_profile(icc)?;
     }
@@ -2110,8 +2370,9 @@ pub fn export_with_options(
     export_with_edit(path, edit.as_ref(), destination, options)
 }
 
-/// Decodes full-resolution upright image, applies optional non-destructive `EditRecipe` + `Crop`,
-/// and converts into the requested `ExportColorSpace`, returning `(rgb8, out_icc, target_gamut)`.
+/// Decodes full-resolution upright image, applies optional non-destructive `EditRecipe` (including
+/// optional managed-cache Super-Resolution + 1× NAFNet residual AI denoise) + `Crop`, and converts
+/// into the requested `ExportColorSpace`, returning `(rgb8, out_icc, target_gamut)`.
 pub(crate) fn render_edited_rgb_for_export_ai(
     path: &Path,
     edit: Option<&EditRecipe>,
@@ -2139,21 +2400,105 @@ pub(crate) fn render_edited_rgb_for_export_ai(
             Some(crate::icc::adobe_rgb_1998_icc()),
         ),
     };
+    let decode_source = match frame.source {
+        "raw_demosaic" => "raw",
+        "embedded_jpeg" => "embedded",
+        _ => "raster",
+    };
     let rgb = if let Some(recipe) = edit.filter(|r| r.has_non_crop_edits()) {
-        let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
+        let orig_rgb = frame.image.to_rgb8();
+        let source_fp = crate::denoise_ai::fingerprint_for_path(path);
+        let ai_denoise_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
             ai_packs: packs,
-            source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+            source_fingerprint: source_fp.clone(),
             tier_tag: "full",
-            decode_source: "full_decode",
+            decode_source,
             allow_compute: true,
         });
-        pipeline::apply_edit_recipe_with_ai(
-            &frame.image.to_rgb8(),
-            recipe,
-            source_gamut,
-            target_gamut,
-            ai_ctx.as_ref(),
-        )
+        if recipe.super_res.scale > 1 {
+            let sr_img: std::sync::Arc<RgbImage> = if let Some(packs) = ai_packs {
+                let sr_ctx = crate::super_res::SuperResBaseContext {
+                    ai_packs: packs,
+                    source_fingerprint: source_fp,
+                    decode_source: frame.source,
+                    orientation: frame.coordinate_mapping.orientation,
+                    scale: recipe.super_res.scale,
+                    allow_compute: true,
+                };
+                crate::super_res::resolve_super_res_base(
+                    &orig_rgb,
+                    source_gamut,
+                    &sr_ctx,
+                    None,
+                    |_| {},
+                )?
+                .ok_or_else(|| anyhow!("E_INTERNAL: Super-resolution base unavailable"))?
+                .image
+            } else {
+                // Fallback without AiPackManager (e.g. standalone unit tests): direct builtin upscale.
+                let scale_u32 = u32::from(recipe.super_res.scale);
+                crate::super_res::validate_output_bounds(
+                    orig_rgb.width(),
+                    orig_rgb.height(),
+                    scale_u32,
+                )?;
+                let up = crate::super_res::upscale_rgb_tiled(
+                    &orig_rgb,
+                    scale_u32,
+                    crate::super_res::SR_TILE_SIZE,
+                    crate::super_res::SR_TILE_OVERLAP,
+                    None,
+                    |tile, tw, th| {
+                        Ok(crate::super_res::builtin::upscale_tile(
+                            tile,
+                            tw,
+                            th,
+                            scale_u32,
+                            source_gamut,
+                        ))
+                    },
+                    |_, _| {},
+                )?;
+                std::sync::Arc::new(up)
+            };
+
+            // If AI denoise is also active, run NAFNet at 1× (4×–16× faster & reuses 1× cache)
+            // and transfer the linear denoising residual onto the cached super-res base.
+            let pre_denoise_outcome = if recipe.detail.denoise_mode == "ai"
+                && (recipe.detail.chroma > 0.0 || recipe.detail.luma > 0.0)
+            {
+                ai_denoise_ctx.as_ref().and_then(|ctx| {
+                    crate::denoise_ai::resolve_ai_denoised_base(&orig_rgb, source_gamut, ctx)
+                })
+            } else {
+                None
+            };
+            let pre_pair = pre_denoise_outcome
+                .as_ref()
+                .map(|o| pipeline::PrecomputedAiDenoise {
+                    orig_1x: &orig_rgb,
+                    clean_1x: o.clean_rgb.as_ref(),
+                });
+            let edited = pipeline::apply_edit_recipe_full(
+                sr_img.as_ref(),
+                recipe,
+                source_gamut,
+                target_gamut,
+                None,
+                pre_pair.as_ref(),
+            );
+            drop(pre_denoise_outcome);
+            drop(orig_rgb);
+            edited
+        } else {
+            pipeline::apply_edit_recipe_with_ai(
+                &orig_rgb,
+                recipe,
+                source_gamut,
+                target_gamut,
+                ai_denoise_ctx.as_ref(),
+            )
+        }
     } else {
         let mut rgb = frame.image.to_rgb8();
         if source_gamut != target_gamut {
@@ -2213,83 +2558,16 @@ pub fn export_with_edit_ai(
         parent.is_dir(),
         "E_NOT_FOUND: Export destination folder does not exist"
     );
-    let has_non_crop = edit.is_some_and(EditRecipe::has_non_crop_edits);
-    let legacy_crop = if has_non_crop {
-        None
-    } else {
-        edit.and_then(|e| e.geometry.crop)
+    let (edited, out_icc, _target_gamut) =
+        render_edited_rgb_for_export_ai(path, edit, options.color_space, ai_packs)?;
+    let rgb = match options.max_edge {
+        Some(edge) if edited.width() > edge || edited.height() > edge => {
+            DynamicImage::ImageRgb8(edited)
+                .resize(edge, edge, image::imageops::FilterType::Lanczos3)
+                .to_rgb8()
+        }
+        _ => edited,
     };
-    let frame = render_frame(path, legacy_crop, None, false, false)?;
-    let (mut rgb, out_icc) = if let Some(recipe) = edit.filter(|r| r.has_non_crop_edits()) {
-        let source_gamut =
-            crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
-        let (target_gamut, out_icc) = match options.color_space {
-            ExportColorSpace::Preserve => (source_gamut, frame.icc),
-            ExportColorSpace::Srgb => (crate::icc::KnownGamut::Srgb, Some(crate::icc::srgb_icc())),
-            ExportColorSpace::DisplayP3 => (
-                crate::icc::KnownGamut::DisplayP3,
-                Some(crate::icc::display_p3_icc()),
-            ),
-            ExportColorSpace::AdobeRgb => (
-                crate::icc::KnownGamut::AdobeRgb,
-                Some(crate::icc::adobe_rgb_1998_icc()),
-            ),
-        };
-        let ai_ctx = ai_packs.map(|packs| crate::denoise_ai::AiDenoiseContext {
-            ai_packs: packs,
-            source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
-            tier_tag: "full",
-            decode_source: "full_decode",
-            allow_compute: true,
-        });
-        let edited = pipeline::apply_edit_recipe_with_ai(
-            &frame.image.to_rgb8(),
-            recipe,
-            source_gamut,
-            target_gamut,
-            ai_ctx.as_ref(),
-        );
-        let resized = match options.max_edge {
-            Some(edge) if edited.width() > edge || edited.height() > edge => {
-                DynamicImage::ImageRgb8(edited)
-                    .resize(edge, edge, image::imageops::FilterType::Lanczos3)
-                    .to_rgb8()
-            }
-            _ => edited,
-        };
-        (resized, out_icc)
-    } else {
-        let resized = match options.max_edge {
-            Some(edge) if frame.image.width() > edge || frame.image.height() > edge => frame
-                .image
-                .resize(edge, edge, image::imageops::FilterType::Lanczos3),
-            _ => frame.image,
-        };
-        let mut rgb = resized.to_rgb8();
-        let out_icc = match options.color_space {
-            ExportColorSpace::Preserve => frame.icc,
-            target => {
-                let target_gamut = match target {
-                    ExportColorSpace::Srgb => crate::icc::KnownGamut::Srgb,
-                    ExportColorSpace::DisplayP3 => crate::icc::KnownGamut::DisplayP3,
-                    ExportColorSpace::AdobeRgb => crate::icc::KnownGamut::AdobeRgb,
-                    ExportColorSpace::Preserve => unreachable!(),
-                };
-                let source_gamut = crate::icc::detect_gamut(frame.icc.as_deref())
-                    .unwrap_or(crate::icc::KnownGamut::Srgb);
-                if source_gamut != target_gamut {
-                    crate::icc::convert_rgb_image(&mut rgb, source_gamut, target_gamut);
-                }
-                Some(match target_gamut {
-                    crate::icc::KnownGamut::Srgb => crate::icc::srgb_icc(),
-                    crate::icc::KnownGamut::DisplayP3 => crate::icc::display_p3_icc(),
-                    crate::icc::KnownGamut::AdobeRgb => crate::icc::adobe_rgb_1998_icc(),
-                })
-            }
-        };
-        (rgb, out_icc)
-    };
-    let _ = &mut rgb;
 
     let width = rgb.width();
     let height = rgb.height();

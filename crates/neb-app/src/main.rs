@@ -97,7 +97,7 @@ fn main() {
             cli_bridge::cli_uninstall_path,
             cli_bridge::cli_export_skill,
             cli_bridge::cli_probe,
-            super_res::super_res_asset,
+            super_res::prepare_super_res_base,
             super_res::cancel_super_res
         ])
         .build(tauri::generate_context!())

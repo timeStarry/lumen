@@ -379,6 +379,107 @@ pub fn blend_ai_denoise_with_eotf(
     }
 }
 
+/// Transfers a 1× AI-denoising residual (`clean_1x - orig_1x` in linear `(Y, Cr, Cb)` space)
+/// onto a 2×/4× super-resolved linear RGB buffer (`sr_lin`) via bilinear upsampling.
+/// Runs NAFNet at 1× (4×–16× faster, reusing the 1× NAFNet cache) while preserving 100%
+/// of super-resolution high-frequency detail.
+#[allow(clippy::too_many_arguments)]
+pub fn blend_ai_denoise_upscaled_with_eotf(
+    sr_lin: &mut [f32],
+    sr_w: usize,
+    sr_h: usize,
+    orig_1x: &[u8],
+    clean_1x: &[u8],
+    orig_w: usize,
+    orig_h: usize,
+    eotf: &[f32; 256],
+    chroma_nr: f32,
+    luma_nr: f32,
+    detail_preserve: f32,
+) {
+    let alpha_c = chroma_nr.clamp(0.0, 1.0);
+    let detail_factor = (1.0 - 0.65 * detail_preserve.clamp(0.0, 1.0)).clamp(0.35, 1.0);
+    let alpha_y = (luma_nr.clamp(0.0, 1.0) * detail_factor).clamp(0.0, 1.0);
+    if (alpha_c <= 1e-4 && alpha_y <= 1e-4)
+        || sr_w == 0
+        || sr_h == 0
+        || orig_w == 0
+        || orig_h == 0
+        || orig_1x.len() < orig_w * orig_h * 3
+        || clean_1x.len() < orig_w * orig_h * 3
+        || sr_lin.len() < sr_w * sr_h * 3
+    {
+        return;
+    }
+
+    // Precompute compact 1× linear residual field `[dR, dG, dB]` (already weighted by alpha_y / alpha_c).
+    let mut delta_1x = vec![0.0_f32; orig_w * orig_h * 3];
+    for i in 0..(orig_w * orig_h) {
+        let p = i * 3;
+        let sr = eotf[orig_1x[p] as usize];
+        let sg = eotf[orig_1x[p + 1] as usize];
+        let sb = eotf[orig_1x[p + 2] as usize];
+        let dr = eotf[clean_1x[p] as usize];
+        let dg = eotf[clean_1x[p + 1] as usize];
+        let db = eotf[clean_1x[p + 2] as usize];
+
+        let sy = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+        let dy = 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+
+        let d_y = (dy - sy) * alpha_y;
+        let d_cr = ((dr - dy) - (sr - sy)) * alpha_c;
+        let d_cg = ((dg - dy) - (sg - sy)) * alpha_c;
+        let d_cb = ((db - dy) - (sb - sy)) * alpha_c;
+
+        delta_1x[p] = d_y + d_cr;
+        delta_1x[p + 1] = d_y + d_cg;
+        delta_1x[p + 2] = d_y + d_cb;
+    }
+
+    let scale_x = (orig_w as f32) / (sr_w as f32);
+    let scale_y = (orig_h as f32) / (sr_h as f32);
+    let max_x = (orig_w - 1) as f32;
+    let max_y = (orig_h - 1) as f32;
+
+    for y in 0..sr_h {
+        let fy = (((y as f32) + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(orig_h - 1);
+        let ty = fy - (y0 as f32);
+        let wy0 = 1.0 - ty;
+        let row0 = y0 * orig_w * 3;
+        let row1 = y1 * orig_w * 3;
+        let dst_row = y * sr_w * 3;
+
+        for x in 0..sr_w {
+            let fx = (((x as f32) + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(orig_w - 1);
+            let tx = fx - (x0 as f32);
+            let wx0 = 1.0 - tx;
+
+            let p00 = row0 + x0 * 3;
+            let p10 = row0 + x1 * 3;
+            let p01 = row1 + x0 * 3;
+            let p11 = row1 + x1 * 3;
+
+            let w00 = wx0 * wy0;
+            let w10 = tx * wy0;
+            let w01 = wx0 * ty;
+            let w11 = tx * ty;
+
+            let dp = dst_row + x * 3;
+            for c in 0..3 {
+                let d = delta_1x[p00 + c] * w00
+                    + delta_1x[p10 + c] * w10
+                    + delta_1x[p01 + c] * w01
+                    + delta_1x[p11 + c] * w11;
+                sr_lin[dp + c] = (sr_lin[dp + c] + d).max(0.0);
+            }
+        }
+    }
+}
+
 /// Builds a fast, filesystem-safe fingerprint for a local file (`canonical_path + len + mtime`).
 pub fn fingerprint_for_path(path: &Path) -> String {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

@@ -12,18 +12,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  cancelSuperRes,
   chooseDirectory,
   chooseExternalApp,
   chooseSave,
   desktop,
   execute,
   openExternal,
+  prepareSuperResBase,
   revealInFolder,
   viewerContext,
+  type SuperResProgressEvent,
 } from './api';
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
-import SuperResDialog from './SuperResDialog';
 import { readLastExportState, type ExportRecipe } from './export-presets';
 import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
 import { previewCrossOrigin, previewUrl } from './preview-url';
@@ -52,6 +54,7 @@ import {
   type AutoHistoryMeta,
   type EditHistoryEntry,
   type EditRecipe,
+  type SuperResScale,
 } from './edit/recipe';
 import type { LiveHistogram, ThresholdMode } from './edit/webgl-engine';
 import PhotoView, {
@@ -76,6 +79,7 @@ import {
   fullCrop,
   imageRequestKey,
   isTextEntry,
+  resolveEffectivePreferRaw,
   validCrop,
   type Asset,
   type AssetIdsResult,
@@ -238,7 +242,38 @@ export default function Viewer(props: {
   let lastEditBurstKey = '';
   const [editSaving, setEditSaving] = createSignal(false);
   const [editSaveError, setEditSaveError] = createSignal('');
-  const [superResAsset, setSuperResAsset] = createSignal<Asset | null>(null);
+  const [rawFallbackIds, setRawFallbackIds] = createSignal<Set<string>>(new Set());
+  const isRawFallback = (assetId?: string) => !!assetId && rawFallbackIds().has(assetId);
+  const markRawFallback = (assetId: string) => {
+    setRawFallbackIds((prev) => {
+      if (prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.add(assetId);
+      return next;
+    });
+    setNotice('此 RAW 暂不支持传感器原始显影，已自动回退至相机内嵌预览进行编辑。');
+  };
+  interface ActiveSuperResJob {
+    jobId: string;
+    assetId: string;
+    filename: string;
+    scale: 2 | 4;
+    srcW: number;
+    srcH: number;
+    visible: boolean;
+    cancelling: boolean;
+    phase: SuperResProgressEvent['phase'];
+    completedTiles: number;
+    totalTiles: number;
+    percent: number;
+    engine: string;
+    executionProvider: string;
+  }
+  const [srJob, setSrJob] = createSignal<ActiveSuperResJob | null>(null);
+  const [srReadyTick, setSrReadyTick] = createSignal(0);
+  let srMaskDelayTimer: ReturnType<typeof setTimeout> | undefined;
+  let srJobSeq = 0;
+  let srCancelBtnRef: HTMLButtonElement | undefined;
   const [autoTriggerSeq, setAutoTriggerSeq] = createSignal(0);
   let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSaveSnapshot: { assetId: string; recipe: EditRecipe } | null = null;
@@ -247,10 +282,28 @@ export default function Viewer(props: {
   onCleanup(() => {
     clearTimeout(autoSaveTimer);
     autoSaveTimer = undefined;
+    clearTimeout(srMaskDelayTimer);
+    srMaskDelayTimer = undefined;
+    const runningSr = srJob();
+    if (runningSr) {
+      void cancelSuperRes(runningSr.jobId).catch(() => undefined);
+    }
     if (pendingSaveSnapshot) {
       void flushEditSave();
     }
   });
+  createEffect(
+    on(
+      () => srJob()?.visible ?? false,
+      (visible, prev) => {
+        if (visible) {
+          queueMicrotask(() => srCancelBtnRef?.focus({ preventScroll: true }));
+        } else if (prev) {
+          queueMicrotask(() => container?.focus({ preventScroll: true }));
+        }
+      },
+    ),
+  );
   const [variantToSlot, setVariantToSlot] = createSignal<Record<string, string>>({});
   let explicitVariantChoice: { slotId: string; variantId: string } | null = null;
   const [photoViewport, setPhotoViewport] = createSignal<PhotoViewportState | null>(null);
@@ -494,11 +547,23 @@ export default function Viewer(props: {
         })
       : false;
   });
+  const activeSuperResScale = createMemo<SuperResScale>(() =>
+    editOpen() ? editRecipe().super_res.scale : 1,
+  );
   const currentPreviewKey = createMemo(() => {
     const current = asset();
     const wantBase = cropMode() || editOpen();
+    const effectiveRaw = current
+      ? resolveEffectivePreferRaw(current, {
+          editActive: editOpen(),
+          cropMode: cropMode(),
+          preferRaw: preferRaw(),
+          rawUnavailable: rawUnavailable(current),
+          rawFallback: isRawFallback(current.id),
+        })
+      : false;
     return current?.id === id() && current
-      ? imageRequestKey(current, wantBase, !wantBase && preferRaw() && current.kind === 'raw')
+      ? imageRequestKey(current, wantBase, effectiveRaw, activeSuperResScale())
       : false;
   });
   createEffect(
@@ -785,18 +850,6 @@ export default function Viewer(props: {
           shortcut: '⌘⇧E',
           disabled: !target || target.kind === 'video' || !!busy() || cropMode(),
           onSelect: () => void saveEditedWork(),
-        },
-        {
-          label: '超分辨率放大…',
-          icon: 'sparkles',
-          disabled:
-            !target ||
-            target.kind === 'video' ||
-            target.availability === 'missing' ||
-            Boolean(target.source_key) ||
-            !!busy() ||
-            cropMode(),
-          onSelect: () => void openSuperResDialog(),
         },
         ...(desktop && local
           ? [
@@ -1133,7 +1186,7 @@ export default function Viewer(props: {
     });
   });
   function move(direction: number) {
-    if (cropMode() || busy() || (mode() === 'view' && optimistic.size > 0)) return;
+    if (cropMode() || busy() || srJob() || (mode() === 'view' && optimistic.size > 0)) return;
     if (!asset() && loading() && mode() !== 'cull') return;
     const next = ids()[index() + direction];
     if (!next) return;
@@ -1484,6 +1537,11 @@ export default function Viewer(props: {
     }
   }
   async function close() {
+    const activeSr = srJob();
+    if (activeSr) {
+      await cancelActiveSuperRes();
+      return;
+    }
     if (editOpen()) {
       await flushEditSave();
       exitEditModeImmediate();
@@ -1491,8 +1549,7 @@ export default function Viewer(props: {
     await closeImmediate();
   }
   function openAiSettingsSafely() {
-    if (!props.onOpenAiSettings) return;
-    setSuperResAsset(null);
+    if (!props.onOpenAiSettings || srJob()) return;
     void flushEditAndProceed(() => {
       void (async () => {
         if (desktop && viewerEnteredFullscreen) {
@@ -1572,7 +1629,18 @@ export default function Viewer(props: {
     }
   }
   function keyboard(event: KeyboardEvent) {
-    if (exportTargets() || superResAsset() || originalExportPlan()) return;
+    const activeSr = srJob();
+    if (activeSr) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape' && !event.repeat && !activeSr.cancelling) {
+        void cancelActiveSuperRes();
+      } else if (event.key === 'Tab') {
+        srCancelBtnRef?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (exportTargets() || originalExportPlan()) return;
     recoverFocus();
     if (!container.contains(document.activeElement)) return;
     if (
@@ -1597,7 +1665,7 @@ export default function Viewer(props: {
       event.preventDefault();
       const cur = asset();
       if (cur && cur.kind !== 'video') {
-        const active = activeRecipeSections(editRecipe());
+        const active = activeRecipeSections(editRecipe()).filter((s) => s !== 'super_res');
         const sections = active.length ? active : [...DEFAULT_SYNC_SECTIONS];
         writeRecipeClipboard({ recipe: editRecipe(), sections, sourceFilename: cur.filename });
         setNotice(`已复制「${cur.filename}」的调色参数`);
@@ -2493,32 +2561,150 @@ export default function Viewer(props: {
     setNotice('已还原至进入本次编辑前的状态');
   }
 
-  async function openSuperResDialog() {
-    const current = asset();
-    if (!current || current.kind === 'video' || busy()) return;
-    if (editOpen()) {
-      const ok = await flushEditSave();
-      if (!ok) return;
+  async function cancelActiveSuperRes() {
+    const active = srJob();
+    if (!active || active.cancelling) return;
+    setSrJob((prev) => (prev && prev.jobId === active.jobId ? { ...prev, cancelling: true } : prev));
+    try {
+      await cancelSuperRes(active.jobId);
+    } catch {
+      /* Cancellation best-effort; promise rejection clears overlay. */
     }
-    const latest = asset() ?? current;
-    // Prefer edited side or paired RAW when pair_raw_jpeg is active
-    let targetAsset = latest;
-    if (
-      !latest.has_edits &&
-      latest.kind !== 'raw' &&
-      Array.isArray(latest.variants) &&
-      latest.variants.length === 2
-    ) {
-      const rawVar = latest.variants.find((v) => v.kind === 'raw');
-      if (rawVar) {
-        try {
-          targetAsset = await execute<Asset>('asset.get', { id: rawVar.id });
-        } catch {
-          targetAsset = latest;
+  }
+
+  async function runSuperResPrepare(
+    target: Asset,
+    targetScale: 2 | 4,
+    mode: 'commit' | 'cache_miss',
+  ) {
+    if (srJob()) return;
+    setError('');
+    setShowBefore(false);
+    setEyedropperActive(false);
+    setStraightenActive(false);
+
+    const jobId = `sr-${Date.now()}-${++srJobSeq}`;
+    const dims = cropFrameDims();
+    const srcW = target.width || (dims.width > 1 ? dims.width : 0);
+    const srcH = target.height || (dims.height > 1 ? dims.height : 0);
+
+    setSrJob({
+      jobId,
+      assetId: target.id,
+      filename: target.filename,
+      scale: targetScale,
+      srcW,
+      srcH,
+      visible: false,
+      cancelling: false,
+      phase: 'decode',
+      completedTiles: 0,
+      totalTiles: 0,
+      percent: 0,
+      engine: '',
+      executionProvider: '',
+    });
+
+    clearTimeout(srMaskDelayTimer);
+    srMaskDelayTimer = setTimeout(() => {
+      srMaskDelayTimer = undefined;
+      setSrJob((prev) => (prev && prev.jobId === jobId ? { ...prev, visible: true } : prev));
+    }, 120);
+
+    try {
+      const res = await prepareSuperResBase(
+        { job_id: jobId, id: target.id, scale: targetScale },
+        (ev) => {
+          setSrJob((prev) => {
+            if (!prev || prev.jobId !== jobId) return prev;
+            return {
+              ...prev,
+              visible: prev.visible || ev.phase !== 'done',
+              phase: ev.phase,
+              completedTiles: ev.completed_tiles,
+              totalTiles: ev.total_tiles,
+              percent: ev.percent,
+              engine: ev.engine || prev.engine,
+              executionProvider: ev.execution_provider || prev.executionProvider,
+            };
+          });
+        },
+      );
+      clearTimeout(srMaskDelayTimer);
+      srMaskDelayTimer = undefined;
+      if (srJob()?.jobId !== jobId) return;
+      setSrJob(null);
+      if (asset()?.id !== target.id) return;
+
+      if (mode === 'commit') {
+        handleRecipeChange(
+          {
+            ...editRecipe(),
+            super_res: { scale: targetScale },
+          },
+          {
+            commit: true,
+            label: `超分辨率 ${targetScale}×`,
+            detail: `${res.width}×${res.height}`,
+          },
+        );
+      } else {
+        setSrReadyTick((n) => n + 1);
+      }
+
+      if (res.fallback_reason?.includes('ONNX 初始化失败')) {
+        setNotice(
+          `ONNX 初始化失败，已使用内置高精度引擎完成 ${targetScale}× 超分辨率（${res.width}×${res.height}）`,
+        );
+      } else if (!res.cached) {
+        setNotice(
+          `已完成 ${targetScale}× 超分辨率（${res.width}×${res.height}），调色与导出将直接复用缓存`,
+        );
+      }
+    } catch (e) {
+      clearTimeout(srMaskDelayTimer);
+      srMaskDelayTimer = undefined;
+      if (srJob()?.jobId === jobId) setSrJob(null);
+      const msg = errorMessage(e);
+      const isCancelled = msg.includes('E_CANCELLED') || msg.includes('已取消');
+      if (mode === 'cache_miss' && asset()?.id === target.id) {
+        setEditRecipe((prev) => ({ ...prev, super_res: { scale: 1 } }));
+        if (isCancelled) {
+          setNotice('缓存已清理，已取消重建并暂按原尺寸预览');
+        } else {
+          setError(`超分辨率底图重建失败，已暂按原尺寸预览：${msg}`);
         }
+        return;
+      }
+      if (isCancelled) {
+        setNotice(`已取消 ${targetScale}× 超分辨率处理`);
+      } else {
+        setError(msg);
       }
     }
-    setSuperResAsset(targetAsset);
+  }
+
+  async function requestSuperResScale(targetScale: SuperResScale) {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy() || srJob()) return;
+    if (editRecipe().super_res.scale === targetScale) return;
+    if (targetScale === 1) {
+      handleRecipeChange(
+        {
+          ...editRecipe(),
+          super_res: { scale: 1 },
+        },
+        { commit: true, label: '关闭超分辨率', detail: '原尺寸' },
+      );
+      return;
+    }
+    await runSuperResPrepare(current, targetScale, 'commit');
+  }
+
+  async function handleSuperResCacheMiss(scale: 2 | 4) {
+    const current = asset();
+    if (!current || current.kind === 'video' || srJob()) return;
+    await runSuperResPrepare(current, scale, 'cache_miss');
   }
 
   async function saveEditedWork() {
@@ -3223,6 +3409,12 @@ export default function Viewer(props: {
                   zoomToggle={zoomToggle()}
                   fill={false}
                   preferRaw={preferRaw()}
+                  rawUnavailable={rawUnavailable(current())}
+                  rawFallback={isRawFallback(current().id)}
+                  onRawFallback={markRawFallback}
+                  superResScale={activeSuperResScale()}
+                  superResReadyTick={srReadyTick()}
+                  onSuperResCacheMiss={(scale) => void handleSuperResCacheMiss(scale)}
                   onTogglePreferRaw={
                     rawUnavailable(current()) ? undefined : () => toggleRawMode(false)
                   }
@@ -3422,7 +3614,8 @@ export default function Viewer(props: {
           onRedo={redoEditStep}
           onDiscardSession={() => void discardEditSession()}
           onSaveWork={() => void saveEditedWork()}
-          onSuperRes={() => void openSuperResDialog()}
+          onRequestSuperRes={(scale) => void requestSuperResScale(scale)}
+          superResBusy={!!srJob()}
           onOpenAiSettings={props.onOpenAiSettings ? openAiSettingsSafely : undefined}
           onEnsureSaved={async () => {
             await flushEditSave();
@@ -3500,85 +3693,146 @@ export default function Viewer(props: {
           />
         )}
       </Show>
-      <Show when={superResAsset()}>
-        {(target) => (
-          <SuperResDialog
-            asset={target()}
-            onClose={() => {
-              setSuperResAsset(null);
-              container.focus({ preventScroll: true });
-            }}
-            onOpenAiSettings={props.onOpenAiSettings ? openAiSettingsSafely : undefined}
-            onCompleted={(resp) => {
-              setSuperResAsset(null);
-              const created = resp.asset ?? null;
-              const engineText = resp.result.engine.startsWith('onnx:')
-                ? `ONNX AI · ${resp.result.execution_provider}`
-                : resp.result.fallback_reason?.includes('ONNX 初始化失败')
-                  ? `内置高精度引擎（${resp.result.fallback_reason}）`
-                  : '内置高精度引擎';
-              const filename = resp.result.path.split(/[\\/]/).pop() || resp.result.path;
-              if (created) {
-                remember([created]);
-                const curSlot = slotId();
-                setIds((prev) => {
-                  if (prev.includes(created.id)) return prev;
-                  const at = curSlot ? prev.indexOf(curSlot) : -1;
-                  if (at < 0) return [...prev, created.id];
-                  const next = [...prev];
-                  next.splice(at + 1, 0, created.id);
-                  return next;
-                });
-                void librarySynced();
-                setNotice(
-                  `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
-                  {
-                    label: '查看高分图',
-                    onClick: () => {
-                      void flushEditAndProceed(() => {
-                        cancelPulse();
-                        explicitVariantChoice = null;
-                        setId(created.id);
-                        container.focus({ preventScroll: true });
-                      });
-                    },
-                  },
-                );
-              } else {
-                setNotice(
-                  `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
-                  desktop
-                    ? {
-                        label: '打开文件夹',
-                        onClick: () => void revealInFolder(resp.result.path).catch(() => undefined),
-                      }
-                    : undefined,
-                );
-              }
-              container.focus({ preventScroll: true });
-            }}
-          />
-        )}
-      </Show>
       <Show when={exportTargets()}>
-        {(targets) => (
-          <ExportDialog
-            count={targets().length}
-            sample={asset()}
-            suggestedDirectory={exportSuggestion().directory}
-            createParentDir={exportSuggestion().createParentDir}
-            showQuickSaveOption={targets().length === 1}
-            busy={!!busy()}
-            onClose={() => {
-              setExportTargets(null);
-              setExportSuggestion({});
-              container.focus({ preventScroll: true });
-            }}
-            onConfirm={(recipe, dir, createParentDir) =>
-              void exportWithPreset(targets(), recipe, dir, createParentDir)
+        {(targets) => {
+          const singleSuperResScale = (): SuperResScale => {
+            if (targets().length !== 1) return 1;
+            if (editOpen()) return editRecipe().super_res.scale;
+            return normalizeRecipe(asset()?.edit, asset()?.crop).super_res.scale;
+          };
+          const singleSuperResDims = () => {
+            const s = singleSuperResScale();
+            const cur = asset();
+            if (s <= 1 || !cur?.width || !cur?.height) return undefined;
+            return { width: cur.width * s, height: cur.height * s };
+          };
+          return (
+            <ExportDialog
+              count={targets().length}
+              sample={asset()}
+              suggestedDirectory={exportSuggestion().directory}
+              createParentDir={exportSuggestion().createParentDir}
+              showQuickSaveOption={targets().length === 1}
+              superResScale={singleSuperResScale()}
+              superResDims={singleSuperResDims()}
+              busy={!!busy()}
+              onClose={() => {
+                setExportTargets(null);
+                setExportSuggestion({});
+                container.focus({ preventScroll: true });
+              }}
+              onConfirm={(recipe, dir, createParentDir) =>
+                void exportWithPreset(targets(), recipe, dir, createParentDir)
+              }
+            />
+          );
+        }}
+      </Show>
+      <Show when={srJob()?.visible ? srJob() : null}>
+        {(job) => {
+          const engineLabel = () => {
+            const e = job().engine;
+            if (!e) return '正在准备超分辨率引擎';
+            if (e.startsWith('onnx:')) {
+              return job().executionProvider ? `ONNX AI · ${job().executionProvider}` : 'ONNX AI';
             }
-          />
-        )}
+            return '内置高精度引擎';
+          };
+          const phaseLabel = () => {
+            if (job().cancelling) return '正在取消…';
+            switch (job().phase) {
+              case 'decode':
+                return '正在解码原图…';
+              case 'upscale':
+                return job().totalTiles > 0
+                  ? `正在分块重建 (${job().completedTiles} / ${job().totalTiles})`
+                  : '正在分块重建…';
+              case 'cache':
+                return '正在写入缓存…';
+              case 'done':
+                return '即将完成…';
+              default:
+                return '正在处理…';
+            }
+          };
+          const isIndeterminate = () =>
+            job().phase === 'decode' || job().phase === 'cache' || job().totalTiles === 0;
+          const clampedPct = () => Math.max(0, Math.min(100, Math.round(job().percent)));
+          return (
+            <div
+              class="edit-sr-mask"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="edit-sr-mask-title"
+              aria-describedby="edit-sr-mask-desc"
+              data-testid="edit-sr-mask"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                if (e.target === e.currentTarget) e.preventDefault();
+              }}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onWheel={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+            >
+              <div class="edit-sr-card">
+                <div class="edit-sr-card-head">
+                  <span class="spinner small" aria-hidden="true" />
+                  <h3 id="edit-sr-mask-title" class="edit-sr-card-title">
+                    正在生成 {job().scale}× 超分辨率底图…
+                  </h3>
+                </div>
+                <div id="edit-sr-mask-desc" class="edit-sr-card-meta">
+                  <span>{engineLabel()}</span>
+                  <Show when={job().srcW > 0 && job().srcH > 0}>
+                    <span class="edit-sr-card-spec">
+                      {job().srcW} × {job().srcH} → {job().srcW * job().scale} ×{' '}
+                      {job().srcH * job().scale} px
+                    </span>
+                  </Show>
+                </div>
+                <div class="edit-sr-card-progress-row">
+                  <span>{phaseLabel()}</span>
+                  <Show when={!isIndeterminate()}>
+                    <span class="edit-sr-card-pct">{clampedPct()}%</span>
+                  </Show>
+                </div>
+                <div
+                  class="edit-sr-track"
+                  classList={{ 'is-indeterminate': isIndeterminate() }}
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={isIndeterminate() ? undefined : clampedPct()}
+                >
+                  <span
+                    class="edit-sr-fill"
+                    style={{ '--sr-progress': String(clampedPct() / 100) }}
+                  />
+                </div>
+                <div class="edit-sr-card-foot">
+                  <Button
+                    ref={(el) => {
+                      srCancelBtnRef = el;
+                    }}
+                    variant="ghost"
+                    size="sm"
+                    disabled={job().cancelling}
+                    onClick={() => void cancelActiveSuperRes()}
+                  >
+                    {job().cancelling ? '正在取消…' : '取消'}
+                    <kbd class="nl-kbd">Esc</kbd>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
       </Show>
     </div>
   );

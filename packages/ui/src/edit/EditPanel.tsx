@@ -48,6 +48,7 @@ import {
   type EditRecipe,
   type EditSection,
   type OpticalAnalysisSummary,
+  type SuperResScale,
   type WbMode,
 } from './recipe';
 import ToneCurveEditor from './ToneCurveEditor';
@@ -152,7 +153,8 @@ export default function EditPanel(props: {
   onRedo?: () => void;
   onDiscardSession?: () => void;
   onSaveWork?: () => void;
-  onSuperRes?: () => void;
+  onRequestSuperRes?: (scale: SuperResScale) => void;
+  superResBusy?: boolean;
   onOpenAiSettings?: () => void;
   onEnsureSaved?: () => Promise<void>;
   onFinish?: () => void;
@@ -175,6 +177,7 @@ export default function EditPanel(props: {
   const [curveOpen, setCurveOpen] = createSignal(false);
   const [colorOpen, setColorOpen] = createSignal(true);
   const [detailOpen, setDetailOpen] = createSignal(false);
+  const [superResOpen, setSuperResOpen] = createSignal(false);
   const [opticsOpen, setOpticsOpen] = createSignal(false);
   const [variantMenuOpen, setVariantMenuOpen] = createSignal(false);
 
@@ -200,6 +203,97 @@ export default function EditPanel(props: {
   const aiDenoiseReady = createMemo(
     () => Boolean(aiPacks()?.runtime.runtime_available) && nafnetPack()?.status === 'installed',
   );
+  const MAX_SR_EDGE = 16384;
+  const MAX_SR_PIXELS = 150_000_000;
+  const srScale = () => props.recipe.super_res.scale;
+  const srDirty = createMemo(() => srScale() > 1);
+  const srSourceDims = createMemo(() => {
+    const w = props.asset.width || 0;
+    const h = props.asset.height || 0;
+    return w > 0 && h > 0 ? { w, h } : null;
+  });
+  const srUnavailableReason = createMemo(() => {
+    if (props.asset.kind === 'video') return '视频文件暂不支持超分辨率放大';
+    if (props.asset.availability === 'missing') return '原片离线，暂不支持超分辨率放大';
+    if (props.asset.source_key) return '远端图库照片暂不支持原地超分辨率，请先下载至本地图库';
+    return '';
+  });
+  const srScaleCheck = (scale: 2 | 4) => {
+    const blocked = srUnavailableReason();
+    if (blocked) return { allowed: false, reason: blocked };
+    const dims = srSourceDims();
+    if (!dims) return { allowed: false, reason: '正在读取原始尺寸…' };
+    const ow = dims.w * scale;
+    const oh = dims.h * scale;
+    const mp = (ow * oh) / 1_000_000;
+    if (ow > MAX_SR_EDGE || oh > MAX_SR_EDGE || ow * oh > MAX_SR_PIXELS) {
+      return {
+        allowed: false,
+        reason: `${scale}× 输出将达 ${ow} × ${oh}（${mp.toFixed(1)} MP），超出安全上限（16384 px / 150 MP），已禁用`,
+      };
+    }
+    return { allowed: true, reason: '' };
+  };
+  const sr2Status = createMemo(() => srScaleCheck(2));
+  const sr4Status = createMemo(() => srScaleCheck(4));
+  const srLimitNote = createMemo(() => {
+    const blocked = srUnavailableReason();
+    if (blocked) return blocked;
+    if (!srSourceDims()) return '';
+    if (!sr2Status().allowed && !sr4Status().allowed) {
+      return '原图分辨率较高，2× / 4× 均超出安全上限（16384 px / 150 MP），暂不支持超分';
+    }
+    if (!sr4Status().allowed) return sr4Status().reason;
+    return '';
+  });
+  const srSummary = createMemo(() => {
+    const s = srScale();
+    if (s <= 1) return undefined;
+    const dims = srSourceDims();
+    return dims ? `${s}× · ${dims.w * s}×${dims.h * s}` : `${s}×`;
+  });
+  const srEngineStatus = createMemo(() => {
+    const snap = aiPacks();
+    const targetScale: 2 | 4 = srScale() === 4 ? 4 : 2;
+    const packId = targetScale === 4 ? 'sr-4x' : 'sr-2x';
+    if (!snap) {
+      return { tone: 'neutral' as const, text: '正在检测本地 AI 超分引擎…', linkLabel: '' };
+    }
+    const pack = snap.packs.find((p) => p.id === packId) ?? null;
+    if (snap.runtime.runtime_available && pack?.status === 'installed') {
+      return {
+        tone: 'ready' as const,
+        text: `本地 AI · ONNX ${snap.runtime.provider || 'CPU'}（Real-ESRGAN x${targetScale} · 缓存自动复用）`,
+        linkLabel: '',
+      };
+    }
+    if (pack?.status === 'corrupted') {
+      return {
+        tone: 'warn' as const,
+        text: `Real-ESRGAN ${targetScale}× 模型校验异常，将使用内置高清放大`,
+        linkLabel: '重新导入 →',
+      };
+    }
+    if (pack?.status === 'installed' && !snap.runtime.runtime_available) {
+      return {
+        tone: 'neutral' as const,
+        text: '未检测到 ONNX 运行库，将使用内置高清放大（Lanczos3）',
+        linkLabel: '配置运行库 →',
+      };
+    }
+    if (snap.runtime.runtime_available && pack?.status !== 'installed') {
+      return {
+        tone: 'neutral' as const,
+        text: `未安装 ${targetScale}× AI 模型，将使用内置高清放大（Lanczos3）`,
+        linkLabel: '导入模型 →',
+      };
+    }
+    return {
+      tone: 'neutral' as const,
+      text: '未安装 AI 模型与 ONNX 运行库，将使用内置高清放大（Lanczos3）',
+      linkLabel: '前往配置 →',
+    };
+  });
   const aiDenoiseStatusCopy = createMemo(() => {
     const snap = aiPacks();
     if (!snap) {
@@ -730,6 +824,7 @@ export default function EditPanel(props: {
       },
       color: { ...props.recipe.color },
       detail: { ...props.recipe.detail },
+      super_res: { ...props.recipe.super_res },
     };
     mutator(next);
     // Viewer.handleRecipeChange automatically prunes active auto chips for manually touched sections
@@ -1537,22 +1632,111 @@ export default function EditPanel(props: {
               })
             }
           />
-          <Show when={props.onSuperRes}>
-            <div class="edit-super-res-row">
-              <button
-                type="button"
-                class="edit-super-res-trigger"
-                title="生成 2× / 4× 高分辨率独立副本，绝不修改原片"
-                onClick={() => props.onSuperRes?.()}
+        </EditAccordion>
+
+        {/* Non-destructive Super-Resolution */}
+        <EditAccordion
+          title="超分辨率放大"
+          open={superResOpen()}
+          dirty={srDirty()}
+          summary={srSummary()}
+          onToggle={() => setSuperResOpen((v) => !v)}
+          onReset={() => {
+            if (srScale() !== 1) props.onRequestSuperRes?.(1);
+          }}
+        >
+          <div class="edit-sr-control" data-testid="edit-super-res-control">
+            <Segmented
+              size="sm"
+              role="radiogroup"
+              label="超分辨率倍率"
+              value={String(srScale()) as '1' | '2' | '4'}
+              onChange={(val) => {
+                if (props.superResBusy) return;
+                const next = (val === '4' ? 4 : val === '2' ? 2 : 1) as SuperResScale;
+                if (next === srScale()) return;
+                props.onRequestSuperRes?.(next);
+              }}
+              options={[
+                { value: '1', label: '关闭', disabled: !!props.superResBusy },
+                {
+                  value: '2',
+                  label: '2×',
+                  disabled: !!props.superResBusy || !sr2Status().allowed,
+                  title: sr2Status().reason || '启用 2× 无损超分辨率（缓存在受管目录，不另存文件）',
+                },
+                {
+                  value: '4',
+                  label: '4×',
+                  disabled: !!props.superResBusy || !sr4Status().allowed,
+                  title: sr4Status().reason || '启用 4× 无损超分辨率（缓存在受管目录，不另存文件）',
+                },
+              ]}
+            />
+            <div
+              class="edit-sr-dims"
+              title={
+                props.recipe.geometry.crop && srScale() > 1
+                  ? '导出时将按当前裁剪区域同比例放大'
+                  : undefined
+              }
+            >
+              <Show
+                when={srSourceDims()}
+                fallback={<span>正在读取原始尺寸…</span>}
               >
-                <span class="edit-super-res-label">
-                  <Icon name="sparkles" size={13} />
-                  <span>超分辨率放大…</span>
-                </span>
-                <Icon name="chevron-right" size={13} />
-              </button>
+                {(dims) => {
+                  const s = srScale();
+                  const ow = dims().w * s;
+                  const oh = dims().h * s;
+                  const mp = ((ow * oh) / 1_000_000).toFixed(1);
+                  return (
+                    <Show
+                      when={s > 1}
+                      fallback={
+                        <>
+                          <span>
+                            原图 {dims().w} × {dims().h}
+                          </span>
+                          <span class="edit-sr-dims-mp">({mp} MP)</span>
+                        </>
+                      }
+                    >
+                      <span>
+                        {dims().w} × {dims().h} →
+                      </span>
+                      <span class="edit-sr-dims-target">
+                        {ow} × {oh}
+                      </span>
+                      <span class="edit-sr-dims-mp">({mp} MP)</span>
+                    </Show>
+                  );
+                }}
+              </Show>
             </div>
-          </Show>
+            <div
+              class="edit-sr-meta"
+              classList={{
+                'is-ready': srEngineStatus().tone === 'ready',
+                'is-warn': srEngineStatus().tone === 'warn',
+              }}
+            >
+              <span class="edit-sr-engine-dot" aria-hidden="true" />
+              <span>{srEngineStatus().text}</span>
+              <Show when={srEngineStatus().linkLabel && props.onOpenAiSettings}>
+                <button
+                  type="button"
+                  class="edit-ai-denoise-link"
+                  onClick={() => props.onOpenAiSettings?.()}
+                >
+                  {srEngineStatus().linkLabel}
+                </button>
+              </Show>
+            </div>
+            <Show when={srLimitNote()}>
+              {(note) => <p class="edit-sr-limit-note">{note()}</p>}
+            </Show>
+          </div>
         </EditAccordion>
 
         {/* Lens Optics */}

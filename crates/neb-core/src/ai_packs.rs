@@ -204,6 +204,7 @@ struct RuntimeCandidateResolution {
 pub struct AiPackManager {
     packs_dir: PathBuf,
     cache_dir: PathBuf,
+    sr_cache_dir: PathBuf,
 }
 
 impl AiPackManager {
@@ -222,6 +223,7 @@ impl AiPackManager {
         Self {
             packs_dir,
             cache_dir: data_dir.join("cache").join("ai-denoise"),
+            sr_cache_dir: data_dir.join("cache").join("ai-super-res"),
         }
     }
 
@@ -231,6 +233,10 @@ impl AiPackManager {
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    pub fn sr_cache_dir(&self) -> &Path {
+        &self.sr_cache_dir
     }
 
     fn registry_path(&self) -> PathBuf {
@@ -300,6 +306,22 @@ impl AiPackManager {
                 format!(":aidn={prefix}")
             }
             None => ":aidn=fallback".to_owned(),
+        }
+    }
+
+    /// Compact fingerprint tag for preview/cache/ETag invalidation when `super_res.scale > 1`.
+    pub fn ai_super_res_fingerprint_tag(&self, scale: u8) -> String {
+        let pack_id = match scale {
+            2 => "sr-2x",
+            4 => "sr-4x",
+            _ => return String::new(),
+        };
+        match self.resolved_runtime_and_model(pack_id) {
+            Some((_, _, _, sha)) => {
+                let prefix = &sha[..sha.len().min(12)];
+                format!(":aisr{scale}={prefix}")
+            }
+            None => format!(":aisr{scale}=builtin"),
         }
     }
 
@@ -768,6 +790,11 @@ impl AiPackManager {
             if self.cache_dir.exists() {
                 let _ = fs::remove_dir_all(&self.cache_dir);
             }
+        } else if spec.category == AiPackCategory::SuperRes {
+            crate::super_res::clear_memory_cache();
+            if self.sr_cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.sr_cache_dir);
+            }
         }
 
         let mut registry = self.load_registry()?;
@@ -804,6 +831,11 @@ impl AiPackManager {
             crate::denoise_ai::clear_memory_cache();
             if self.cache_dir.exists() {
                 let _ = fs::remove_dir_all(&self.cache_dir);
+            }
+        } else if spec.category == AiPackCategory::SuperRes {
+            crate::super_res::clear_memory_cache();
+            if self.sr_cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.sr_cache_dir);
             }
         }
         crate::ort_runtime::clear_session_cache();

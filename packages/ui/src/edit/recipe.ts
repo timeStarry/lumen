@@ -14,7 +14,21 @@ export type WbMode =
   | 'tungsten'
   | 'fluorescent'
   | 'flash';
-export type EditSection = 'geometry' | 'optics' | 'wb' | 'tone' | 'curve' | 'color' | 'detail';
+export type EditSection =
+  | 'geometry'
+  | 'optics'
+  | 'wb'
+  | 'tone'
+  | 'curve'
+  | 'color'
+  | 'detail'
+  | 'super_res';
+
+export type SuperResScale = 1 | 2 | 4;
+
+export interface SuperResEdit {
+  scale: SuperResScale;
+}
 
 export type CurvePoint = [number, number];
 export type CurveChannel = 'rgb' | 'red' | 'green' | 'blue';
@@ -81,6 +95,7 @@ export interface EditRecipe {
   curve: CurveEdit;
   color: ColorEdit;
   detail: DetailEdit;
+  super_res: SuperResEdit;
 }
 
 export interface EditSnapshot {
@@ -130,6 +145,7 @@ export const EDIT_SECTION_LABELS: Record<EditSection, string> = {
   curve: '色调曲线',
   color: '色彩',
   detail: '降噪与锐化',
+  super_res: '超分辨率放大',
 };
 
 export const DEFAULT_SYNC_SECTIONS: EditSection[] = ['wb', 'tone', 'curve', 'color', 'detail'];
@@ -328,6 +344,9 @@ export function defaultRecipe(): EditRecipe {
       sharpness: 0,
       sharpness_mask: 0,
     },
+    super_res: {
+      scale: 1,
+    },
   };
 }
 
@@ -406,6 +425,12 @@ export function normalizeRecipe(
         sharpness_mask: clampNum(raw.detail?.sharpness_mask, 0, 100, 0),
       };
     })(),
+    super_res: (() => {
+      const s = Number(raw.super_res?.scale ?? 1);
+      return {
+        scale: (s === 2 || s === 4 ? s : 1) as SuperResScale,
+      };
+    })(),
   };
 }
 
@@ -454,6 +479,10 @@ export function isDetailIdentity(d: DetailEdit): boolean {
   return d.chroma < 1e-4 && d.luma < 1e-4 && d.sharpness < 1e-4;
 }
 
+export function isSuperResIdentity(sr?: SuperResEdit | null): boolean {
+  return !sr || sr.scale === 1;
+}
+
 export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
   if (!recipe) return true;
   const r = normalizeRecipe(recipe);
@@ -464,7 +493,8 @@ export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
     isToneIdentity(r.tone) &&
     isCurveIdentity(r.curve) &&
     isColorIdentity(r.color) &&
-    isDetailIdentity(r.detail)
+    isDetailIdentity(r.detail) &&
+    isSuperResIdentity(r.super_res)
   );
 }
 
@@ -481,7 +511,8 @@ export function hasNonCropEdits(recipe?: Partial<EditRecipe> | null): boolean {
     !isToneIdentity(r.tone) ||
     !isCurveIdentity(r.curve) ||
     !isColorIdentity(r.color) ||
-    !isDetailIdentity(r.detail)
+    !isDetailIdentity(r.detail) ||
+    !isSuperResIdentity(r.super_res)
   );
 }
 
@@ -505,6 +536,7 @@ export function extractSections(
       };
     } else if (s === 'color') out.color = { ...src.color };
     else if (s === 'detail') out.detail = { ...src.detail };
+    else if (s === 'super_res') out.super_res = { ...src.super_res };
   }
   return out;
 }
@@ -530,6 +562,7 @@ export function applySections(
       };
     } else if (s === 'color') next.color = { ...src.color };
     else if (s === 'detail') next.detail = { ...src.detail };
+    else if (s === 'super_res') next.super_res = { ...src.super_res };
   }
   return normalizeRecipe(next);
 }
@@ -596,6 +629,7 @@ export function activeRecipeSections(raw: EditRecipe): EditSection[] {
   if (r.detail.chroma > 0.5 || r.detail.luma > 0.5 || r.detail.sharpness > 0.5) out.push('detail');
   if (r.optics.enabled && (r.optics.tca_enabled || Math.abs(r.optics.distortion) > 0.5 || Math.abs(r.optics.vignetting) > 0.5))
     out.push('optics');
+  if (r.super_res.scale > 1) out.push('super_res');
   return out;
 }
 
@@ -755,6 +789,7 @@ export function blendRecipes(
       sharpness: Math.round(lerp(base.detail.sharpness, target.detail.sharpness)),
       sharpness_mask: Math.round(lerp(base.detail.sharpness_mask, target.detail.sharpness_mask)),
     },
+    super_res: { ...base.super_res },
   });
 }
 
@@ -982,6 +1017,14 @@ export function describeRecipeDiff(
           : next.geometry.rotate_90
             ? `${next.geometry.rotate_90}°`
             : undefined,
+    });
+  }
+
+  if (prev.super_res.scale !== next.super_res.scale) {
+    changed.push({
+      key: 'super_res',
+      label: next.super_res.scale > 1 ? `超分辨率 ${next.super_res.scale}×` : '关闭超分辨率',
+      detail: next.super_res.scale > 1 ? `${next.super_res.scale}× 重建` : '原尺寸',
     });
   }
 

@@ -334,6 +334,196 @@
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+.zoom-controls > .zoom-base-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+  min-width: 0;
+  max-width: 148px;
+  height: 22px;
+  padding: 0 var(--nl-s-1);
+  border: 1px solid transparent;
+  border-radius: var(--nl-r-xs);
+  color: var(--nl-v-text-2);
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-11);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+.zoom-controls > .zoom-base-badge.is-super-res {
+  padding: 0 var(--nl-s-2);
+  border-color: var(--nl-v-line);
+  background: var(--nl-tint-recipe);
+  color: var(--nl-v-recipe);
+  font-weight: 500;
+}
+.zoom-controls > .zoom-base-badge.is-fallback {
+  color: var(--nl-warn);
+}
+.zoom-controls > .zoom-base-badge .spinner.small {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+}
+.viewer-raw-decode-pill {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--viewer-bottom-inset, 0px) + var(--nl-h-lg) + var(--nl-s-6));
+  transform: translateX(-50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+  padding: var(--nl-s-1) var(--nl-s-3);
+  border: 1px solid var(--nl-v-line);
+  border-radius: var(--nl-r-pill);
+  background: var(--nl-v-panel);
+  color: var(--nl-v-text-2);
+  font-size: var(--nl-t-12);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.edit-sr-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nl-s-4);
+  background: var(--nl-v-dim);
+  animation: edit-sr-mask-in var(--nl-d-fast) var(--nl-ease);
+}
+.edit-sr-card {
+  width: min(340px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-3);
+  padding: var(--nl-s-5);
+  border: 1px solid var(--nl-v-line);
+  border-radius: var(--nl-r-lg);
+  background: var(--nl-v-panel);
+  color: var(--nl-v-text);
+  animation: edit-sr-card-in var(--nl-d-base) var(--nl-ease);
+}
+.edit-sr-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+  min-width: 0;
+}
+.edit-sr-card-title {
+  margin: 0;
+  font-size: var(--nl-t-14);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--nl-v-text);
+}
+.edit-sr-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-1);
+  font-size: var(--nl-t-12);
+  color: var(--nl-v-text-2);
+}
+.edit-sr-card-spec {
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--nl-v-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.edit-sr-card-progress-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--nl-s-2);
+  font-size: var(--nl-t-12);
+  color: var(--nl-v-text-2);
+}
+.edit-sr-card-pct {
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-11);
+  font-variant-numeric: tabular-nums;
+  color: var(--nl-v-text);
+  flex: none;
+}
+.edit-sr-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--nl-r-pill);
+  background: var(--nl-v-line);
+  overflow: hidden;
+}
+.edit-sr-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--nl-r-pill);
+  background: var(--nl-v-text);
+  transform-origin: left center;
+  transform: scaleX(var(--sr-progress, 0));
+  transition: transform var(--nl-d-base) var(--nl-ease);
+}
+.edit-sr-track.is-indeterminate .edit-sr-fill {
+  width: 32%;
+  transform: translateX(-100%);
+  transition: none;
+  animation: edit-sr-indeterminate 1.4s var(--nl-ease) infinite;
+}
+.edit-sr-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--nl-s-2);
+  padding-top: var(--nl-s-1);
+}
+.edit-sr-card-foot .nl-kbd {
+  margin-left: var(--nl-s-1);
+  background: var(--nl-v-hover);
+  color: var(--nl-v-text-2);
+}
+@keyframes edit-sr-mask-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes edit-sr-card-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+@keyframes edit-sr-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(320%);
+  }
+}
+[data-motion='reduced'] .edit-sr-mask,
+[data-motion='reduced'] .edit-sr-card {
+  animation: none;
+}
+[data-motion='reduced'] .edit-sr-fill {
+  transition: none;
+}
+[data-motion='reduced'] .edit-sr-track.is-indeterminate .edit-sr-fill {
+  width: 100%;
+  transform: none;
+  animation: none;
+  opacity: 0.45;
+}
 .viewer-operation-status {
   position: absolute;
   z-index: 4;

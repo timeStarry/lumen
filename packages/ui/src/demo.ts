@@ -1035,6 +1035,41 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       result = { runtime: snap.runtime, snapshot: snap };
       break;
     }
+    case 'asset.super_res.prepare': {
+      if (!asset) throw new Error('E_NOT_FOUND: 找不到指定照片');
+      if (asset.kind === 'video') throw new Error('E_INVALID: 视频文件暂不支持超分辨率放大');
+      const scale = Number(params.scale) === 4 ? 4 : 2;
+      const checkOnly = Boolean(params.check_only);
+      const srcW = asset.width || 4000;
+      const srcH = asset.height || 2667;
+      const dstW = srcW * scale;
+      const dstH = srcH * scale;
+      if (dstW > 16384 || dstH > 16384 || dstW * dstH > 150_000_000) {
+        throw new Error('E_LIMIT: 输出分辨率超出安全上限（16384 px / 150 MP）');
+      }
+      const key = `${asset.id}:${scale}`;
+      const cached = demoSrPrepared.has(key);
+      if (checkOnly && !cached) {
+        throw new Error('E_CACHE_MISS: 超分辨率底图尚未生成');
+      }
+      demoSrPrepared.add(key);
+      const packId = scale === 4 ? 'sr-4x' : 'sr-2x';
+      const installed =
+        demoAiPacks.some((p) => p.id === packId && p.status === 'installed') &&
+        demoRuntimeAvailable;
+      result = {
+        cached,
+        source_width: srcW,
+        source_height: srcH,
+        width: dstW,
+        height: dstH,
+        scale,
+        engine: installed ? `onnx:${packId}` : 'builtin:lanczos_detail',
+        execution_provider: installed ? 'DirectML' : 'builtin',
+        fallback_reason: installed ? null : '未安装 ONNX Runtime 与模型包',
+      };
+      break;
+    }
     case 'asset.super_res': {
       if (!asset) throw new Error('图片不存在。');
       if (asset.kind === 'video') throw new Error('E_INVALID: 视频文件暂不支持超分辨率放大');
@@ -1468,6 +1503,8 @@ function renderDemoPreview(
   }
   return entry;
 }
+const demoSrPrepared = new Set<string>();
+
 /** Browser demo counterpart of the desktop `neb` protocol URL. */
 export async function demoPreviewUrl(
   id: string,
@@ -1475,7 +1512,9 @@ export async function demoPreviewUrl(
   uncropped = false,
   revision = 0,
   preferRaw = false,
+  superResScale: 1 | 2 | 4 = 1,
 ): Promise<string> {
+  void superResScale;
   return (await renderDemoPreview(id, tier, uncropped, revision, preferRaw)).url;
 }
 

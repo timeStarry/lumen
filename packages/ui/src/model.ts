@@ -593,11 +593,34 @@ export function cropFromPoints(
     height: Math.max(0.005, clamp(Math.max(start.y, end.y)) - y),
   };
 }
+export function resolveEffectivePreferRaw(
+  asset: Partial<Pick<Asset, 'kind' | 'extension' | 'source_key' | 'availability'>> | undefined,
+  options: {
+    editActive?: boolean;
+    cropMode?: boolean;
+    preferRaw?: boolean;
+    rawFallback?: boolean;
+    rawUnavailable?: boolean;
+  },
+): boolean {
+  if (!asset || asset.kind !== 'raw') return false;
+  if (options.rawUnavailable || options.rawFallback) return false;
+  const ext = (asset.extension || '').toLowerCase();
+  if (options.editActive) {
+    // True RAW sensor demosaic in Darkroom for WYSIWYG parity with export; skip known embedded-only CR3.
+    return ext !== 'cr3';
+  }
+  if (options.cropMode) return false;
+  return Boolean(options.preferRaw);
+}
+
 export function imageRequestKey(
   asset: Pick<Asset, 'id' | 'crop' | 'edit' | 'preview_revision'>,
   uncropped = false,
   preferRaw = false,
+  superResScale: 1 | 2 | 4 = 1,
 ): string {
+  const sr = uncropped && (superResScale === 2 || superResScale === 4) ? superResScale : 1;
   return JSON.stringify({
     id: asset.id,
     crop: uncropped ? null : asset.crop || null,
@@ -605,6 +628,7 @@ export function imageRequestKey(
     uncropped,
     revision: asset.preview_revision || 0,
     ...(preferRaw ? { preferRaw: true } : {}),
+    ...(sr > 1 ? { sr } : {}),
   });
 }
 export function histogramFromPixels(data: ArrayLike<number>): Omit<Histogram, 'source'> {

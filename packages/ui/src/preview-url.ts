@@ -24,11 +24,20 @@ export function previewUrl(
   tier: PreviewTier,
   uncropped = false,
   preferRaw = false,
+  superResScale: 1 | 2 | 4 = 1,
+  maxEdge?: number,
 ): string | Promise<string> {
   const revision = asset.preview_revision || 0;
-  if (!isTauri()) return demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw);
+  if (!isTauri())
+    return demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw, superResScale);
+  const rawSeg = preferRaw ? '/raw' : '';
+  const srSeg = uncropped && (superResScale === 2 || superResScale === 4) ? `/sr${superResScale}` : '';
+  const maxSeg =
+    uncropped && srSeg && maxEdge && maxEdge >= 256
+      ? `/max${Math.min(16384, Math.round(maxEdge))}`
+      : '';
   return convertFileSrc(
-    `${asset.id}/${tier}/${uncropped ? 1 : 0}/${revision}${preferRaw ? '/raw' : ''}`,
+    `${asset.id}/${tier}/${uncropped ? 1 : 0}/${revision}${rawSeg}${srSeg}${maxSeg}`,
     'neb',
   );
 }

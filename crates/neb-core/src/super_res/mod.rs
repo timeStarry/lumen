@@ -11,7 +11,14 @@
 //!   supports mid-tile cancellation, and writes atomically via `NamedTempFile::persist_noclobber`.
 
 pub mod builtin;
+pub mod cache;
 pub mod ort_ffi;
+
+pub use cache::{
+    clear_memory_cache, gamut_from_tag, gamut_to_tag, has_memory_cache_entries,
+    lookup_super_res_base, probe_super_res_cache_meta, resolve_super_res_base,
+    SuperResBaseContext, SuperResBaseMeta, SuperResBaseOutcome,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -354,10 +361,15 @@ where
     });
 
     // 1. Decode full-res upright + apply non-destructive EditRecipe & Crop
-    let active_edit = options.apply_edits.then_some(edit).flatten();
+    // Clear recipe's own `super_res.scale` so CLI explicit `--scale` never double-upscales.
+    let stripped_edit = options.apply_edits.then_some(edit).flatten().map(|r| {
+        let mut cloned = r.clone();
+        cloned.super_res.scale = 1;
+        cloned
+    });
     let (mut src_rgb, out_icc, target_gamut) = imaging::render_edited_rgb_for_export_ai(
         source_path,
-        active_edit,
+        stripped_edit.as_ref(),
         options.color_space,
         ai_packs,
     )?;
@@ -681,5 +693,89 @@ mod tests {
         assert_eq!((r3.width, r3.height), (192, 128));
         assert!(Path::new(&r3.path).is_file());
         assert!(r3.path.contains("SuperRes"));
+    }
+
+    #[test]
+    fn non_destructive_super_res_cache_preview_and_export_work_end_to_end() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("DSC_CACHE.png");
+        let cache_root = dir.path().join("data");
+        let packs = crate::ai_packs::AiPackManager::open(&cache_root);
+        let img = image::RgbImage::from_fn(160, 120, |x, y| {
+            image::Rgb([((x * 3) % 256) as u8, ((y * 2) % 256) as u8, ((x + y) % 256) as u8])
+        });
+        image::DynamicImage::ImageRgb8(img).save(&src_path).unwrap();
+
+        // Cold preview must fail fast with E_CACHE_MISS
+        let miss = crate::imaging::preview_super_res_base_cached(
+            &src_path,
+            2,
+            crate::PreviewTier::P2560,
+            None,
+            &packs,
+        );
+        assert!(miss.is_err());
+        assert!(miss.unwrap_err().to_string().contains("E_CACHE_MISS"));
+
+        // Prepare populates L1 + L2 cache
+        let mut phases = Vec::new();
+        let prep1 = crate::imaging::prepare_super_res_base_for_path(
+            &src_path,
+            2,
+            false,
+            &packs,
+            None,
+            |p| phases.push(p.phase.clone()),
+        )
+        .unwrap();
+        assert!(!prep1.cached);
+        assert_eq!((prep1.source_width, prep1.source_height), (160, 120));
+        assert_eq!((prep1.width, prep1.height), (320, 240));
+        assert!(phases.iter().any(|p| p == "done"));
+
+        // Second prepare is an instant cache hit
+        let prep2 = crate::imaging::prepare_super_res_base_for_path(
+            &src_path,
+            2,
+            true,
+            &packs,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert!(prep2.cached);
+        assert_eq!((prep2.width, prep2.height), (320, 240));
+
+        // Warm cached preview respects max_edge cap (>=256) and returns full super-res logical dimensions
+        let prev = crate::imaging::preview_super_res_base_cached(
+            &src_path,
+            2,
+            crate::PreviewTier::Full,
+            Some(256),
+            &packs,
+        )
+        .unwrap();
+        assert_eq!((prev.width, prev.height), (256, 192));
+        let mapping = prev.coordinate_mapping.unwrap();
+        assert_eq!(mapping["full_width"].as_u64(), Some(320));
+        assert_eq!(mapping["full_height"].as_u64(), Some(240));
+
+        // Export with non-destructive super_res=2 + AI denoise outputs 2x dimensions cleanly
+        let mut recipe = EditRecipe::default();
+        recipe.super_res.scale = 2;
+        recipe.tone.exposure = 0.25;
+        recipe.detail.denoise_mode = "ai".to_string();
+        recipe.detail.luma = 40.0;
+        let out_jpg = dir.path().join("exported_sr2.jpg");
+        crate::imaging::export_with_edit_ai(
+            &src_path,
+            Some(&recipe),
+            &out_jpg,
+            crate::imaging::ExportOptions::default(),
+            Some(&packs),
+        )
+        .unwrap();
+        let exported = image::open(&out_jpg).unwrap();
+        assert_eq!((exported.width(), exported.height()), (320, 240));
     }
 }

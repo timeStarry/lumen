@@ -57,6 +57,16 @@ describe('previewUrl', () => {
     expect(previewUrl({ id: 'a1', preview_revision: 3 }, 'full', false, true)).toBe(
       'neb://localhost/' + encodeURIComponent('a1/full/0/3/raw'),
     );
+    expect(previewUrl({ id: 'a1', preview_revision: 3 }, 'p2560', true, true, 2)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/p2560/1/3/raw/sr2'),
+    );
+    expect(previewUrl({ id: 'a1', preview_revision: 3 }, 'full', true, false, 4, 8192)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/full/1/3/sr4/max8192'),
+    );
+    // Super-res suffix is ignored for non-uncropped grid/viewer previews
+    expect(previewUrl({ id: 'a1', preview_revision: 3 }, 'p2560', false, false, 2)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/p2560/0/3'),
+    );
   });
 
   it('uses loopback media_stream_base for desktop video streaming and falls back cleanly', async () => {

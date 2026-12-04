@@ -914,10 +914,74 @@ impl Service {
         Ok(result)
     }
 
+    pub(super) fn super_res_base_preview_key(
+        &self,
+        asset: &Asset,
+        tier: PreviewTier,
+        scale: u8,
+        max_edge: Option<u32>,
+    ) -> Result<String> {
+        ensure!(
+            asset.source_key.is_none(),
+            "E_UNSUPPORTED: 远端图库照片暂不支持原地超分辨率"
+        );
+        let (_, base_fp) = self.core.preview_fingerprint_with_path(&asset.id, true)?;
+        let sr_tag = self.ai_packs.ai_super_res_fingerprint_tag(scale);
+        let cap_tag = max_edge.map(|e| format!(":max{e}")).unwrap_or_default();
+        Ok(format!(
+            "local-sr:{}:{}:{}{sr_tag}{cap_tag}",
+            tier.as_str(),
+            asset.id,
+            base_fp
+        ))
+    }
+
+    pub(super) fn render_super_res_base_preview(
+        &self,
+        asset: &Asset,
+        tier: PreviewTier,
+        scale: u8,
+        max_edge: Option<u32>,
+    ) -> Result<Arc<PreviewImage>> {
+        ensure!(
+            asset.source_key.is_none(),
+            "E_UNSUPPORTED: 远端图库照片暂不支持原地超分辨率"
+        );
+        let key = self.super_res_base_preview_key(asset, tier, scale, max_edge)?;
+        if let Some(hit) = self.previews.get(&key) {
+            return Ok(hit);
+        }
+        let source_path = self.core.local_original_path(&asset.id)?;
+        let rendered = Arc::new(neb_core::preview_super_res_base_cached(
+            &source_path,
+            scale,
+            tier,
+            max_edge,
+            &self.ai_packs,
+        )?);
+        self.previews.put(key, Arc::clone(&rendered));
+        Ok(rendered)
+    }
+
     /// IPC shape: preview metadata, its tier and live asset metadata; no pixels.
     fn preview_value(&self, asset: &Asset, params: &Value) -> Result<Value> {
         let (tier, uncropped, prefer_raw) = preview_request_with_mode(params)?;
-        let image = self.render_preview_with_mode(asset, tier, uncropped, prefer_raw)?;
+        let sr_scale = params
+            .get("super_res_scale")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| matches!(v, 1 | 2 | 4))
+            .unwrap_or(1);
+        let max_edge = params
+            .get("max_edge")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| (256..=16_384).contains(v));
+        let image = if uncropped && sr_scale > 1 {
+            self.render_super_res_base_preview(asset, tier, sr_scale, max_edge)?
+        } else {
+            self.render_preview_with_mode(asset, tier, uncropped, prefer_raw)?
+        };
         let mut value = image.meta();
         value["tier"] = json!(tier.as_str());
         value["asset"] = self.asset_value(&self.core.asset(&asset.id)?)?;

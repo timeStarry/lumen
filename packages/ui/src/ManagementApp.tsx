@@ -32,7 +32,6 @@ import { addBrowserFiles } from './demo';
 import { ConfirmDialog, LibraryDialog, StorageDialog } from './Dialogs';
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
-import SuperResDialog from './SuperResDialog';
 import type { ExportRecipe } from './export-presets';
 import AssetInspector from './AssetInspector';
 import LibrarySidebar, {
@@ -349,7 +348,6 @@ export default function ManagementApp() {
   const { busy, setBusy, setError, setNotice, setSyncError, action } = feedback;
   const [dialog, setDialog] = createSignal<Dialog>(null);
   const [exportDialogIds, setExportDialogIds] = createSignal<string[] | null>(null);
-  const [superResAsset, setSuperResAsset] = createSignal<Asset | null>(null);
   const [originalExportPlan, setOriginalExportPlan] = createSignal<OriginalExportPlan | null>(null);
   const [editingSource, setEditingSource] = createSignal<StorageConfig>();
   const [editingLibrary, setEditingLibrary] = createSignal<Library>();
@@ -1255,21 +1253,29 @@ export default function ManagementApp() {
       setError('剪贴板中暂无已复制的调色参数，请先在编辑面板点击“复制”。');
       return;
     }
+    const hadSuperRes =
+      clip.sections.includes('super_res') || (clip.recipe.super_res?.scale ?? 1) > 1;
+    const batchSections = clip.sections.filter((s) => s !== 'super_res');
+    if (!batchSections.length) {
+      setNotice('超分辨率放大不支持批量粘贴，剪贴板中无其他可同步的调色参数。');
+      return;
+    }
     try {
       const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
         'edit.batch_apply',
         {
           ids,
           recipe: clip.recipe,
-          sections: clip.sections,
+          sections: batchSections,
           label: `批量粘贴调色（${ids.length} 张）`,
           source: 'user',
         },
       );
       if (res.batch_id && res.updated > 0) {
         const batchId = res.batch_id;
+        const suffix = hadSuperRes ? '（已自动跳过超分辨率放大）' : '';
         feedback.history.push({
-          label: `已将调色参数应用到 ${res.updated} 张照片。`,
+          label: `已将调色参数应用到 ${res.updated} 张照片${suffix}。`,
           toast: true,
           ids,
           revert: async () => {
@@ -2367,7 +2373,6 @@ export default function ManagementApp() {
       event.key.toLowerCase() === 'k' &&
       !dialog() &&
       !exportDialogIds() &&
-      !superResAsset() &&
       !originalExportPlan() &&
       !removing() &&
       !collectionEditor() &&
@@ -2405,7 +2410,6 @@ export default function ManagementApp() {
     if (
       dialog() ||
       exportDialogIds() ||
-      superResAsset() ||
       originalExportPlan() ||
       removing() ||
       collectionEditor() ||
@@ -2646,37 +2650,6 @@ export default function ManagementApp() {
           disabled: tasks.isRunning('export') || (count === 1 && asset.kind === 'video'),
           onSelect: () => setExportDialogIds([...selectedIds()]),
         },
-        ...(count === 1 && asset.kind !== 'video'
-          ? [
-              {
-                label: '超分辨率放大…',
-                icon: 'sparkles' as const,
-                disabled: Boolean(asset.source_key) || asset.availability === 'missing',
-                onSelect: () => {
-                  const openTarget = async () => {
-                    let target = asset;
-                    if (
-                      !asset.has_edits &&
-                      asset.kind !== 'raw' &&
-                      Array.isArray(asset.variants) &&
-                      asset.variants.length === 2
-                    ) {
-                      const rawVar = asset.variants.find((v) => v.kind === 'raw');
-                      if (rawVar) {
-                        try {
-                          target = await execute<Asset>('asset.get', { id: rawVar.id });
-                        } catch {
-                          target = asset;
-                        }
-                      }
-                    }
-                    setSuperResAsset(target);
-                  };
-                  void openTarget();
-                },
-              },
-            ]
-          : []),
         ...(localSingle || (count === 1 && !!asset.path)
           ? [
               'separator' as const,
@@ -2984,7 +2957,6 @@ export default function ManagementApp() {
     const stopSettings = await listen<{ hash?: string }>(AI_OPEN_SETTINGS_EVENT, (event) => {
       const targetHash = event.payload?.hash || '#settings-ai';
       closeOverlay();
-      setSuperResAsset(null);
       history.replaceState(null, '', targetHash);
       window.dispatchEvent(new HashChangeEvent('hashchange'));
       navigate('settings');
@@ -4100,12 +4072,23 @@ export default function ManagementApp() {
           const resolved = sample
             ? resolveSaveDestination(sample, readEditSavePreferences(), desktop)
             : { directory: '', createParentDir: false };
+          const srScale =
+            ids().length === 1 &&
+            (sample?.edit?.super_res?.scale === 2 || sample?.edit?.super_res?.scale === 4)
+              ? sample.edit.super_res.scale
+              : 1;
+          const srDims =
+            srScale > 1 && sample?.width && sample?.height
+              ? { width: sample.width * srScale, height: sample.height * srScale }
+              : undefined;
           return (
             <ExportDialog
               count={ids().length}
               sample={sample}
               suggestedDirectory={resolved.directory || undefined}
               createParentDir={resolved.createParentDir}
+              superResScale={srScale}
+              superResDims={srDims}
               busy={tasks.isRunning('export')}
               onClose={() => setExportDialogIds(null)}
               onConfirm={(recipe, dir, createParentDir) =>
@@ -4114,46 +4097,6 @@ export default function ManagementApp() {
             />
           );
         }}
-      </Show>
-      <Show when={superResAsset()}>
-        {(target) => (
-          <SuperResDialog
-            asset={target()}
-            onClose={() => setSuperResAsset(null)}
-            onOpenAiSettings={() => {
-              setSuperResAsset(null);
-              history.replaceState(null, '', '#settings-ai');
-              window.dispatchEvent(new HashChangeEvent('hashchange'));
-              navigate('settings');
-            }}
-            onCompleted={(resp) => {
-              setSuperResAsset(null);
-              const created = resp.asset ?? null;
-              const engineText = resp.result.engine.startsWith('onnx:')
-                ? `ONNX AI · ${resp.result.execution_provider}`
-                : resp.result.fallback_reason?.includes('ONNX 初始化失败')
-                  ? `内置高精度引擎（${resp.result.fallback_reason}）`
-                  : '内置高精度引擎';
-              const filename = resp.result.path.split(/[\\/]/).pop() || resp.result.path;
-              setNotice(
-                `已生成 ${resp.result.scale}× 高分图：${filename}（${resp.result.width}×${resp.result.height} · ${engineText}）`,
-              );
-              void loadAssets(false, true).then(() => {
-                if (created) {
-                  const visible = assets().some((a) => a.id === created.id);
-                  if (visible) {
-                    selection.reset(created.id);
-                  } else {
-                    // When an active filter (e.g. RAW / 留用) hides the newly derived JPEG/PNG/TIFF,
-                    // open it directly in the Viewer so the user can inspect it immediately.
-                    setOverlay({ id: created.id, ids: [created.id] });
-                  }
-                }
-              });
-              void refreshFolders();
-            }}
-          />
-        )}
       </Show>
       <Show when={overlay()}>
         {(context) => (

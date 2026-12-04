@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_SYNC_SECTIONS,
   applySections,
   blendRecipes,
   buildCurveLut,
   defaultRecipe,
+  describeRecipeDiff,
   extractSections,
   hasNonCropEdits,
   isCurveIdentity,
@@ -15,7 +17,7 @@ import {
   wbFromSampledRgb,
   type AutoHistoryMeta,
 } from '../src/edit/recipe';
-import { describePairBadge } from '../src/model';
+import { describePairBadge, imageRequestKey, resolveEffectivePreferRaw } from '../src/model';
 import {
   DEFAULT_EDIT_SAVE_PREFS,
   resolveSaveDestination,
@@ -308,5 +310,68 @@ describe('EditRecipe helpers', () => {
     expect(hist!.blue[200]).toBe(2);
     expect(hist!.highlightClipped).toBe(false);
     expect(hist!.shadowClipped).toBe(false);
+  });
+
+  it('isolates non-destructive super_res from default sync/auto blend and resolves true-RAW edit preview consistently', () => {
+    expect(DEFAULT_SYNC_SECTIONS).not.toContain('super_res');
+
+    const base = normalizeRecipe({ super_res: { scale: 2 } });
+    expect(isIdentityRecipe(base)).toBe(false);
+    expect(hasNonCropEdits(base)).toBe(true);
+
+    // Invalid scale normalizes to 1
+    expect(normalizeRecipe({ super_res: { scale: 3 as unknown as 1 } }).super_res.scale).toBe(1);
+
+    // Auto-edit blend always preserves base.super_res
+    const autoTarget = normalizeRecipe({
+      tone: { exposure: 0.6, contrast: 12, highlights: 0, shadows: 0, whites: 0, blacks: 0 },
+      super_res: { scale: 1 },
+    });
+    expect(blendRecipes(base, autoTarget, 1).super_res.scale).toBe(2);
+
+    // Diff description reports super-res changes accurately
+    const diff = describeRecipeDiff(defaultRecipe(), base);
+    expect(diff.key).toBe('super_res');
+    expect(diff.label).toBe('超分辨率 2×');
+
+    // True-RAW WYSIWYG edit rule: NEF/ARW/DNG automatically use RAW in Edit mode, CR3 and fallback stay embedded
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef' },
+        { editActive: true, cropMode: false, preferRaw: false },
+      ),
+    ).toBe(true);
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'cr3' },
+        { editActive: true, cropMode: false, preferRaw: false },
+      ),
+    ).toBe(false);
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef' },
+        { editActive: true, cropMode: false, preferRaw: false, rawFallback: true },
+      ),
+    ).toBe(false);
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef' },
+        { editActive: false, cropMode: false, preferRaw: false },
+      ),
+    ).toBe(false);
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef' },
+        { editActive: false, cropMode: false, preferRaw: true },
+      ),
+    ).toBe(true);
+
+    // imageRequestKey embeds superResScale only for uncropped edit base
+    const k1 = imageRequestKey({ id: 'a1' }, true, true, 1);
+    const k2 = imageRequestKey({ id: 'a1' }, true, true, 2);
+    const kCropped = imageRequestKey({ id: 'a1' }, false, false, 2);
+    expect(k1).not.toBe(k2);
+    expect(k2).toContain('"sr":2');
+    expect(kCropped).not.toContain('"sr"');
   });
 });

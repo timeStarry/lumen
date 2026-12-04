@@ -46,6 +46,46 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_super_res_scale() -> u8 {
+    1
+}
+
+fn is_one_u8(v: &u8) -> bool {
+    *v == 1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuperResEdit {
+    #[serde(default = "default_super_res_scale", skip_serializing_if = "is_one_u8")]
+    pub scale: u8,
+}
+
+impl Default for SuperResEdit {
+    fn default() -> Self {
+        Self { scale: 1 }
+    }
+}
+
+impl SuperResEdit {
+    pub fn is_identity(&self) -> bool {
+        self.scale == 1
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.scale, 1 | 2 | 4),
+            "E_INVALID: super_res.scale must be 1, 2 or 4"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if !matches!(self.scale, 1 | 2 | 4) {
+            self.scale = 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GeometryEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -636,6 +676,8 @@ pub struct EditRecipe {
     pub color: ColorEdit,
     #[serde(default, skip_serializing_if = "DetailEdit::is_identity")]
     pub detail: DetailEdit,
+    #[serde(default, skip_serializing_if = "SuperResEdit::is_identity")]
+    pub super_res: SuperResEdit,
 }
 
 impl Default for EditRecipe {
@@ -649,6 +691,7 @@ impl Default for EditRecipe {
             curve: CurveEdit::default(),
             color: ColorEdit::default(),
             detail: DetailEdit::default(),
+            super_res: SuperResEdit::default(),
         }
     }
 }
@@ -672,9 +715,10 @@ impl EditRecipe {
             && self.curve.is_identity()
             && self.color.is_identity()
             && self.detail.is_identity()
+            && self.super_res.is_identity()
     }
 
-    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, curve, color, detail) is active.
+    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, curve, color, detail, super_res) is active.
     pub fn has_non_crop_edits(&self) -> bool {
         self.geometry.has_non_crop_transform()
             || !self.optics.is_identity()
@@ -683,6 +727,7 @@ impl EditRecipe {
             || !self.curve.is_identity()
             || !self.color.is_identity()
             || !self.detail.is_identity()
+            || !self.super_res.is_identity()
     }
 
     pub fn has_pixel_edits(&self) -> bool {
@@ -692,6 +737,7 @@ impl EditRecipe {
             || !self.curve.is_identity()
             || !self.color.is_identity()
             || !self.detail.is_identity()
+            || !self.super_res.is_identity()
     }
 
     pub fn canonicalize(&mut self) {
@@ -703,6 +749,7 @@ impl EditRecipe {
         self.curve.canonicalize();
         self.color.canonicalize();
         self.detail.canonicalize();
+        self.super_res.canonicalize();
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -718,6 +765,7 @@ impl EditRecipe {
         self.curve.validate()?;
         self.color.validate()?;
         self.detail.validate()?;
+        self.super_res.validate()?;
         Ok(())
     }
 
@@ -756,6 +804,7 @@ impl EditRecipe {
                 "curve" => self.curve = source.curve.clone(),
                 "color" => self.color = source.color.clone(),
                 "detail" => self.detail = source.detail.clone(),
+                "super_res" => self.super_res = source.super_res.clone(),
                 other => bail!("E_INVALID: Unknown edit section {other}"),
             }
         }
@@ -1007,5 +1056,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn super_res_edit_is_sparse_backward_compatible_and_section_isolated() {
+        // Legacy JSON without `super_res` must deserialize cleanly with scale = 1
+        let legacy: EditRecipe =
+            serde_json::from_str(r#"{"version":1,"tone":{"exposure":0.5}}"#).unwrap();
+        assert_eq!(legacy.super_res.scale, 1);
+        assert!(legacy.super_res.is_identity());
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("super_res"));
+
+        // scale = 2 marks recipe non-identity and pixel-edited
+        let mut sr = EditRecipe::default();
+        sr.super_res.scale = 2;
+        assert!(!sr.is_identity());
+        assert!(sr.has_non_crop_edits());
+        assert!(sr.has_pixel_edits());
+        sr.validate().unwrap();
+        assert!(serde_json::to_string(&sr)
+            .unwrap()
+            .contains(r#""super_res":{"scale":2}"#));
+
+        // Invalid scale fails validation
+        let mut bad = EditRecipe::default();
+        bad.super_res.scale = 3;
+        assert!(bad.validate().is_err());
+
+        // Applying tone/color does NOT overwrite target's super_res; applying super_res works explicitly
+        let mut target = EditRecipe::default();
+        target
+            .apply_sections(&sr, &["tone".into(), "color".into()])
+            .unwrap();
+        assert_eq!(target.super_res.scale, 1);
+        target.apply_sections(&sr, &["super_res".into()]).unwrap();
+        assert_eq!(target.super_res.scale, 2);
+        target.reset_sections(&["super_res".into()]).unwrap();
+        assert_eq!(target.super_res.scale, 1);
     }
 }

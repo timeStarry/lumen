@@ -152,7 +152,7 @@ export default function EditLeftRail(props: {
   const canCopy = createMemo(() => !isIdentityRecipe(props.recipe));
 
   function copyCurrentRecipe() {
-    const active = activeRecipeSections(props.recipe);
+    const active = activeRecipeSections(props.recipe).filter((s) => s !== 'super_res');
     const sections = active.length ? active : [...DEFAULT_SYNC_SECTIONS];
     const payload: RecipeClipboardPayload = {
       recipe: props.recipe,

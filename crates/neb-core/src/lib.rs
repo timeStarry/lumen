@@ -53,10 +53,11 @@ pub use icc::KnownGamut;
 pub use imaging::{
     analyze_image_file, analyze_optical_file, analyze_optical_jpeg, apply_edit_to_preview_jpeg,
     downsample_preview, encode_srgb_jpeg, export_original_file, export_original_from_reader,
-    export_with_edit, fallback_video_slate, histogram_from_jpeg, preview_with_edit, remote_preview,
-    remote_preview_bundle, render_ai_proxy, render_ai_proxy_from_jpeg,
-    render_contact_sheet_from_jpegs, render_edited_rgb_from_jpeg, stream_preview_from_bytes,
-    AiProxyRender, ExportColorSpace, ExportOptions,
+    export_with_edit, fallback_video_slate, histogram_from_jpeg, prepare_super_res_base_for_path,
+    preview_super_res_base_cached, preview_with_edit, remote_preview, remote_preview_bundle,
+    render_ai_proxy, render_ai_proxy_from_jpeg, render_contact_sheet_from_jpegs,
+    render_edited_rgb_from_jpeg, stream_preview_from_bytes, AiProxyRender, ExportColorSpace,
+    ExportOptions, PreparedSuperResBase,
 };
 pub use ingest_records::{Card, CardIdentity, ImportBatch, ImportPreset};
 pub use model::{

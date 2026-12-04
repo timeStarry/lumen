@@ -8,6 +8,7 @@ export interface SegmentedOption<T extends string> {
   icon?: IconName;
   shortcut?: string;
   disabled?: boolean;
+  title?: string;
   /** Runs on click or Enter but is never selected; arrow keys skip it. */
   action?: boolean;
 }
@@ -70,6 +71,7 @@ export default function Segmented<T extends string>(props: {
                 selected() || (props.value === undefined && option === props.options[0]) ? 0 : -1
               }
               disabled={option.disabled}
+              title={option.title}
               data-tooltip={props.compact ? option.label : undefined}
               onClick={() => props.onChange(option.value)}
             >

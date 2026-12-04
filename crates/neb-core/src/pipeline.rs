@@ -220,6 +220,13 @@ pub(crate) fn apply_edit_recipe(
     apply_edit_recipe_with_ai(src, recipe, source_gamut, target_gamut, None)
 }
 
+/// Optional precomputed 1× AI denoise pair `(orig_1x, clean_1x)` used when the
+/// pipeline input `src` is a 2×/4× super-resolved base image.
+pub struct PrecomputedAiDenoise<'a> {
+    pub orig_1x: &'a RgbImage,
+    pub clean_1x: &'a RgbImage,
+}
+
 /// Applies the complete `EditRecipe` in `f32` linear light with optional local ONNX AI Deep Denoise
 /// (`nafnet-denoise`) when `recipe.detail.denoise_mode == "ai"` and the pack/runtime are ready.
 pub fn apply_edit_recipe_with_ai(
@@ -228,6 +235,18 @@ pub fn apply_edit_recipe_with_ai(
     source_gamut: KnownGamut,
     target_gamut: KnownGamut,
     ai_denoise: Option<&crate::denoise_ai::AiDenoiseContext<'_>>,
+) -> RgbImage {
+    apply_edit_recipe_full(src, recipe, source_gamut, target_gamut, ai_denoise, None)
+}
+
+/// Full entry point supporting both direct 1× AI denoise and upscaled 1× residual AI denoise.
+pub fn apply_edit_recipe_full(
+    src: &RgbImage,
+    recipe: &EditRecipe,
+    source_gamut: KnownGamut,
+    target_gamut: KnownGamut,
+    ai_denoise: Option<&crate::denoise_ai::AiDenoiseContext<'_>>,
+    pre_ai_denoise: Option<&PrecomputedAiDenoise<'_>>,
 ) -> RgbImage {
     if recipe.is_identity() && source_gamut == target_gamut {
         return src.clone();
@@ -261,7 +280,22 @@ pub fn apply_edit_recipe_with_ai(
     let detail_preserve = (recipe.detail.detail / 100.0) as f32;
     let mut applied_ai_denoise = false;
     if (chroma_nr > 1e-4 || luma_nr > 1e-4) && recipe.detail.denoise_mode == "ai" {
-        if let Some(ctx) = ai_denoise {
+        if let Some(pre) = pre_ai_denoise {
+            crate::denoise_ai::blend_ai_denoise_upscaled_with_eotf(
+                &mut buf,
+                src_w,
+                src_h,
+                pre.orig_1x.as_raw(),
+                pre.clean_1x.as_raw(),
+                pre.orig_1x.width() as usize,
+                pre.orig_1x.height() as usize,
+                &eotf,
+                chroma_nr,
+                luma_nr,
+                detail_preserve,
+            );
+            applied_ai_denoise = true;
+        } else if let Some(ctx) = ai_denoise {
             if let Some(outcome) =
                 crate::denoise_ai::resolve_ai_denoised_base(src, source_gamut, ctx)
             {

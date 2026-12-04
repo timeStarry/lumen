@@ -50,6 +50,8 @@ const FRAG_SRC = `#version 300 es
 precision highp float;
 
 uniform sampler2D uTex;
+uniform sampler2D uBeforeTex;
+uniform int uHasBeforeTex;
 uniform vec2 uTexSize;
 uniform vec4 uCrop;        // x, y, w, h
 uniform float uAngleRad;
@@ -193,7 +195,7 @@ void main() {
   bool inFirstSide = (uSplitX >= 0.0) && (splitCoord < uSplitX);
   bool isBefore = (uShowOriginal == 1) || (uSplitX >= 0.0 && (uSplitSwap == 1 ? !inFirstSide : inFirstSide));
   if (isBefore) {
-    vec3 orig = texture(uTex, suv).rgb;
+    vec3 orig = (uHasBeforeTex == 1) ? texture(uBeforeTex, suv).rgb : texture(uTex, suv).rgb;
     if (uShowOriginal == 0 && uSplitX >= 0.0 && abs(splitCoord - uSplitX) < 0.0015) {
       fragColor = vec4(1.0, 1.0, 1.0, 0.9);
       return;
@@ -238,9 +240,11 @@ void main() {
   // White balance + exposure
   c *= uWbGain * pow(2.0, uExposure);
 
-  // Highlights / Shadows using wide 5-tap perceptual mask
+  // Highlights / Shadows using resolution-independent normalized 5-tap perceptual mask
+  // so upgrading p2560 -> full or 2x/4x super-res produces zero tonal shift.
   if (abs(uHighlights) > 0.001 || abs(uShadows) > 0.001) {
-    vec2 wide = texel * 12.0;
+    float longEdge = max(uTexSize.x, uTexSize.y);
+    vec2 wide = (longEdge * 0.0047) * texel;
     float m0 = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
     float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
     float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
@@ -443,6 +447,8 @@ export class EditWebglEngine {
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
+  private beforeTexture: WebGLTexture | null = null;
+  private beforeImage: HTMLImageElement | null = null;
   private curveTexture: WebGLTexture | null = null;
   private histFbo: WebGLFramebuffer | null = null;
   private histTex: WebGLTexture | null = null;
@@ -475,6 +481,7 @@ export class EditWebglEngine {
     this.onContextLostHandler = (e: Event) => {
       e.preventDefault();
       this.texture = null;
+      this.beforeTexture = null;
       this.curveTexture = null;
       this.histFbo = null;
       this.histTex = null;
@@ -488,7 +495,11 @@ export class EditWebglEngine {
     this.onContextRestoredHandler = () => {
       this.initWebgl();
       if (this.sourceImage) {
-        this.uploadSourceTexture(this.sourceImage);
+        this.uploadSourceTexture(this.sourceImage, false);
+      }
+      if (this.beforeImage && this.gl && !this.gl.isContextLost()) {
+        const uploaded = this.createUploadedTexture(this.gl, this.beforeImage);
+        if (uploaded) this.beforeTexture = uploaded.tex;
       }
       if (this.lastRenderArgs) {
         this.render(
@@ -530,7 +541,7 @@ export class EditWebglEngine {
       this.program = prog;
       this.vao = gl.createVertexArray();
       const names = [
-        'uTex', 'uTexSize', 'uCrop', 'uAngleRad', 'uRotate90', 'uFlip',
+        'uTex', 'uBeforeTex', 'uHasBeforeTex', 'uTexSize', 'uCrop', 'uAngleRad', 'uRotate90', 'uFlip',
         'uCropPreview', 'uShowOriginal', 'uSplitX', 'uSplitAxis', 'uSplitSwap', 'uClipping', 'uThreshold',
         'uDistortion', 'uVignetting', 'uTca', 'uWbGain', 'uExposure',
         'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks',
@@ -549,6 +560,12 @@ export class EditWebglEngine {
     return this.gl !== null && this.program !== null;
   }
 
+  public getMaxTextureSize(): number {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return 8192;
+    return Math.min(Math.max(1024, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 8192), 16384);
+  }
+
   public setImage(image: HTMLImageElement): void {
     this.sourceImage = image;
     this.texWidth = Math.max(1, image.naturalWidth || image.width || 1);
@@ -561,20 +578,52 @@ export class EditWebglEngine {
     this.sampleCanvas.height = Math.max(1, Math.round(this.texHeight * scale));
     this.sampleCtx?.drawImage(image, 0, 0, this.sampleCanvas.width, this.sampleCanvas.height);
 
-    this.uploadSourceTexture(image);
+    this.uploadSourceTexture(image, false);
   }
 
-  private uploadSourceTexture(image: HTMLImageElement): void {
+  /**
+   * Seamlessly hot-swaps a higher-resolution source texture (`p2560` -> `full` or super-res)
+   * without touching `sampleCanvas`, clearing the screen, or resetting zoom/histogram.
+   */
+  public upgradeSourceImage(image: HTMLImageElement): void {
+    this.sourceImage = image;
+    this.uploadSourceTexture(image, true);
+  }
+
+  /**
+   * Optional 1× original comparison texture used when super-resolution is active so holding `\`
+   * or dragging the `Y` split divider compares 1× original vs 2×/4× super-resolved pixels.
+   */
+  public setBeforeImage(image: HTMLImageElement | null): void {
+    if (this.beforeImage === image) return;
+    this.beforeImage = image;
     const gl = this.gl;
     if (!gl || gl.isContextLost()) return;
-    if (!this.texture) {
-      this.texture = gl.createTexture();
+    if (!image) {
+      if (this.beforeTexture) {
+        gl.deleteTexture(this.beforeTexture);
+        this.beforeTexture = null;
+      }
+      return;
     }
+    const nextTex = this.createUploadedTexture(gl, image);
+    if (!nextTex) return;
+    const oldTex = this.beforeTexture;
+    this.beforeTexture = nextTex.tex;
+    if (oldTex) gl.deleteTexture(oldTex);
+  }
+
+  private createUploadedTexture(
+    gl: WebGL2RenderingContext,
+    image: HTMLImageElement,
+  ): { tex: WebGLTexture; width: number; height: number } | null {
+    const tex = gl.createTexture();
+    if (!tex) return null;
     const srcW = Math.max(1, image.naturalWidth || image.width || 1);
     const srcH = Math.max(1, image.naturalHeight || image.height || 1);
-    this.texWidth = srcW;
-    this.texHeight = srcH;
-    const maxTex = Math.max(1024, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 8192);
+    let width = srcW;
+    let height = srcH;
+    const maxTex = this.getMaxTextureSize();
     let source: TexImageSource = image;
     if (srcW > maxTex || srcH > maxTex) {
       const s = maxTex / Math.max(srcW, srcH);
@@ -587,17 +636,42 @@ export class EditWebglEngine {
       if (ctx) {
         ctx.drawImage(image, 0, 0, dw, dh);
         source = off;
-        this.texWidth = dw;
-        this.texHeight = dh;
+        width = dw;
+        height = dh;
       }
     }
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    // Drain any pre-existing GL error before checking our upload.
+    while (gl.getError() !== gl.NO_ERROR) {
+      /* drain */
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.generateMipmap(gl.TEXTURE_2D);
+    if (gl.getError() !== gl.NO_ERROR) {
+      gl.deleteTexture(tex);
+      return null;
+    }
+    return { tex, width, height };
+  }
+
+  private uploadSourceTexture(image: HTMLImageElement, redrawImmediately: boolean): void {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    const uploaded = this.createUploadedTexture(gl, image);
+    if (!uploaded) return;
+    const oldTex = this.texture;
+    this.texture = uploaded.tex;
+    this.texWidth = uploaded.width;
+    this.texHeight = uploaded.height;
+    if (redrawImmediately && this.lastRenderArgs && this.program) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.drawWebgl(this.lastRenderArgs.params, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    }
+    if (oldTex) gl.deleteTexture(oldTex);
   }
 
   /** Maps displayed normalized coordinates through geometry/optics inverse transform into source UV. */
@@ -752,8 +826,16 @@ export class EditWebglEngine {
     gl.bindVertexArray(this.vao);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-
     gl.uniform1i(this.uniforms.uTex, 0);
+
+    if (this.beforeTexture) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.beforeTexture);
+      gl.uniform1i(this.uniforms.uBeforeTex, 2);
+      gl.uniform1i(this.uniforms.uHasBeforeTex, 1);
+    } else {
+      gl.uniform1i(this.uniforms.uHasBeforeTex, 0);
+    }
     gl.uniform2f(this.uniforms.uTexSize, this.texWidth, this.texHeight);
     gl.uniform4f(this.uniforms.uCrop, crop.x, crop.y, crop.width, crop.height);
     gl.uniform1f(this.uniforms.uAngleRad, (r.geometry.angle * Math.PI) / 180);
@@ -982,6 +1064,7 @@ export class EditWebglEngine {
     const gl = this.gl;
     if (gl && !gl.isContextLost()) {
       if (this.texture) gl.deleteTexture(this.texture);
+      if (this.beforeTexture) gl.deleteTexture(this.beforeTexture);
       if (this.curveTexture) gl.deleteTexture(this.curveTexture);
       if (this.histFbo) gl.deleteFramebuffer(this.histFbo);
       if (this.histTex) gl.deleteTexture(this.histTex);
@@ -989,6 +1072,8 @@ export class EditWebglEngine {
       if (this.program) gl.deleteProgram(this.program);
     }
     this.texture = null;
+    this.beforeTexture = null;
+    this.beforeImage = null;
     this.curveTexture = null;
     this.histFbo = null;
     this.histTex = null;

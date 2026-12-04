@@ -757,6 +757,40 @@ impl Service {
         prefer_raw: bool,
         if_none_match: Option<&str>,
     ) -> Result<PreviewProtocolResponse, CommandError> {
+        self.preview_response_with_options(id, tier, uncropped, prefer_raw, 1, None, if_none_match)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_response_with_options(
+        &self,
+        id: &str,
+        tier: PreviewTier,
+        uncropped: bool,
+        prefer_raw: bool,
+        super_res_scale: u8,
+        max_edge: Option<u32>,
+        if_none_match: Option<&str>,
+    ) -> Result<PreviewProtocolResponse, CommandError> {
+        if uncropped && super_res_scale > 1 {
+            let (key, etag) = (|| -> Result<(String, String)> {
+                let asset = self.core.asset(id)?;
+                let key = self.super_res_base_preview_key(&asset, tier, super_res_scale, max_edge)?;
+                let etag = Self::etag_for_key(&key);
+                Ok((key, etag))
+            })()
+            .map_err(CommandError::from)?;
+            if etag_header_matches(if_none_match, &etag) {
+                return Ok(PreviewProtocolResponse::NotModified { etag });
+            }
+            if let Some(image) = self.previews.get(&key) {
+                return Ok(PreviewProtocolResponse::Image { etag, image });
+            }
+            let image = self.preview_entry(id, || {
+                let asset = self.preview_asset(id)?;
+                self.render_super_res_base_preview(&asset, tier, super_res_scale, max_edge)
+            })?;
+            return Ok(PreviewProtocolResponse::Image { etag, image });
+        }
         let (key, etag) = (|| -> Result<(String, String)> {
             let asset = self.core.asset(id)?;
             let key = self.preview_key_with_mode(&asset, tier, uncropped, prefer_raw)?;
@@ -2517,6 +2551,56 @@ fn parse_super_res_options(params: &Value) -> Result<neb_core::SuperResOptions> 
 }
 
 impl Service {
+    /// Prepares (or probes) the non-destructive managed-cache Super-Resolution base image
+    /// for an asset without mutating the source photo or writing anything into the photo folder.
+    pub fn prepare_super_res_base_with_progress(
+        &self,
+        asset_id: &str,
+        scale: u8,
+        check_only: bool,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl FnMut(neb_core::SuperResProgress),
+    ) -> std::result::Result<Value, CommandError> {
+        let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
+        let _library_guard =
+            process_library_lock(&self.data_dir, &asset.library_id, false)
+                .map_err(CommandError::from)?;
+        (|| -> Result<Value> {
+            ensure!(
+                matches!(scale, 2 | 4),
+                "E_INVALID: 超分辨率倍率仅支持 2 或 4"
+            );
+            ensure!(
+                asset.kind != "video",
+                "E_INVALID: 视频文件暂不支持超分辨率放大"
+            );
+            ensure!(
+                asset.availability != "missing",
+                "E_OFFLINE: 原片当前不可用或已离线，无法执行超分辨率放大"
+            );
+            ensure!(
+                asset.source_key.is_none(),
+                "E_UNSUPPORTED: 远端图库照片暂不支持原地超分辨率，请先下载至本地图库"
+            );
+            let source_path = self.core.local_original_path(&asset.id)?;
+            ensure!(
+                source_path.is_file(),
+                "E_OFFLINE: 原片文件不存在或未就绪：{}",
+                source_path.display()
+            );
+            let prepared = neb_core::prepare_super_res_base_for_path(
+                &source_path,
+                scale,
+                check_only,
+                &self.ai_packs,
+                cancel,
+                on_progress,
+            )?;
+            Ok(serde_json::to_value(prepared)?)
+        })()
+        .map_err(CommandError::from)
+    }
+
     /// Runs tiled AI Super-Resolution with progress reporting and cancellation, acquiring only a
     /// shared per-library lock so gallery browsing & viewing stay responsive during inference.
     pub fn super_res_with_progress(
