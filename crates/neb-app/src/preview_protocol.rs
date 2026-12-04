@@ -8,7 +8,11 @@ use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::Manager;
 
 const MAX_ID_LEN: usize = 64;
-const APP_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+const APP_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PreviewRequest {
@@ -16,6 +20,8 @@ pub struct PreviewRequest {
     pub tier: PreviewTier,
     pub uncropped: bool,
     pub prefer_raw: bool,
+    pub super_res_scale: u8,
+    pub max_edge: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,7 +67,7 @@ fn parse_route(path: &str) -> Result<ProtocolRoute, &'static str> {
     parse_request(path).map(ProtocolRoute::Preview)
 }
 
-/// Accepts `<id>/<tier>/<crop>/<rev>` (or `<id>/<tier>/<crop>/<rev>/raw`), either
+/// Accepts `<id>/<tier>/<crop>/<rev>[/raw][/sr2|/sr4][/max<px>]`, either
 /// raw or percent-encoded as one segment (`convertFileSrc` encodes `/` as `%2F`).
 pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
     let decoded = percent_decode_str(path)
@@ -71,11 +77,36 @@ pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
         .strip_prefix('/')
         .ok_or("Preview path must start with /")?;
     let parts: Vec<&str> = rest.split('/').collect();
-    let (id, tier, crop, rev, prefer_raw) = match parts.as_slice() {
-        [id, tier, crop, rev] => (*id, *tier, *crop, *rev, false),
-        [id, tier, crop, rev, "raw"] => (*id, *tier, *crop, *rev, true),
-        _ => return Err("Preview path must be <id>/<tier>/<crop>/<rev>[/raw]"),
-    };
+    if parts.len() < 4 || parts.len() > 7 {
+        return Err("Preview path must be <id>/<tier>/<crop>/<rev>[/raw][/sr2|/sr4][/max<px>]");
+    }
+    let (id, tier, crop, rev) = (parts[0], parts[1], parts[2], parts[3]);
+    let mut prefer_raw = false;
+    let mut super_res_scale: u8 = 1;
+    let mut max_edge: Option<u32> = None;
+    for extra in &parts[4..] {
+        if *extra == "raw" && !prefer_raw {
+            prefer_raw = true;
+        } else if *extra == "sr2" && super_res_scale == 1 {
+            super_res_scale = 2;
+        } else if *extra == "sr4" && super_res_scale == 1 {
+            super_res_scale = 4;
+        } else if let Some(digits) = extra.strip_prefix("max") {
+            if max_edge.is_some()
+                || digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("Invalid max_edge segment");
+            }
+            let px: u32 = digits.parse().map_err(|_| "Invalid max_edge value")?;
+            if !(256..=16_384).contains(&px) {
+                return Err("max_edge must be between 256 and 16384");
+            }
+            max_edge = Some(px);
+        } else {
+            return Err("Unknown preview path modifier");
+        }
+    }
     if !valid_asset_id(id) {
         return Err("Invalid asset id");
     }
@@ -88,11 +119,19 @@ pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
     if !valid_revision(rev) {
         return Err("Revision must be digits");
     }
+    if (super_res_scale > 1 || max_edge.is_some()) && !uncropped {
+        return Err("Super-resolution preview modifiers require uncropped base");
+    }
+    if max_edge.is_some() && super_res_scale == 1 {
+        return Err("max_edge modifier requires super-resolution scale");
+    }
     Ok(PreviewRequest {
         id: id.to_owned(),
         tier,
         uncropped,
         prefer_raw,
+        super_res_scale,
+        max_edge,
     })
 }
 
@@ -128,7 +167,7 @@ pub fn parse_range_header(raw: Option<&str>) -> Result<Option<ByteRangeSpec>, &'
 pub fn status_for(code: &str) -> StatusCode {
     match code {
         "E_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "E_DOWNLOAD_REQUIRED" => StatusCode::CONFLICT,
+        "E_DOWNLOAD_REQUIRED" | "E_CACHE_MISS" => StatusCode::CONFLICT,
         "E_UNSUPPORTED_CODEC" => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         "E_RANGE_UNSATISFIABLE" => StatusCode::RANGE_NOT_SATISFIABLE,
         "E_CACHE_BUSY" | "E_WORKER" | "E_OFFLINE" => StatusCode::SERVICE_UNAVAILABLE,
@@ -158,11 +197,13 @@ pub fn respond(
     if_none_match: Option<&str>,
     service: &Service,
 ) -> Response<Vec<u8>> {
-    match service.preview_response_with_mode(
+    match service.preview_response_with_options(
         &request.id,
         request.tier,
         request.uncropped,
         request.prefer_raw,
+        request.super_res_scale,
+        request.max_edge,
         if_none_match,
     ) {
         Ok(neb_service::PreviewProtocolResponse::NotModified { etag }) => Response::builder()
@@ -313,11 +354,20 @@ fn handle(request: &Request<Vec<u8>>, service: Option<&Service>) -> Response<Vec
             "Service is still starting",
         ),
         Ok(ProtocolRoute::Preview(preview)) => {
-            let if_none_match = request
-                .headers()
-                .get(header::IF_NONE_MATCH)
-                .and_then(|value| value.to_str().ok());
-            respond(&preview, if_none_match, service.expect("checked above"))
+            if *request.method() == Method::OPTIONS {
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "If-None-Match")
+                    .body(Vec::new())
+                    .expect("static preflight headers are valid")
+            } else {
+                let if_none_match = request
+                    .headers()
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|value| value.to_str().ok());
+                respond(&preview, if_none_match, service.expect("checked above"))
+            }
         }
         Ok(ProtocolRoute::Media(media)) => {
             let range = request
@@ -332,14 +382,17 @@ fn handle(request: &Request<Vec<u8>>, service: Option<&Service>) -> Response<Vec
             )
         }
     };
+    response
+        .headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     let origin = request
         .headers()
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
     if let Some(origin) = allowed_origin(origin).and_then(|o| o.parse().ok()) {
-        let headers = response.headers_mut();
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
 }
@@ -395,6 +448,8 @@ mod tests {
             tier: PreviewTier::T512,
             uncropped: false,
             prefer_raw: false,
+            super_res_scale: 1,
+            max_edge: None,
         };
         assert_eq!(parse_request("/0f8c-ab/t512/0/17"), Ok(expected));
         let expected = PreviewRequest {
@@ -402,6 +457,8 @@ mod tests {
             tier: PreviewTier::T512,
             uncropped: false,
             prefer_raw: false,
+            super_res_scale: 1,
+            max_edge: None,
         };
         assert_eq!(parse_request("/0f8c-ab%2Ft512%2F0%2F17"), Ok(expected));
         assert_eq!(
@@ -411,6 +468,8 @@ mod tests {
                 tier: PreviewTier::P2560,
                 uncropped: true,
                 prefer_raw: false,
+                super_res_scale: 1,
+                max_edge: None,
             })
         );
         assert_eq!(
@@ -420,6 +479,19 @@ mod tests {
                 tier: PreviewTier::Full,
                 uncropped: false,
                 prefer_raw: true,
+                super_res_scale: 1,
+                max_edge: None,
+            })
+        );
+        assert_eq!(
+            parse_request("/x/full/1/2/raw/sr2/max8192"),
+            Ok(PreviewRequest {
+                id: "x".into(),
+                tier: PreviewTier::Full,
+                uncropped: true,
+                prefer_raw: true,
+                super_res_scale: 2,
+                max_edge: Some(8192),
             })
         );
     }
@@ -434,6 +506,8 @@ mod tests {
             "/a/t512/2/1",
             "/a/t512/0",
             "/a/t512/0/1/extra",
+            "/a/p2560/0/1/sr2",
+            "/a/p2560/1/1/max4096",
             "/a b/t512/0/1",
             "/a%20b/t512/0/1",
             "/a/t512/0/x",
@@ -452,6 +526,7 @@ mod tests {
         for (code, status) in [
             ("E_NOT_FOUND", 404),
             ("E_DOWNLOAD_REQUIRED", 409),
+            ("E_CACHE_MISS", 409),
             ("E_UNSUPPORTED_CODEC", 415),
             ("E_CACHE_BUSY", 503),
             ("E_WORKER", 503),
@@ -486,6 +561,8 @@ mod tests {
             tier: PreviewTier::T512,
             uncropped: false,
             prefer_raw: false,
+            super_res_scale: 1,
+            max_edge: None,
         };
 
         let ok = respond(&request, None, &service);
@@ -512,10 +589,26 @@ mod tests {
             tier: PreviewTier::T512,
             uncropped: false,
             prefer_raw: false,
+            super_res_scale: 1,
+            max_edge: None,
         };
         let missing = respond(&missing, None, &service);
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(missing.headers()[header::CONTENT_TYPE], "application/json");
+
+        // Uncached super-resolution base must fail fast with HTTP 409 + E_CACHE_MISS
+        let cold_sr = PreviewRequest {
+            id: asset["id"].as_str().unwrap().into(),
+            tier: PreviewTier::P2560,
+            uncropped: true,
+            prefer_raw: false,
+            super_res_scale: 2,
+            max_edge: None,
+        };
+        let sr_resp = respond(&cold_sr, None, &service);
+        assert_eq!(sr_resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(sr_resp.body()).unwrap();
+        assert_eq!(body["code"].as_str(), Some("E_CACHE_MISS"));
         assert_eq!(error_code(&missing), "E_NOT_FOUND");
     }
 

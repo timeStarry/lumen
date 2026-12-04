@@ -15,6 +15,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
+  AI_OPEN_SETTINGS_EVENT,
   chooseDirectory,
   chooseExternalApp,
   chooseImage,
@@ -41,6 +42,12 @@ import LibrarySidebar, {
 import AppShell from './AppShell';
 import LibrariesOverview from './LibrariesOverview';
 import BatchDock from './BatchDock';
+import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
+import {
+  computeSuperResExportDims,
+  normalizeRecipe,
+  readRecipeClipboard,
+} from './edit/recipe';
 import TaskPill from './TaskPill';
 import { createTaskCenter } from './tasks';
 import { chunkIds, createSelection } from './selection';
@@ -169,7 +176,10 @@ import {
 
 type Dialog = 'library' | 'storage' | null;
 export default function ManagementApp() {
-  const [section, setSection] = createSignal<WorkspaceSection>('libraries');
+  const initialSection: WorkspaceSection = location.hash.startsWith('#settings-')
+    ? 'settings'
+    : 'libraries';
+  const [section, setSection] = createSignal<WorkspaceSection>(initialSection);
   const [navigationOpen, setNavigationOpen] = createSignal(false);
   const [compactNavigation, setCompactNavigation] = createSignal(false);
   const [libraries, setLibraries] = createSignal<Library[]>([]);
@@ -605,7 +615,40 @@ export default function ManagementApp() {
       dirtyLibraries.delete(id);
       if (!append && !preserveLoaded) clearPicked();
       else if (preserveLoaded && !selection.hasFullOrder()) {
-        selection.pruneTo(new Set(next.map((item) => item.id)));
+        // When paired RAW+JPG promotion switches a card's representative ID (e.g. after batch edit/reset),
+        // remap any selected variant ID to its new representative so BatchDock stays open and targets stay valid.
+        const validSet = new Set(next.map((item) => item.id));
+        const variantToRep = new Map<string, string>();
+        for (const item of next) {
+          if (Array.isArray(item.variants)) {
+            for (const v of item.variants) {
+              if (v.id !== item.id) variantToRep.set(v.id, item.id);
+            }
+          }
+        }
+        const curPicked = selection.picked();
+        if (curPicked.size && variantToRep.size) {
+          let remapped = false;
+          const nextPicked = new Set<string>();
+          for (const pid of curPicked) {
+            if (validSet.has(pid)) {
+              nextPicked.add(pid);
+            } else {
+              const rep = variantToRep.get(pid);
+              if (rep) {
+                nextPicked.add(rep);
+                remapped = true;
+              }
+            }
+          }
+          if (remapped) selection.setPicked(nextPicked);
+        }
+        const curSel = selectedId();
+        if (curSel && !validSet.has(curSel)) {
+          const rep = variantToRep.get(curSel);
+          if (rep) setSelectedId(rep);
+        }
+        selection.pruneTo(validSet);
       }
       if (!selection.hasFullOrder() && !next.some((item) => item.id === selectedId()))
         setSelectedId(next[0]?.id);
@@ -1006,7 +1049,12 @@ export default function ManagementApp() {
       setError(errorMessage(e));
     }
   }
-  async function exportWithRecipe(ids: string[], recipe: ExportRecipe, directory: string) {
+  async function exportWithRecipe(
+    ids: string[],
+    recipe: ExportRecipe,
+    directory: string,
+    createParentDir = false,
+  ) {
     if (!ids.length || tasks.isRunning('export')) return;
     setError('');
     setNotice('');
@@ -1014,7 +1062,7 @@ export default function ManagementApp() {
       const result = await tasks.run(
         {
           kind: 'export',
-          title: `导出 ${ids.length} 张 JPEG`,
+          title: `导出成片 ${ids.length} 张`,
           processed: 0,
           total: ids.length,
         },
@@ -1025,6 +1073,7 @@ export default function ManagementApp() {
             new Map(assets().map((item) => [item.id, item])),
             (done, count) => progress({ processed: done, total: count, detail: `${done} / ${count}` }),
             recipe,
+            createParentDir,
           ),
         (res) =>
           `已导出 ${res.exported} 张${res.failures.length ? `，${res.failures.length} 张失败` : ''}`,
@@ -1150,6 +1199,134 @@ export default function ManagementApp() {
       await loadAssets(false, true);
     }
   }
+  const [batchAutoBusy, setBatchAutoBusy] = createSignal(false);
+  function resolveBatchEditIds(selected: string[]): string[] {
+    const preferRaw = readEditSavePreferences().pairTarget === 'prefer_raw';
+    if (!preferRaw) return selected;
+    const byId = new Map(assets().map((item) => [item.id, item]));
+    return selected.map((assetId) => {
+      const item = byId.get(assetId);
+      if (item && item.kind !== 'raw' && Array.isArray(item.variants) && item.variants.length === 2) {
+        const rawVariant = item.variants.find((v) => v.kind === 'raw');
+        if (rawVariant) return rawVariant.id;
+      }
+      return assetId;
+    });
+  }
+  async function batchAutoEdits() {
+    const ids = resolveBatchEditIds([...selectedIds()]);
+    if (!ids.length || batchAutoBusy()) return;
+    setBatchAutoBusy(true);
+    try {
+      const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
+        'edit.batch_auto',
+        {
+          ids,
+          actions: ['all'],
+          style: 'natural',
+          strength: 80,
+          label: `批量一键优化（${ids.length} 张）`,
+          source: 'auto',
+        },
+      );
+      if (res.batch_id && res.updated > 0) {
+        const batchId = res.batch_id;
+        feedback.history.push({
+          label: `已为 ${res.updated} 张照片完成一键自动优化。`,
+          toast: true,
+          ids,
+          revert: async () => {
+            await execute('edit.batch_undo', { batch_id: batchId });
+            setNotice(`已撤销 ${res.updated} 张照片的批量一键优化。`);
+            await loadAssets(false, true);
+          },
+        });
+      }
+      await loadAssets(false, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBatchAutoBusy(false);
+    }
+  }
+  async function batchPasteEdits() {
+    const ids = resolveBatchEditIds([...selectedIds()]);
+    if (!ids.length) return;
+    const clip = readRecipeClipboard();
+    if (!clip) {
+      setError('剪贴板中暂无已复制的调色参数，请先在编辑面板点击“复制”。');
+      return;
+    }
+    const hadSuperRes =
+      clip.sections.includes('super_res') || (clip.recipe.super_res?.scale ?? 1) > 1;
+    const batchSections = clip.sections.filter((s) => s !== 'super_res');
+    if (!batchSections.length) {
+      setNotice('超分辨率放大不支持批量粘贴，剪贴板中无其他可同步的调色参数。');
+      return;
+    }
+    try {
+      const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
+        'edit.batch_apply',
+        {
+          ids,
+          recipe: clip.recipe,
+          sections: batchSections,
+          label: `批量粘贴调色（${ids.length} 张）`,
+          source: 'user',
+        },
+      );
+      if (res.batch_id && res.updated > 0) {
+        const batchId = res.batch_id;
+        const suffix = hadSuperRes ? '（已自动跳过超分辨率放大）' : '';
+        feedback.history.push({
+          label: `已将调色参数应用到 ${res.updated} 张照片${suffix}。`,
+          toast: true,
+          ids,
+          revert: async () => {
+            await execute('edit.batch_undo', { batch_id: batchId });
+            setNotice(`已撤销 ${res.updated} 张照片的批量调色。`);
+            await loadAssets(false, true);
+          },
+        });
+      }
+      await loadAssets(false, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function batchResetEdits() {
+    const ids = resolveBatchEditIds([...selectedIds()]);
+    if (!ids.length) return;
+    try {
+      const res = await execute<{ batch_id: string | null; updated: number; skipped: string[] }>(
+        'edit.batch_apply',
+        {
+          ids,
+          recipe: null,
+          label: `批量重置编辑（${ids.length} 张）`,
+          source: 'user',
+        },
+      );
+      if (res.batch_id && res.updated > 0) {
+        const batchId = res.batch_id;
+        feedback.history.push({
+          label: `已重置 ${res.updated} 张照片的编辑参数。`,
+          toast: true,
+          ids,
+          revert: async () => {
+            await execute('edit.batch_undo', { batch_id: batchId });
+            setNotice(`已恢复 ${res.updated} 张照片的编辑参数。`);
+            await loadAssets(false, true);
+          },
+        });
+      }
+      await loadAssets(false, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
   interface PregenerateProgressPayload {
     library_id: string;
     processed: number;
@@ -1653,13 +1830,15 @@ export default function ManagementApp() {
       assets().find((item) => item.id === asset.id) ||
       (detail()?.asset?.id === asset.id ? detail()?.asset || undefined : undefined);
     change ||= changedAssetFields(previous, asset) || (!previous ? 'refresh' : undefined);
-    if (change === 'crop' || change === 'refresh')
+    if (change === 'crop' || change === 'edit' || change === 'refresh')
       revisions.set(asset.id, asset.preview_revision || Date.now());
     asset = { ...asset, preview_revision: revisions.get(asset.id) };
     const reconcileList = needsCatalogReconcile(listOptions(), change, previous, asset);
     recentUpdates.set(asset.id, { sequence: ++updateSequence, asset });
     setAssets((items) =>
-      items.map((item) => (item.id === asset.id ? { ...asset, variants: item.variants } : item)),
+      items.map((item) =>
+        item.id === asset.id ? { ...asset, variants: asset.variants ?? item.variants } : item,
+      ),
     );
     if (asset.id === selectedId()) mutateDetail({ asset, error: '' });
     return reconcileList;
@@ -1952,8 +2131,12 @@ export default function ManagementApp() {
       case 'open-settings': {
         const tabMap = {
           general: 'settings-appearance',
-          cache: 'settings-cache',
+          appearance: 'settings-appearance',
+          browsing: 'settings-browsing',
           shortcuts: 'settings-shortcuts',
+          edit: 'settings-edit',
+          cache: 'settings-cache',
+          ai: 'settings-ai',
           about: 'settings-about',
         } as const;
         history.replaceState(null, '', `#${tabMap[command.section]}`);
@@ -2252,7 +2435,34 @@ export default function ManagementApp() {
       setExportDialogIds([...selectedIds()]);
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && libraryId()) {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key === ','
+    ) {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      event.preventDefault();
+      history.replaceState(null, '', '#settings-appearance');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      navigate('settings');
+      return;
+    }
+    if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      event.preventDefault();
+      history.replaceState(null, '', '#settings-shortcuts');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      navigate('settings');
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'f' &&
+      section() === 'libraries' &&
+      libraryId()
+    ) {
       event.preventDefault();
       searchInput?.focus();
       return;
@@ -2438,7 +2648,7 @@ export default function ManagementApp() {
           onSelect: () => void exportSelection(),
         },
         {
-          label: count > 1 ? `导出所选 ${count} 张为 JPEG…` : '导出 JPEG…',
+          label: count > 1 ? `导出所选 ${count} 张成片（JPEG）…` : '导出成片（JPEG）…',
           icon: 'export',
           shortcut: '⌘⇧E',
           disabled: tasks.isRunning('export') || (count === 1 && asset.kind === 'video'),
@@ -2737,6 +2947,7 @@ export default function ManagementApp() {
   );
   let stopLibraryWatch: (() => void) | undefined;
   let stopPregenerateWatch: (() => void) | undefined;
+  let stopOpenSettingsWatch: (() => void) | undefined;
   async function registerLibraryWatch() {
     if (!desktop) return;
     const stop = await listen<{ library_id: string }>('library-changed', (event) => {
@@ -2746,6 +2957,18 @@ export default function ManagementApp() {
     if (!stop) return;
     if (disposed) stop();
     else stopLibraryWatch = stop;
+
+    const stopSettings = await listen<{ hash?: string }>(AI_OPEN_SETTINGS_EVENT, (event) => {
+      const targetHash = event.payload?.hash || '#settings-ai';
+      closeOverlay();
+      history.replaceState(null, '', targetHash);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      navigate('settings');
+    }).catch(() => undefined);
+    if (stopSettings) {
+      if (disposed) stopSettings();
+      else stopOpenSettingsWatch = stopSettings;
+    }
   }
   async function registerPregenerateWatch() {
     if (!desktop) return;
@@ -2866,7 +3089,10 @@ export default function ManagementApp() {
     void registerAssetListener();
     onCleanup(() => {
       disposed = true;
-      unlisten?.();
+      void Promise.resolve()
+        .then(() => unlisten?.())
+        .catch(() => undefined);
+      stopOpenSettingsWatch?.();
       stopLibraryWatch?.();
       stopPregenerateWatch?.();
       if (activePregenerate?.fallbackTimer) clearTimeout(activePregenerate.fallbackTimer);
@@ -3685,6 +3911,10 @@ export default function ManagementApp() {
                     exportBusy={tasks.isRunning('export')}
                     trashBusy={!!busy()}
                     onMark={(mark) => void markSelection(mark)}
+                    autoBusy={batchAutoBusy()}
+                    onAutoEdits={() => void batchAutoEdits()}
+                    onPasteEdits={() => void batchPasteEdits()}
+                    onResetEdits={() => void batchResetEdits()}
                     onCollect={() => setCollectingIds([...selectedIds()])}
                     onRemoveFromCollection={
                       activeCollection()?.kind === 'manual'
@@ -3843,15 +4073,33 @@ export default function ManagementApp() {
         )}
       </Show>
       <Show when={exportDialogIds()}>
-        {(ids) => (
-          <ExportDialog
-            count={ids().length}
-            sample={assets().find((item) => item.id === ids()[0])}
-            busy={tasks.isRunning('export')}
-            onClose={() => setExportDialogIds(null)}
-            onConfirm={(recipe, dir) => void exportWithRecipe(ids(), recipe, dir)}
-          />
-        )}
+        {(ids) => {
+          const sample = assets().find((item) => item.id === ids()[0]);
+          const resolved = sample
+            ? resolveSaveDestination(sample, readEditSavePreferences(), desktop)
+            : { directory: '', createParentDir: false };
+          const sampleRecipe = sample ? normalizeRecipe(sample.edit, sample.crop) : undefined;
+          const srScale = ids().length === 1 && sampleRecipe ? sampleRecipe.super_res.scale : 1;
+          const srDims =
+            ids().length === 1 && sampleRecipe
+              ? computeSuperResExportDims(sample, sampleRecipe)
+              : undefined;
+          return (
+            <ExportDialog
+              count={ids().length}
+              sample={sample}
+              suggestedDirectory={resolved.directory || undefined}
+              createParentDir={resolved.createParentDir}
+              superResScale={srScale}
+              superResDims={srDims}
+              busy={tasks.isRunning('export')}
+              onClose={() => setExportDialogIds(null)}
+              onConfirm={(recipe, dir, createParentDir) =>
+                void exportWithRecipe(ids(), recipe, dir, createParentDir)
+              }
+            />
+          );
+        }}
       </Show>
       <Show when={overlay()}>
         {(context) => (
@@ -3865,6 +4113,12 @@ export default function ManagementApp() {
             onClose={closeOverlay}
             onCurrent={(id) => (viewerCurrent = id)}
             onAssetChanged={(asset) => void acceptAsset(asset)}
+            onOpenAiSettings={() => {
+              closeOverlay();
+              history.replaceState(null, '', '#settings-ai');
+              window.dispatchEvent(new HashChangeEvent('hashchange'));
+              navigate('settings');
+            }}
             onTrashed={() => {
               void loadAssets(false, true);
               void refreshFolders();

@@ -241,7 +241,7 @@ impl Service {
         Ok(())
     }
 
-    fn asset_value(&self, asset: &Asset) -> Result<Value> {
+    pub(super) fn asset_value(&self, asset: &Asset) -> Result<Value> {
         let mut value = serde_json::to_value(asset)?;
         if let Some(variants) = self.core.asset_variants(asset)? {
             value["variants"] = variants;
@@ -423,8 +423,17 @@ impl Service {
             .as_ref()
             .and_then(|s| s["size"].as_u64())
             .unwrap_or(asset.size);
+        let edit_suffix = if uncropped {
+            String::new()
+        } else {
+            asset
+                .effective_edit()
+                .filter(neb_core::EditRecipe::has_non_crop_edits)
+                .map(|e| format!(":e={}", e.stable_hash()))
+                .unwrap_or_default()
+        };
         Ok(format!(
-            "preview-v3:{}:{}:{}:{}:{}{kind_suffix}{mode_suffix}",
+            "preview-v3:{}:{}:{}:{}:{}{edit_suffix}{kind_suffix}{mode_suffix}",
             asset.id,
             fingerprint,
             size,
@@ -637,6 +646,60 @@ impl Service {
                 }
                 return Ok(cascaded);
             }
+            // Fast path for grid/filmstrip thumbnails after editing: reuse an already-cached
+            // uncropped p2560 base preview in memory/disk instead of re-reading and re-demosaicing
+            // the 25MB+ RAW file from disk/SMB on every slider auto-save.
+            if !uncropped && tier.is_grid() {
+                if let Some(recipe) = asset.effective_edit().filter(|r| {
+                    r.has_non_crop_edits()
+                        && r.super_res.scale == 1
+                        && r.detail.denoise_mode != "ai"
+                }) {
+                    if let Ok((_, uncropped_fp)) =
+                        self.core.preview_fingerprint_with_path(&asset.id, true)
+                    {
+                        let base_modes: &[bool] = if asset.kind == "raw" {
+                            &[true, false]
+                        } else {
+                            &[false]
+                        };
+                        'local_base: for &mode_raw in base_modes {
+                            let base_key = Self::format_local_preview_key(
+                                asset,
+                                &uncropped_fp,
+                                PreviewTier::P2560,
+                                mode_raw,
+                            );
+                            let base_hit = if memory_only {
+                                self.previews.get(&base_key)
+                            } else {
+                                self.stored_preview(&base_key, true)?
+                            };
+                            if let Some(base_img) = base_hit {
+                                if let Ok((jpeg, w, h)) = neb_core::apply_edit_to_preview_jpeg(
+                                    &base_img.jpeg,
+                                    &recipe,
+                                    PreviewTier::P2560.jpeg_quality(),
+                                ) {
+                                    let mut edited = (*base_img).clone();
+                                    edited.jpeg = jpeg;
+                                    edited.width = w;
+                                    edited.height = h;
+                                    if let Ok(down) = neb_core::downsample_preview(&edited, tier) {
+                                        let arc = Arc::new(down);
+                                        self.previews.put(key.clone(), Arc::clone(&arc));
+                                        if !memory_only {
+                                            self.persist_local_preview(key, &arc);
+                                        }
+                                        return Ok(arc);
+                                    }
+                                }
+                                break 'local_base;
+                            }
+                        }
+                    }
+                }
+            }
             let image = self.core.preview_image_for_resolved(
                 asset,
                 &resolved_path,
@@ -677,6 +740,65 @@ impl Service {
             return Ok(cascaded);
         }
 
+        // Fast path for remote edited previews: reuse any locally cached uncropped base preview
+        // (e.g. p2560 already fetched when opening/editing the photo) and apply the EditRecipe
+        // locally in ~5ms instead of re-downloading the photo from NAS/WebDAV/S3 on every edit.
+        if !uncropped && !prefer_raw {
+            if let Some(recipe) = asset.effective_edit().filter(|r| {
+                r.has_non_crop_edits() && r.super_res.scale == 1 && r.detail.denoise_mode != "ai"
+            }) {
+                let candidate_tiers = match tier {
+                    PreviewTier::Full => &[PreviewTier::Full][..],
+                    PreviewTier::P2560 => &[PreviewTier::P2560, PreviewTier::Full][..],
+                    PreviewTier::T1024 => {
+                        &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::Full][..]
+                    }
+                    PreviewTier::T512 => {
+                        &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::T512][..]
+                    }
+                    PreviewTier::T256 => &[
+                        PreviewTier::P2560,
+                        PreviewTier::T1024,
+                        PreviewTier::T512,
+                        PreviewTier::T256,
+                    ][..],
+                };
+                for &cand in candidate_tiers {
+                    let base_key = self.preview_key_with_mode(asset, cand, true, false)?;
+                    let cached_base = if memory_only {
+                        self.previews.get(&base_key)
+                    } else {
+                        self.stored_preview(&base_key, false)?
+                    };
+                    if let Some(base_img) = cached_base {
+                        if let Ok((jpeg, w, h)) = neb_core::apply_edit_to_preview_jpeg(
+                            &base_img.jpeg,
+                            &recipe,
+                            tier.jpeg_quality(),
+                        ) {
+                            let mut edited = (*base_img).clone();
+                            edited.jpeg = jpeg;
+                            edited.width = w;
+                            edited.height = h;
+                            let final_img = if tier != cand
+                                && edited.width.max(edited.height) > tier.pixels()
+                            {
+                                neb_core::downsample_preview(&edited, tier).unwrap_or(edited)
+                            } else {
+                                edited
+                            };
+                            let arc = Arc::new(final_img);
+                            if !memory_only {
+                                let _ = self.cache.preview_put(&key, &arc.to_envelope());
+                            }
+                            self.previews.put(key, Arc::clone(&arc));
+                            return Ok(arc);
+                        }
+                    }
+                }
+            }
+        }
+
         let priority = if tier.is_grid() {
             DownloadPriority::Thumbnail
         } else {
@@ -711,7 +833,7 @@ impl Service {
             self.core.bind_original_revision(&asset.id)?;
         }
 
-        let (image, companion_p2560) = if lease.is_some() {
+        let (mut image, companion_p2560) = if lease.is_some() {
             (
                 self.core
                     .preview_image_with_mode(&asset.id, tier, uncropped, prefer_raw)?,
@@ -727,16 +849,25 @@ impl Service {
                     && (asset.size == 0
                         || asset.size >= JPEG_RANGE_MIN_BYTES
                         || policy == "manual"));
+            let has_non_crop_edit = !uncropped
+                && asset
+                    .effective_edit()
+                    .is_some_and(|e| e.has_non_crop_edits());
+            let fetch_crop = if uncropped || has_non_crop_edit {
+                None
+            } else {
+                asset.crop
+            };
             if should_try_range {
-                match self.range_preview_bundle(
-                    asset,
-                    if uncropped { None } else { asset.crop },
-                    tier,
-                ) {
+                match self.range_preview_bundle(asset, fetch_crop, tier) {
                     Ok((primary, companion)) => (Arc::new(primary), companion),
-                    Err(error) if Self::may_fallback(&error) => {
-                        self.fallback_remote_preview(asset, tier, uncropped, prefer_raw, &policy)?
-                    }
+                    Err(error) if Self::may_fallback(&error) => self.fallback_remote_preview(
+                        asset,
+                        tier,
+                        uncropped || has_non_crop_edit,
+                        prefer_raw,
+                        &policy,
+                    )?,
                     Err(error)
                         if matches!(
                             Self::range_read_error(&error),
@@ -750,9 +881,44 @@ impl Service {
                     Err(error) => return Err(error),
                 }
             } else {
-                self.fallback_remote_preview(asset, tier, uncropped, prefer_raw, &policy)?
+                self.fallback_remote_preview(
+                    asset,
+                    tier,
+                    uncropped || has_non_crop_edit,
+                    prefer_raw,
+                    &policy,
+                )?
             }
         };
+
+        if lease.is_none() && !uncropped {
+            if let Some(recipe) = asset
+                .effective_edit()
+                .filter(neb_core::EditRecipe::has_non_crop_edits)
+            {
+                // Persist the uncropped base preview locally before baking edits so subsequent
+                // slider tweaks or re-renders reuse it in ~5ms with zero network round-trips.
+                if let Ok(fresh_base) = self.core.asset(&asset.id) {
+                    if let Ok(base_key) =
+                        self.preview_key_with_mode(&fresh_base, tier, true, prefer_raw)
+                    {
+                        if !memory_only {
+                            let _ = self.cache.preview_put(&base_key, &image.to_envelope());
+                        }
+                        self.previews.put(base_key, Arc::clone(&image));
+                    }
+                }
+                if let Ok((jpeg, w, h)) =
+                    neb_core::apply_edit_to_preview_jpeg(&image.jpeg, &recipe, tier.jpeg_quality())
+                {
+                    let mut updated = (*image).clone();
+                    updated.jpeg = jpeg;
+                    updated.width = w;
+                    updated.height = h;
+                    image = Arc::new(updated);
+                }
+            }
+        }
 
         if let Some(inspection) = image.extras.get("inspection") {
             self.core.record_remote_inspection(&asset.id, inspection)?;
@@ -771,8 +937,17 @@ impl Service {
         self.previews.put(key, Arc::clone(&image));
 
         if let Some(companion) = companion_p2560 {
-            let companion_key =
-                self.preview_key_with_mode(&fresh, PreviewTier::P2560, uncropped, prefer_raw)?;
+            let companion_uncropped = uncropped
+                || (lease.is_none()
+                    && asset
+                        .effective_edit()
+                        .is_some_and(|e| e.has_non_crop_edits()));
+            let companion_key = self.preview_key_with_mode(
+                &fresh,
+                PreviewTier::P2560,
+                companion_uncropped,
+                prefer_raw,
+            )?;
             let companion = Arc::new(companion);
             if !memory_only {
                 let _ = self
@@ -873,10 +1048,74 @@ impl Service {
         Ok(result)
     }
 
+    pub(super) fn super_res_base_preview_key(
+        &self,
+        asset: &Asset,
+        tier: PreviewTier,
+        scale: u8,
+        max_edge: Option<u32>,
+    ) -> Result<String> {
+        ensure!(
+            asset.source_key.is_none(),
+            "E_UNSUPPORTED: 远端图库照片暂不支持原地超分辨率"
+        );
+        let (_, base_fp) = self.core.preview_fingerprint_with_path(&asset.id, true)?;
+        let sr_tag = self.ai_packs.ai_super_res_fingerprint_tag(scale);
+        let cap_tag = max_edge.map(|e| format!(":max{e}")).unwrap_or_default();
+        Ok(format!(
+            "local-sr:{}:{}:{}{sr_tag}{cap_tag}",
+            tier.as_str(),
+            asset.id,
+            base_fp
+        ))
+    }
+
+    pub(super) fn render_super_res_base_preview(
+        &self,
+        asset: &Asset,
+        tier: PreviewTier,
+        scale: u8,
+        max_edge: Option<u32>,
+    ) -> Result<Arc<PreviewImage>> {
+        ensure!(
+            asset.source_key.is_none(),
+            "E_UNSUPPORTED: 远端图库照片暂不支持原地超分辨率"
+        );
+        let key = self.super_res_base_preview_key(asset, tier, scale, max_edge)?;
+        if let Some(hit) = self.previews.get(&key) {
+            return Ok(hit);
+        }
+        let source_path = self.core.local_original_path(&asset.id)?;
+        let rendered = Arc::new(neb_core::preview_super_res_base_cached(
+            &source_path,
+            scale,
+            tier,
+            max_edge,
+            &self.ai_packs,
+        )?);
+        self.previews.put(key, Arc::clone(&rendered));
+        Ok(rendered)
+    }
+
     /// IPC shape: preview metadata, its tier and live asset metadata; no pixels.
     fn preview_value(&self, asset: &Asset, params: &Value) -> Result<Value> {
         let (tier, uncropped, prefer_raw) = preview_request_with_mode(params)?;
-        let image = self.render_preview_with_mode(asset, tier, uncropped, prefer_raw)?;
+        let sr_scale = params
+            .get("super_res_scale")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| matches!(v, 1 | 2 | 4))
+            .unwrap_or(1);
+        let max_edge = params
+            .get("max_edge")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| (256..=16_384).contains(v));
+        let image = if uncropped && sr_scale > 1 {
+            self.render_super_res_base_preview(asset, tier, sr_scale, max_edge)?
+        } else {
+            self.render_preview_with_mode(asset, tier, uncropped, prefer_raw)?
+        };
         let mut value = image.meta();
         value["tier"] = json!(tier.as_str());
         value["asset"] = self.asset_value(&self.core.asset(&asset.id)?)?;

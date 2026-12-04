@@ -20,15 +20,24 @@ export function gridTier(thumbSize: number, devicePixelRatio: number): PreviewTi
  * Browser demo: a cached `blob:` URL, produced asynchronously.
  */
 export function previewUrl(
-  asset: Pick<Asset, 'id' | 'preview_revision'>,
+  asset: Pick<Asset, 'id' | 'preview_revision' | 'source_revision'>,
   tier: PreviewTier,
   uncropped = false,
   preferRaw = false,
+  superResScale: 1 | 2 | 4 = 1,
+  maxEdge?: number,
 ): string | Promise<string> {
-  const revision = asset.preview_revision || 0;
-  if (!isTauri()) return demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw);
+  const revision = uncropped ? asset.source_revision || 0 : asset.preview_revision || 0;
+  if (!isTauri())
+    return demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw, superResScale);
+  const rawSeg = preferRaw ? '/raw' : '';
+  const srSeg = uncropped && (superResScale === 2 || superResScale === 4) ? `/sr${superResScale}` : '';
+  const maxSeg =
+    uncropped && srSeg && maxEdge && maxEdge >= 256
+      ? `/max${Math.min(16384, Math.round(maxEdge))}`
+      : '';
   return convertFileSrc(
-    `${asset.id}/${tier}/${uncropped ? 1 : 0}/${revision}${preferRaw ? '/raw' : ''}`,
+    `${asset.id}/${tier}/${uncropped ? 1 : 0}/${revision}${rawSeg}${srSeg}${maxSeg}`,
     'neb',
   );
 }
@@ -62,6 +71,14 @@ export function mediaUrl(asset: Pick<Asset, 'id' | 'preview_revision'>): string 
   );
 }
 /**
+ * Desktop `neb://` / `http://neb.localhost` previews live on a distinct origin from `http://tauri.localhost`.
+ * Requesting them with `crossOrigin="anonymous"` everywhere ensures one consistent HTTP cache partition
+ * and prevents WebGL2 (`texImage2D`) and Canvas2D (`getImageData`) security tainting.
+ */
+export function previewCrossOrigin(url: string | undefined): 'anonymous' | undefined {
+  return url && /^(https?:\/\/neb\.localhost\b|neb:\/\/)/i.test(url) ? 'anonymous' : undefined;
+}
+/**
  * Fetches and decodes an image into the element that will be displayed, so each image costs
  * one request and one decode. Settles only when the request does (load+decode or error):
  * `src` is never cleared, because that would hide a backend render that keeps running.
@@ -71,6 +88,8 @@ export function loadImage(
   url: string,
   image: HTMLImageElement = new Image(),
 ): Promise<HTMLImageElement> {
+  const cors = previewCrossOrigin(url);
+  if (cors) image.crossOrigin = cors;
   image.decoding = 'async';
   image.src = url;
   return image.decode().then(

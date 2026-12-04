@@ -17,16 +17,19 @@ test('stage 4: settings convergence, color labels, hierarchical keywords, collec
     .getByRole('button', { name: '设置', exact: true })
     .click();
 
-  const settingsTabs = page.getByRole('tablist', { name: '设置分组' });
-  await expect(settingsTabs).toBeVisible();
-  await expect(settingsTabs.getByRole('tab')).toHaveCount(4);
-  await expect(settingsTabs.getByRole('tab', { name: '外观与浏览' })).toBeVisible();
-  await expect(settingsTabs.getByRole('tab', { name: '缓存与离线' })).toBeVisible();
-  await expect(settingsTabs.getByRole('tab', { name: '快捷键' })).toBeVisible();
-  await expect(settingsTabs.getByRole('tab', { name: '关于' })).toBeVisible();
-  await expect(settingsTabs.getByText('其他配置')).toHaveCount(0);
+  const settingsNav = page.getByRole('navigation', { name: '设置导航' });
+  await expect(settingsNav).toBeVisible();
+  await expect(settingsNav.getByRole('button')).toHaveCount(7);
+  await expect(settingsNav.getByRole('button', { name: '外观', exact: true })).toBeVisible();
+  await expect(settingsNav.getByRole('button', { name: '浏览与选片', exact: true })).toBeVisible();
+  await expect(settingsNav.getByRole('button', { name: '快捷键', exact: true })).toBeVisible();
+  await expect(settingsNav.getByRole('button', { name: '编辑与导出', exact: true })).toBeVisible();
+  await expect(settingsNav.getByRole('button', { name: '缓存与离线', exact: true })).toBeVisible();
+  await expect(settingsNav.getByRole('button', { name: '智能与 AI', exact: true })).toBeVisible();
+  await expect(settingsNav.getByRole('button', { name: /^关于/ })).toBeVisible();
+  await expect(settingsNav.getByText('其他配置')).toHaveCount(0);
 
-  await settingsTabs.getByRole('tab', { name: '关于' }).click();
+  await settingsNav.getByRole('button', { name: /^关于/ }).click();
   const aboutRegion = page.getByRole('region', { name: 'Lumen' });
   await expect(aboutRegion).toBeVisible();
   await expect(aboutRegion.locator('pre')).toHaveCount(0);
@@ -151,7 +154,11 @@ test('stage 4: settings convergence, color labels, hierarchical keywords, collec
   await palette.getByLabel('搜索命令或目标').fill('缓存与离线');
   await palette.getByLabel('搜索命令或目标').press('Enter');
 
-  await expect(page.getByRole('tab', { name: '缓存与离线', selected: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole('navigation', { name: '设置导航' })
+      .getByRole('button', { name: '缓存与离线', exact: true }),
+  ).toHaveAttribute('aria-current', 'page');
 
   const hasHorizontalOverflow1440 = await page.evaluate(
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth,

@@ -123,13 +123,62 @@ export function checkCss(path, text) {
   return findings;
 }
 
-function walk(dir, out = []) {
+/**
+ * Flags raw native `<select>` or `<input type="range">` controls outside `src/ui/`.
+ * All dropdowns and sliders must go through the design-system primitives (`Select`, `Slider`, `ParameterSlider`).
+ */
+export function checkTsx(path, text) {
+  if (exempt(path)) return [];
+  const findings = [];
+  const lines = text.split('\n');
+  lines.forEach((lineText, idx) => {
+    if (/<select(?:\s|>|$)/.test(lineText)) {
+      findings.push({ line: idx + 1, rule: 'raw-select', snippet: lineText.trim() });
+    }
+    if (/type\s*=\s*['"]range['"]/.test(lineText)) {
+      findings.push({ line: idx + 1, rule: 'raw-range', snippet: lineText.trim() });
+    }
+  });
+  return findings;
+}
+
+function walk(dir, ext, out = []) {
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full, out);
-    else if (name.endsWith('.css')) out.push(full);
+    if (statSync(full).isDirectory()) walk(full, ext, out);
+    else if (name.endsWith(ext)) out.push(full);
   }
   return out;
+}
+
+/** Extracts all `--nl-*` token definitions from `src/tokens.css`. */
+export function collectDefinedTokens(tokensCss) {
+  const tokens = new Set();
+  for (const match of tokensCss.matchAll(/(--nl-[a-z0-9-]+)\s*:/gi)) {
+    tokens.add(match[1]);
+  }
+  return tokens;
+}
+
+/** Checks that every `var(--nl-*)` referenced in CSS exists in `src/tokens.css`. */
+export function checkUndefinedTokens(path, text, definedTokens) {
+  if (!definedTokens || definedTokens.size === 0) return [];
+  const stripped = text.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '));
+  const findings = [];
+  stripped.split('\n').forEach((lineText, idx) => {
+    for (const match of lineText.matchAll(/var\(\s*(--nl-[a-z0-9-]+)\s*([,)])/gi)) {
+      const token = match[1];
+      const hasFallback = match[2] === ',';
+      if (!hasFallback && !definedTokens.has(token)) {
+        findings.push({
+          line: idx + 1,
+          rule: 'undefined-token',
+          snippet: `var(${token}) is not defined in src/tokens.css`,
+        });
+      }
+    }
+  });
+  return findings;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
@@ -137,11 +186,27 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const allow = new Set(
     JSON.parse(readFileSync(new URL('./design-allowlist.json', import.meta.url), 'utf8')),
   );
+  const definedTokens = collectDefinedTokens(
+    readFileSync(join(root, 'src', 'tokens.css'), 'utf8'),
+  );
   let failed = 0;
-  for (const file of walk(join(root, 'src'))) {
+  for (const file of walk(join(root, 'src'), '.css')) {
+    const path = relative(root, file).split(sep).join('/');
+    const cssText = readFileSync(file, 'utf8');
+    for (const finding of checkUndefinedTokens(path, cssText, definedTokens)) {
+      failed++;
+      console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
+    }
+    if (allow.has(path)) continue;
+    for (const finding of checkCss(path, cssText)) {
+      failed++;
+      console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
+    }
+  }
+  for (const file of walk(join(root, 'src'), '.tsx')) {
     const path = relative(root, file).split(sep).join('/');
     if (allow.has(path)) continue;
-    for (const finding of checkCss(path, readFileSync(file, 'utf8'))) {
+    for (const finding of checkTsx(path, readFileSync(file, 'utf8'))) {
       failed++;
       console.error(`${path}:${finding.line}  ${finding.rule}  ${finding.snippet}`);
     }

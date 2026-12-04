@@ -12,12 +12,14 @@ export function Group(props: {
   class?: string;
   /** Rows without the bordered list box (for free-form content). */
   plain?: boolean;
+  'data-setting-id'?: string;
 }) {
   return (
     <section
       class={`nl-group${props.class ? ` ${props.class}` : ''}`}
       id={props.id}
       aria-label={props.title}
+      data-setting-id={props['data-setting-id']}
     >
       <div class="nl-group-head">
         <h3>{props.title}</h3>
@@ -46,7 +48,8 @@ export function ListRow(
     class?: string;
     labelFor?: string;
     children?: JSX.Element;
-  } & Pick<JSX.HTMLAttributes<HTMLElement>, 'aria-label' | 'aria-current'>,
+    'data-setting-id'?: string;
+  } & Pick<JSX.HTMLAttributes<HTMLElement>, 'id' | 'aria-label' | 'aria-current' | 'tabIndex'>,
 ) {
   const [own, rest] = splitProps(props, [
     'title',

@@ -120,6 +120,7 @@ export default function CacheOverviewGroup(props: {
       </div>
 
       <ListRow
+        data-setting-id="cache-location"
         title="缓存目录"
         description={
           <span class="cache-location-desc">

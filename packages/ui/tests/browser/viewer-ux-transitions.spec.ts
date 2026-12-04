@@ -15,8 +15,8 @@ test('slim 40px translucent top bar floats over the photo stage and aligns pixel
   const stageBox = (await stage.boundingBox())!;
 
   expect(barBox.height).toBe(40);
-  // Translucent frosted bar floats over the full-bleed stage (stage starts at y = 0).
-  expect(stageBox.y).toBeLessThanOrEqual(1);
+  // Pinned non-overlapping top bar occupies y = 0..40 so the photo stage begins cleanly at y = 40.
+  expect(Math.abs(stageBox.y - barBox.height)).toBeLessThanOrEqual(1);
   const barStyle = await bar.evaluate((el) => {
     const s = getComputedStyle(el);
     return { bg: s.backgroundColor, blur: s.backdropFilter || s.getPropertyValue('-webkit-backdrop-filter') };

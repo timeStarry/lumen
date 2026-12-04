@@ -1,6 +1,10 @@
 import { Show, createMemo, createSignal } from 'solid-js';
 import { chooseDirectory, desktop } from './api';
 import {
+  readEditSavePreferences,
+  writeEditSavePreferences,
+} from './edit-preferences';
+import {
   BUILTIN_EXPORT_PRESETS,
   clampExportRecipe,
   describeRecipe,
@@ -16,7 +20,7 @@ import {
   type ExportPreset,
   type ExportRecipe,
 } from './export-presets';
-import { Button, Dialog, Field, Segmented, Select, Slider, TextInput } from './ui';
+import { Button, Checkbox, Dialog, Field, Segmented, Select, Slider, TextInput } from './ui';
 import './ExportDialog.css';
 
 const EDGE_CHOICES = ['full', '4096', '3840', '2048', 'custom'] as const;
@@ -31,16 +35,25 @@ function edgeChoiceFor(maxEdge: number | null): EdgeChoice {
 export default function ExportDialog(props: {
   count: number;
   sample?: { filename: string; captured_at?: string };
+  suggestedDirectory?: string;
+  createParentDir?: boolean;
+  showQuickSaveOption?: boolean;
+  superResScale?: 1 | 2 | 4;
+  superResDims?: { width: number; height: number };
   busy?: boolean;
   onClose: () => void;
-  onConfirm: (recipe: ExportRecipe, directory: string) => void;
+  onConfirm: (recipe: ExportRecipe, directory: string, createParentDir?: boolean) => void;
 }) {
   const initial = readLastExportState();
+  const initialPrefs = readEditSavePreferences();
   const [userPresets, setUserPresets] = createSignal<ExportPreset[]>(readUserExportPresets());
   const allPresets = createMemo(() => [...BUILTIN_EXPORT_PRESETS, ...userPresets()]);
   const [presetId, setPresetId] = createSignal(initial.presetId);
   const [recipe, setRecipe] = createSignal<ExportRecipe>(initial.recipe);
-  const [directory, setDirectory] = createSignal(initial.directory);
+  const [directory, setDirectory] = createSignal(
+    props.suggestedDirectory?.trim() || initial.directory,
+  );
+  const [silentNextTime, setSilentNextTime] = createSignal(!initialPrefs.askBeforeSave);
   const [edgeMode, setEdgeMode] = createSignal<EdgeChoice>(edgeChoiceFor(initial.recipe.maxEdge));
   const [customEdge, setCustomEdge] = createSignal(String(initial.recipe.maxEdge || 3000));
   const [savingPreset, setSavingPreset] = createSignal(false);
@@ -93,18 +106,29 @@ export default function ExportDialog(props: {
     event.preventDefault();
     if (!canConfirm()) return;
     const clean = clampExportRecipe(recipe());
+    const dir = directory().trim();
     writeLastExportState({
       presetId: presetId(),
       recipe: clean,
-      directory: directory().trim(),
+      directory: dir,
     });
-    props.onConfirm(clean, directory().trim());
+    if (props.showQuickSaveOption && silentNextTime() !== !initialPrefs.askBeforeSave) {
+      writeEditSavePreferences({
+        askBeforeSave: !silentNextTime(),
+        ...(silentNextTime() && initialPrefs.saveMode === 'fixed' && dir ? { fixedDirectory: dir } : {}),
+      });
+    }
+    const autoCreate =
+      Boolean(props.createParentDir) &&
+      Boolean(props.suggestedDirectory) &&
+      dir === props.suggestedDirectory?.trim();
+    props.onConfirm(clean, dir, autoCreate);
   }
 
   return (
     <Dialog
-      title={props.count > 1 ? `导出 ${props.count} 张照片` : '导出 JPEG 交付件'}
-      subtitle="应用当前裁剪配方、长边缩放与色彩空间转换，绝不修改或覆盖原始照片。"
+      title={props.count > 1 ? `导出 ${props.count} 张成片` : '导出成片（JPEG）'}
+      subtitle="应用当前无损编辑、裁剪配方、长边缩放与色彩空间转换，绝不修改或覆盖原始照片。"
       width={520}
       busy={props.busy}
       onClose={props.onClose}
@@ -121,7 +145,7 @@ export default function ExportDialog(props: {
             disabled={!canConfirm()}
             busy={props.busy}
           >
-            {props.count > 1 ? `导出 ${props.count} 张` : '导出 JPEG'}
+            {props.count > 1 ? `导出 ${props.count} 张` : '导出成片'}
           </Button>
         </>
       }
@@ -170,7 +194,22 @@ export default function ExportDialog(props: {
           </div>
         </Show>
 
-        <Field label="长边尺寸限制" help="仅等比缩小大图，不会放大低像素照片。">
+        <Field
+          label="长边尺寸限制"
+          help={(() => {
+            const sr = props.superResScale ?? 1;
+            const edge = recipe().maxEdge;
+            if (props.count === 1 && sr > 1) {
+              if (!edge) {
+                return props.superResDims
+                  ? `已启用 ${sr}× 超分辨率，将按 ${props.superResDims.width} × ${props.superResDims.height} 完整输出。`
+                  : `已启用 ${sr}× 超分辨率，将按完整放大尺寸输出。`;
+              }
+              return `当前照片已启用 ${sr}× 超分辨率，但长边限制为 ${edge} px；如需保留超分尺寸请选「原尺寸」。`;
+            }
+            return '仅等比缩小大图，不会放大低像素照片。';
+          })()}
+        >
           {() => (
             <div class="export-edge-row">
               <Segmented
@@ -295,6 +334,12 @@ export default function ExportDialog(props: {
           <span>输出文件名预览</span>
           <code>{exampleExportName(recipe(), props.sample)}</code>
         </div>
+
+        <Show when={props.showQuickSaveOption}>
+          <Checkbox checked={silentNextTime()} onChange={setSilentNextTime}>
+            下次导出成片直接静默输出到默认位置，不再每次弹窗询问
+          </Checkbox>
+        </Show>
       </form>
     </Dialog>
   );

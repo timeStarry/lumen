@@ -6,6 +6,11 @@
   transform: translateX(-50%);
   pointer-events: none;
 }
+:has(.batch-dock) > .nl-hud-slot,
+.library-shell:has(.batch-dock) .nl-hud-slot,
+.workspace:has(.batch-dock) .nl-hud-slot {
+  bottom: calc(var(--nl-s-4) + 56px);
+}
 .nl-hud-slot--stacked {
   position: static;
   transform: none;
@@ -29,6 +34,9 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   animation: nl-hud-in var(--nl-d-spring) var(--nl-spring);
+}
+.nl-hud-slot--viewer {
+  bottom: calc(var(--viewer-bottom-inset, 0px) + var(--nl-s-8));
 }
 .nl-hud-slot--viewer .nl-hud {
   background: var(--nl-v-glass);

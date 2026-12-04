@@ -8,10 +8,14 @@ test('default library sort preference and video format filtering & stage', async
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/');
 
-  // 1. Configure default library sort in Settings -> 外观与浏览 to Filename · Ascending.
+  // 1. Configure default library sort in Settings -> 浏览与选片 to Filename · Ascending.
   await page
     .getByRole('navigation', { name: '主导航' })
     .getByRole('button', { name: '设置', exact: true })
+    .click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: '浏览与选片', exact: true })
     .click();
 
   await selectChoice(page.locator('#library-default-sort'), 'filename');
@@ -23,38 +27,18 @@ test('default library sort preference and video format filtering & stage', async
     .getByRole('button', { name: '图片库', exact: true })
     .click();
 
-  const { pngBase64, webmBase64 } = await page.evaluate(async () => {
+  const pngBase64 = await page.evaluate(() => {
     const canvas = document.createElement('canvas');
     canvas.width = 320;
     canvas.height = 240;
     const ctx = canvas.getContext('2d')!;
     ctx.fillStyle = '#4c78a8';
     ctx.fillRect(0, 0, 320, 240);
-    const png = canvas.toDataURL('image/png').split(',')[1];
-
-    const stream = canvas.captureStream(15);
-    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
-    const chunks: BlobPart[] = [];
-    recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) chunks.push(e.data);
-    };
-    const stopped = new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-    });
-    recorder.start();
-    ctx.fillStyle = '#e07a5f';
-    ctx.fillRect(40, 40, 240, 160);
-    await new Promise((r) => setTimeout(r, 120));
-    recorder.stop();
-    stream.getTracks().forEach((t) => t.stop());
-    await stopped;
-
-    const blob = new Blob(chunks, { type: 'video/webm' });
-    const buf = new Uint8Array(await blob.arrayBuffer());
-    let binary = '';
-    for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
-    return { pngBase64: png, webmBase64: btoa(binary) };
+    return canvas.toDataURL('image/png').split(',')[1];
   });
+  // Deterministic 1054-byte 64×48 VP9 WebM fixture so headless Chromium/Edge never flakes on MediaRecorder under CPU load.
+  const webmBase64 =
+    'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH/////////FUmpZpkq17GDD0JATYCGQ2hyb21lV0GGQ2hyb21lFlSua7yuuteBAXPFhwzcnyy8TxKDgQFV7oEBhoVWX1ZQOeCdsIFAuoEwU8CBAVWwkFWxgQFVuYECVbqBDVW7gQEfQ7Z1Af/////////ngQCgQMqh14EAAACCSYNCUAPwAvYGOCQcGDoAACBAAGtD/+WNOU8C4m2F3FTj3a2BTBk561qExf/laTlPAuJthdxU492tgUwZOetahMAAv////4Mc/////txR0eHRAHWh7qbs7oEBpeeCSYNCAAPwAvYGOCQcGDoAACBAAGxb///bb1WZA/gBJFE6okJMnEOY0gR4zaRwP/YHHtFLXOBkjKCtosC///xIEidmzqq8NZlbM88toro6aGvvjmsGDJColB3OFbFN4o7oUQWHsDIAoMahqIEAXACGAECS8KEggAAMcAAAcw9b/YoAAD////Ii/////vWBDMWlMAB1oZamlO6BAaWPhgBAkpwoSCAAA3AAAFRw+4EAoLShloEBFQCGAECSnChJgAADcAAAejySwAB1oZamlO6BAaWPhgBAkpwoSYAAA3AAAFRw+4FcoLShlYEBcgCGAECSnChIYAADcAAAezHFQHWhlqaU7oEBpY+GAECSnChIYAADcAAAVHD7ggEVoLShlYEBmACGAECSnCRHgAADcAAAeizagHWhlqaU7oEBpY+GAECSnCRHgAADcAAAVHD7ggFyoMehqIEB0ACGAECS8JEbAAAMcAAAcw9b/tCAAB////5Qv////8pIQzFpTAB1oZamlO6BAaWPhgBAkpwkRsAAA3AAAFRw+4IBmKC0oZWBAi0AhgBAkpwgRkAAA3AAAHsxxUB1oZamlO6BAaWPhgBAkpwgRkAAA3AAAFRw+4IB0KDIoamBAosAhgBAkvCBFwAADHAAAHMPW/87gAAH////8Yq/////1cZDMWlMAHWhlqaU7oEBpY+GAECSnCBFwAADcAAAVHD7ggItoLShlYEC6ACGAECSnCBFQAADcAAAezHFQHWhlqaU7oEBpY+GAECSnCBFQAADcAAAVHD7ggKLoMihqYEDRACGAECS8IETgAAMcAAAcw9b/4AAAAf////0GV/////viRDMWlMAdaGWppTugQGlj4YAQJKcIETgAANwAABUcPuCAuigtKGVgQOgAIYAQJKcHERgAANwAAB7McVAdaGWppTugQGlj4YAQJKcHERgAANwAABUcPuCA0SgyKGpgQP+AIYAQJLwcRAAAAxwAABzD1v/t8AAA/////tO7/////lxCGYtKYB1oZamlO6BAaWPhgBAkpwcRAAAA3AAAFRw+4IDoA==';
 
   // Load two photos (`zulu.png`, `alpha.png`) plus one playable `.webm` video clip.
   await page.getByLabel('选择浏览器演示图片').setInputFiles([

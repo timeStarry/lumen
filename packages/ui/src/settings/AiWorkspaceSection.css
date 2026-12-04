@@ -1,0 +1,102 @@
+.ai-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-5);
+}
+
+.ai-status-cluster {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: var(--nl-s-2);
+}
+
+.ai-settings-stack .nl-list {
+  overflow: hidden;
+}
+
+.ai-pack-category-head {
+  padding: var(--nl-s-2) var(--nl-s-4);
+  background: var(--nl-canvas);
+  border-top: 1px solid var(--nl-line);
+  font-size: var(--nl-t-11);
+  font-weight: 500;
+  color: var(--nl-text-2);
+}
+
+.ai-pack-category-head:first-child {
+  border-top: 0;
+}
+
+@media (max-width: 640px) {
+  .ai-status-cluster {
+    flex-wrap: wrap;
+  }
+}
+
+.ai-code-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-2);
+  padding: var(--nl-s-3) var(--nl-s-4);
+  border-top: 1px solid var(--nl-line);
+  background: var(--nl-canvas);
+}
+
+.ai-code-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--nl-s-3);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-2);
+}
+
+.ai-code-desc {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ai-code-line code {
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text);
+  overflow-wrap: anywhere;
+}
+
+.ai-pack-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nl-s-2);
+  margin-top: var(--nl-s-1);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-3);
+}
+
+.ai-pack-path {
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-2);
+  overflow-wrap: anywhere;
+}
+
+.ai-pack-issue {
+  margin-top: var(--nl-s-1);
+  font-size: var(--nl-t-12);
+  color: var(--nl-reject);
+}
+
+.ai-pack-remove-btn:hover:not(:disabled) {
+  color: var(--nl-reject);
+  background: var(--nl-tint-reject);
+}
+
+.ai-pack-footnote {
+  padding: var(--nl-s-2) var(--nl-s-4);
+  border-top: 1px solid var(--nl-line);
+  background: var(--nl-canvas);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-3);
+}

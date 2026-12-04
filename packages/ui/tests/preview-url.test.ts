@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   TIER_PIXELS,
   gridTier,
+  loadImage,
   mediaUrl,
   previewTier,
   previewUrl,
@@ -55,6 +56,20 @@ describe('previewUrl', () => {
     );
     expect(previewUrl({ id: 'a1', preview_revision: 3 }, 'full', false, true)).toBe(
       'neb://localhost/' + encodeURIComponent('a1/full/0/3/raw'),
+    );
+    // Uncropped Darkroom base URL uses source_revision so edit auto-saves never reload the base image
+    expect(previewUrl({ id: 'a1', preview_revision: 99, source_revision: 3 }, 'p2560', true, true, 2)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/p2560/1/3/raw/sr2'),
+    );
+    expect(previewUrl({ id: 'a1', preview_revision: 99, source_revision: 3 }, 'full', true, false, 4, 8192)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/full/1/3/sr4/max8192'),
+    );
+    expect(previewUrl({ id: 'a1', preview_revision: 99 }, 'p2560', true, true, 2)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/p2560/1/0/raw/sr2'),
+    );
+    // Super-res suffix is ignored for non-uncropped grid/viewer previews
+    expect(previewUrl({ id: 'a1', preview_revision: 3 }, 'p2560', false, false, 2)).toBe(
+      'neb://localhost/' + encodeURIComponent('a1/p2560/0/3'),
     );
   });
 
@@ -112,5 +127,30 @@ describe('watchDevicePixelRatio', () => {
     expect(queries[1].listeners.size).toBe(1);
     stop();
     expect(queries[1].listeners.size).toBe(0);
+  });
+});
+
+describe('loadImage CORS policy', () => {
+  it('sets anonymous crossOrigin for desktop neb protocol URLs so WebGL2 texImage2D never taints', async () => {
+    const mkImg = () => {
+      const img = {
+        crossOrigin: null as string | null,
+        decoding: '',
+        src: '',
+        decode: async () => undefined,
+      };
+      return img as unknown as HTMLImageElement;
+    };
+    const winImg = mkImg();
+    await loadImage('http://neb.localhost/a1/p2560/1/0', winImg);
+    expect(winImg.crossOrigin).toBe('anonymous');
+
+    const macImg = mkImg();
+    await loadImage('neb://localhost/a1/p2560/1/0', macImg);
+    expect(macImg.crossOrigin).toBe('anonymous');
+
+    const blobImg = mkImg();
+    await loadImage('blob:http://localhost/123', blobImg);
+    expect(blobImg.crossOrigin).toBeNull();
   });
 });

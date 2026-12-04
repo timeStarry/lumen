@@ -167,12 +167,19 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
       <Group title="软件更新">
         <Show
           when={!unsupported()}
-          fallback={<ListRow title="更新通道" description={UNSUPPORTED_COPY[unsupported()!]} />}
+          fallback={
+            <ListRow
+              data-setting-id="about-update-status"
+              title="更新通道"
+              description={UNSUPPORTED_COPY[unsupported()!]}
+            />
+          }
         >
           <Show
             when={activeUpdate()}
             fallback={
               <ListRow
+                data-setting-id="about-update-status"
                 title="版本状态"
                 description={
                   <Show when={result()} fallback="通过官方通道获取安全更新">
@@ -208,6 +215,7 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
             {(current) => (
               <div
                 class="update-about-region"
+                data-setting-id="about-update-status"
                 role="region"
                 aria-label={`Lumen ${current().version} 可用`}
               >
@@ -300,6 +308,7 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
             )}
           </Show>
           <ListRow
+            data-setting-id="about-auto-update"
             title="自动检查更新"
             description="启动应用时在后台静默检查新版本"
             control={
@@ -319,6 +328,7 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
       <Group title="数据与支持">
         <Show when={desktop}>
           <ListRow
+            data-setting-id="about-data-dir"
             title="本地目录与索引"
             description="在访达或资源管理器中查看目录数据库与日志位置"
             control={
@@ -333,6 +343,7 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
           />
         </Show>
         <ListRow
+          data-setting-id="about-diagnostics"
           title="技术支持诊断摘要"
           description={
             copied()

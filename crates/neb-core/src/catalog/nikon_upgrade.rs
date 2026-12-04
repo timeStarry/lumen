@@ -5,6 +5,7 @@ use anyhow::Result;
 use rusqlite::Transaction;
 
 const KEY: &str = "inspection.nikon-z5ii.v1";
+const NIKON_Z30_KEY: &str = "inspection.nikon-z30.v1";
 const VIDEO_META_V2_KEY: &str = "inspection.video-meta.v2";
 
 pub(super) fn invalidate(transaction: &Transaction<'_>) -> Result<()> {
@@ -21,6 +22,33 @@ pub(super) fn invalidate(transaction: &Transaction<'_>) -> Result<()> {
             [],
         )?;
         transaction.execute("INSERT INTO app_settings(key,value) VALUES(?1,'1')", [KEY])?;
+    }
+
+    let z30_applied: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key=?1)",
+        [NIKON_Z30_KEY],
+        |row| row.get(0),
+    )?;
+    if !z30_applied {
+        // Clear stale unsupported Decode Status immediately so existing Z 30 NEFs open
+        // in true RAW Darkroom right away without requiring a manual library rescan,
+        // and invalidate local modified_stamp so the next scan refreshes full metadata.
+        transaction.execute(
+            "UPDATE assets
+             SET modified_stamp = CASE WHEN source_key IS NULL THEN '' ELSE modified_stamp END,
+                 metadata_json = CASE
+                     WHEN json_extract(metadata_json, '$.\"Decode Status\"') LIKE '%不可用%'
+                     THEN json_remove(metadata_json, '$.\"Decode Status\"', '$.Decoder')
+                     ELSE metadata_json
+                 END
+             WHERE lower(extension) = 'nef'
+               AND json_extract(metadata_json, '$.Camera') IN ('NIKON Z 30', 'Nikon Z 30', 'Z 30')",
+            [],
+        )?;
+        transaction.execute(
+            "INSERT INTO app_settings(key,value) VALUES(?1,'1')",
+            [NIKON_Z30_KEY],
+        )?;
     }
 
     let video_v2_applied: bool = transaction.query_row(
@@ -153,5 +181,49 @@ mod tests {
             .query_row("SELECT modified_stamp FROM assets", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stamp, "");
+    }
+
+    #[test]
+    fn opening_a_catalog_upgrades_nikon_z30_nefs_and_clears_stale_decode_status_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = legacy_catalog(temp.path());
+        db.execute("DELETE FROM app_settings WHERE key=?1", [NIKON_Z30_KEY])
+            .unwrap();
+        insert(&db, "z30-local", "nef", "NIKON Z 30", false);
+        insert(&db, "z30-remote", "NEF", "Nikon Z 30", true);
+        insert(&db, "z30-jpg", "jpg", "NIKON Z 30", false);
+        insert(&db, "other-cam", "nef", "NIKON Z 5", false);
+
+        drop(Core::open(temp.path()).unwrap());
+
+        let (local_stamp, local_meta): (String, String) = db
+            .query_row(
+                "SELECT modified_stamp, metadata_json FROM assets WHERE id='z30-local'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(local_stamp, "");
+        assert!(!local_meta.contains("Decode Status"));
+
+        let (remote_stamp, remote_meta): (String, String) = db
+            .query_row(
+                "SELECT modified_stamp, metadata_json FROM assets WHERE id='z30-remote'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(remote_stamp, "inspect-v2:unchanged");
+        assert!(!remote_meta.contains("Decode Status"));
+
+        let (other_stamp, other_meta): (String, String) = db
+            .query_row(
+                "SELECT modified_stamp, metadata_json FROM assets WHERE id='other-cam'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(other_stamp, "inspect-v2:unchanged");
+        assert!(other_meta.contains("Decode Status"));
     }
 }

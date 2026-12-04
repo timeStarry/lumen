@@ -35,6 +35,24 @@
   color: var(--nl-v-text-2);
   font-size: var(--nl-t-12);
 }
+.nl-viewer-bar .viewer-filename > .viewer-pair-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 var(--nl-s-2);
+  border: 1px solid var(--nl-v-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-raised);
+  font-family: var(--nl-mono);
+  font-size: var(--nl-t-11);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--nl-v-text);
+  flex: none;
+}
+.nl-viewer-bar .viewer-filename > .viewer-pair-pill.has-pair-edits {
+  border-color: var(--nl-v-recipe);
+}
 .nl-viewer-bar .viewer-toolbar-actions {
   gap: var(--nl-s-1);
 }

@@ -269,6 +269,7 @@ class PackageReleaseTest(unittest.TestCase):
             for member_name, payload in (
                 ("Lumen.app/Contents/Info.plist", b"<plist/>"),
                 ("Lumen.app/Contents/MacOS/lumen", b"\xcf\xfa\xed\xfe"),
+                ("Lumen.app/Contents/MacOS/lumen-cli", b"\xcf\xfa\xed\xfe"),
                 ("Lumen.app/Contents/_CodeSignature/CodeResources", b"<plist/>"),
             ):
                 info = tarfile.TarInfo(member_name)
@@ -338,10 +339,10 @@ class CollectValidationTest(unittest.TestCase):
 
         (self.dir / "cargo.log").write_text(cargo, encoding="utf-8")
         (self.dir / "vitest.json").write_text(
-            json.dumps({"numPassedTests": 129, "numFailedTests": vitest_failed}), encoding="utf-8"
+            json.dumps({"numPassedTests": 232, "numFailedTests": vitest_failed}), encoding="utf-8"
         )
         (self.dir / "pw.json").write_text(
-            json.dumps({"stats": {"expected": 141, "unexpected": 0, "flaky": 0}}), encoding="utf-8"
+            json.dumps({"stats": {"expected": 179, "unexpected": 0, "flaky": 0}}), encoding="utf-8"
         )
         return argparse.Namespace(
             version="0.2.0", commit="a" * 40, cargo_log=str(self.dir / "cargo.log"),
@@ -356,13 +357,13 @@ class CollectValidationTest(unittest.TestCase):
             self.args("test credentials::native_test::windows_native_vault_roundtrip_cleans_up_its_entry ... ignored, native only\n"
                       "test watch::live::platform_events_for_a_new_photo_match_the_canonical_root ... ignored\n"
                       "test list_pages_on_a_hundred_thousand_photos ... ignored\n"
-                      "test result: ok. 299 passed; 0 failed; 3 ignored; 0 measured\n")
+                      "test result: ok. 385 passed; 0 failed; 3 ignored; 0 measured\n")
         )
         path = self.dir / "validation.json"
         path.write_text(json.dumps(validation), encoding="utf-8")
         package = load_script("package-release.py")
         selected, _ = package.read_validation(path, "0.2.0", "a" * 40)
-        self.assertEqual(selected["checks"]["rust_passed"], 299)
+        self.assertEqual(selected["checks"]["rust_passed"], 385)
         self.assertEqual(len(selected["checks"]["rust_ignored_tests"]), 3)
         self.assertTrue(selected["unsigned"])
         validation["checks"]["rust_ignored_tests"].append("unexpected")

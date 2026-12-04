@@ -106,6 +106,7 @@ struct PreparedLocalUpsert {
     initial_flag: Option<String>,
     initial_color_label: Option<String>,
     initial_crop_json: Option<String>,
+    initial_edit_json: Option<String>,
     initial_keywords: Vec<String>,
 }
 
@@ -795,7 +796,7 @@ impl Core {
             if !upserts.is_empty() {
                 let mut upsert_stmt = tx.prepare_cached(LOCAL_UPSERT_SQL)?;
                 let mut sidecar_stmt = tx.prepare_cached(
-                    "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json) WHERE id=?5",
+                    "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json),edit_json=COALESCE(?5,edit_json) WHERE id=?6",
                 )?;
                 for item in upserts.drain(..) {
                     upsert_stmt.execute(params![
@@ -824,12 +825,14 @@ impl Core {
                             || item.initial_flag.is_some()
                             || item.initial_color_label.is_some()
                             || item.initial_crop_json.is_some()
+                            || item.initial_edit_json.is_some()
                         {
                             sidecar_stmt.execute(params![
                                 item.initial_rating,
                                 item.initial_flag,
                                 item.initial_color_label,
                                 item.initial_crop_json,
+                                item.initial_edit_json,
                                 item.id,
                             ])?;
                         }
@@ -1017,18 +1020,26 @@ impl Core {
         )?;
         if is_new {
             if let Ok(Some(sidecar)) = crate::xmp::read_sidecar_for_image(&path) {
-                let crop_json = sidecar
-                    .crop
-                    .and_then(|c| c)
-                    .and_then(|c| serde_json::to_string(&c).ok());
+                let crop_val = sidecar
+                    .edit
+                    .as_ref()
+                    .and_then(|e| e.geometry.crop)
+                    .or_else(|| sidecar.crop.and_then(|c| c));
+                let crop_json = crop_val.and_then(|c| serde_json::to_string(&c).ok());
+                let edit_json = sidecar
+                    .edit
+                    .as_ref()
+                    .filter(|e| !e.is_identity())
+                    .and_then(|e| serde_json::to_string(e).ok());
                 if sidecar.rating.is_some()
                     || sidecar.flag.is_some()
                     || sidecar.color_label.is_some()
                     || crop_json.is_some()
+                    || edit_json.is_some()
                 {
                     self.db()?.execute(
-                        "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json) WHERE id=?5",
-                        params![sidecar.rating, sidecar.flag, sidecar.color_label, crop_json, id],
+                        "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json),edit_json=COALESCE(?5,edit_json) WHERE id=?6",
+                        params![sidecar.rating, sidecar.flag, sidecar.color_label, crop_json, edit_json, id],
                     )?;
                 }
                 if !sidecar.keywords.is_empty() {
@@ -1045,6 +1056,114 @@ impl Core {
             }
         }
         Ok((true, inspected.error))
+    }
+
+    /// Immediately indexes one newly created local image file (e.g. a derived super-resolution photo)
+    /// inside an existing library without running a full directory scan.
+    /// When `inherit_capture_from` is provided and the derived file lacks EXIF `captured_at` (e.g. PNG/TIFF),
+    /// copies the source asset's `captured_at` so the derived photo sits right beside its original in date sort.
+    pub fn index_single_file(
+        &self,
+        library_id: &str,
+        path: &Path,
+        inherit_capture_from: Option<&str>,
+    ) -> Result<Asset> {
+        let library = self.library(library_id)?;
+        let canonical = dunce::canonicalize(path)?;
+        ensure!(
+            path_is_within(&canonical, Path::new(&library.root)),
+            "E_PATH: Derived file resolves outside the library root"
+        );
+        let ext = canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = imaging::kind(&ext)
+            .ok_or_else(|| anyhow::anyhow!("E_INVALID: Unsupported image extension '.{ext}'"))?;
+        self.index_file(&library, &canonical, kind, &ext, None)?;
+        let path_string = canonical
+            .to_str()
+            .context("E_INVALID: Image path is not valid Unicode")?;
+        let key = path_key(path_string);
+        let asset_id: String = self.db()?.query_row(
+            "SELECT id FROM assets WHERE library_id=?1 AND path_key=?2",
+            params![library.id, key],
+            |row| row.get(0),
+        )?;
+
+        if let Some(source_id) = inherit_capture_from {
+            let db = self.db()?;
+            let current_row: Option<(String, String)> = db
+                .query_row(
+                    "SELECT COALESCE(captured_at, ''), COALESCE(metadata_json, '{}') FROM assets WHERE id=?1",
+                    [&asset_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok();
+            let source_row: Option<(String, String)> = db
+                .query_row(
+                    "SELECT COALESCE(captured_at, ''), COALESCE(metadata_json, '{}') FROM assets WHERE id=?1",
+                    [source_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok();
+            if let (Some((cur_cap, cur_meta_raw)), Some((src_cap, src_meta_raw))) =
+                (current_row, source_row)
+            {
+                let next_cap = if cur_cap.trim().is_empty() && !src_cap.trim().is_empty() {
+                    Some(src_cap)
+                } else {
+                    None
+                };
+                // Inherit non-geometric EXIF display tags (camera/lens/exposure) when derived image
+                // has no embedded EXIF so Inspector & Camera/Lens filters remain complete.
+                let mut cur_meta: std::collections::BTreeMap<String, String> =
+                    serde_json::from_str(&cur_meta_raw).unwrap_or_default();
+                let src_meta: std::collections::BTreeMap<String, String> =
+                    serde_json::from_str(&src_meta_raw).unwrap_or_default();
+                let mut meta_changed = false;
+                for key in [
+                    "EXIF Make",
+                    "EXIF Model",
+                    "EXIF LensModel",
+                    "EXIF LensMake",
+                    "EXIF DateTimeOriginal",
+                    "EXIF ExposureTime",
+                    "EXIF FNumber",
+                    "EXIF PhotographicSensitivity",
+                    "EXIF FocalLength",
+                    "EXIF FocalLengthIn35mmFilm",
+                ] {
+                    if !cur_meta.contains_key(key) {
+                        if let Some(val) = src_meta.get(key) {
+                            cur_meta.insert(key.to_owned(), val.clone());
+                            meta_changed = true;
+                        }
+                    }
+                }
+                if next_cap.is_some() || meta_changed {
+                    let meta_json = if meta_changed {
+                        serde_json::to_string(&cur_meta).ok()
+                    } else {
+                        None
+                    };
+                    let _ = db.execute(
+                        "UPDATE assets SET captured_at=COALESCE(?1, captured_at), \
+                         captured_at_checked=CASE WHEN ?1 IS NOT NULL THEN 1 ELSE captured_at_checked END, \
+                         metadata_json=COALESCE(?2, metadata_json) WHERE id=?3",
+                        params![next_cap, meta_json, asset_id],
+                    );
+                }
+            }
+        }
+
+        // Intentionally do NOT overwrite `library_dir_watermarks` here: leaving the watermark
+        // untouched guarantees any external photos dropped into the folder before the SR run
+        // are still discovered on the next `scan_quick` (while this already-indexed SR file
+        // is skipped in O(1) via matching size & modified_stamp).
+
+        self.asset(&asset_id)
     }
 }
 
@@ -1079,27 +1198,43 @@ fn prepare_discovered_upsert(
         .map(|known| known.id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let inspected = inspect_file_metadata(&item.path, item.size)?;
-    let (initial_rating, initial_flag, initial_color_label, initial_crop_json, initial_keywords) =
-        if is_new && has_xmp_sidecar(xmp_keys, &item.path) {
-            match crate::xmp::read_sidecar_for_image(&item.path)
-                .ok()
-                .flatten()
-            {
-                Some(sidecar) => (
+    let (
+        initial_rating,
+        initial_flag,
+        initial_color_label,
+        initial_crop_json,
+        initial_edit_json,
+        initial_keywords,
+    ) = if is_new && has_xmp_sidecar(xmp_keys, &item.path) {
+        match crate::xmp::read_sidecar_for_image(&item.path)
+            .ok()
+            .flatten()
+        {
+            Some(sidecar) => {
+                let crop_val = sidecar
+                    .edit
+                    .as_ref()
+                    .and_then(|e| e.geometry.crop)
+                    .or_else(|| sidecar.crop.and_then(|c| c));
+                let edit_json = sidecar
+                    .edit
+                    .as_ref()
+                    .filter(|e| !e.is_identity())
+                    .and_then(|e| serde_json::to_string(e).ok());
+                (
                     sidecar.rating,
                     sidecar.flag,
                     sidecar.color_label,
-                    sidecar
-                        .crop
-                        .and_then(|c| c)
-                        .and_then(|c| serde_json::to_string(&c).ok()),
+                    crop_val.and_then(|c| serde_json::to_string(&c).ok()),
+                    edit_json,
                     sidecar.keywords,
-                ),
-                None => (None, None, None, None, Vec::new()),
+                )
             }
-        } else {
-            (None, None, None, None, Vec::new())
-        };
+            None => (None, None, None, None, None, Vec::new()),
+        }
+    } else {
+        (None, None, None, None, None, Vec::new())
+    };
     let filename = item
         .path
         .file_name()
@@ -1127,6 +1262,7 @@ fn prepare_discovered_upsert(
         initial_flag,
         initial_color_label,
         initial_crop_json,
+        initial_edit_json,
         initial_keywords,
     })
 }

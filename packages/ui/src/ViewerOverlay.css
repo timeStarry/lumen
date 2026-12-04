@@ -1,6 +1,6 @@
 .nl-overlay {
   position: absolute;
-  inset: var(--nl-h-lg) 0 0;
+  inset: var(--nl-h-lg) 0 var(--viewer-bottom-inset, 0px);
   z-index: 4;
   pointer-events: none;
 }
@@ -38,13 +38,13 @@
   align-items: flex-end;
   justify-content: flex-end;
 }
-.immersive-viewer:has(.viewer-controls) .nl-overlay-corner--br,
-.immersive-viewer:has(.nl-video-bar) .nl-overlay:not(.nl-overlay--editing) .nl-overlay-corner--bl,
-.immersive-viewer:has(.nl-video-bar) .nl-overlay:not(.nl-overlay--editing) .nl-overlay-corner--br {
+.immersive-viewer:has(.viewer-controls) .nl-overlay-corner--br {
+  right: var(--nl-s-4);
   bottom: 64px;
 }
-.immersive-viewer.culling .nl-overlay {
-  bottom: var(--cull-strip-height, 0px);
+.immersive-viewer:has(.nl-video-bar) .nl-overlay:not(.nl-overlay--editing) .nl-overlay-corner--bl,
+.immersive-viewer:has(.nl-video-bar) .nl-overlay:not(.nl-overlay--editing) .nl-overlay-corner--br {
+  bottom: 72px;
 }
 .nl-overlay:not(.nl-overlay--editing) .nl-overlay-corner {
   pointer-events: none;

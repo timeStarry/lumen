@@ -1,5 +1,6 @@
 import { Show, createEffect, createMemo, createResource, createSignal, onCleanup, onMount } from 'solid-js';
 import { execute, schedulePreview } from './api';
+import Icon from './Icon';
 import ClippingOverlay from './ClippingOverlay';
 import {
   actualPixelZoom,
@@ -12,7 +13,7 @@ import {
 import { isQueueAbort } from './concurrency';
 import { imageRequestKey, type Asset, type Preview } from './model';
 import { decodedThumbnail, rememberDecodedPreview } from './PhotoView';
-import { loadImage, previewUrl } from './preview-url';
+import { loadImage, previewCrossOrigin, previewUrl } from './preview-url';
 
 export default function ComparePane(props: {
   asset: Asset;
@@ -266,7 +267,15 @@ export default function ComparePane(props: {
             when={decodedThumbnail(props.asset)}
             fallback={<span class="muted">解析中…</span>}
           >
-            {(src) => <img class="photo-placeholder" src={src()} alt="" aria-hidden="true" />}
+            {(src) => (
+              <img
+                class="photo-placeholder"
+                src={src()}
+                crossOrigin={previewCrossOrigin(src())}
+                alt=""
+                aria-hidden="true"
+              />
+            )}
           </Show>
         }
       >
@@ -296,10 +305,16 @@ export default function ComparePane(props: {
         </Show>
         <span class="compare-pane-marks">
           <Show when={props.asset.flag === 'pick'}>
-            <span class="compare-pane-flag pick">留用</span>
+            <span class="compare-pane-flag pick">
+              <Icon name="flag-check" size={12} />
+              留用
+            </span>
           </Show>
           <Show when={props.asset.flag === 'reject'}>
-            <span class="compare-pane-flag reject">淘汰</span>
+            <span class="compare-pane-flag reject">
+              <Icon name="flag-x" size={12} />
+              淘汰
+            </span>
           </Show>
           <Show when={props.asset.rating > 0}>
             <span class="compare-pane-stars">{'★'.repeat(props.asset.rating)}</span>

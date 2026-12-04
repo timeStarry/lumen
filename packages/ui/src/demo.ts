@@ -16,11 +16,137 @@ import {
   type SmartCollectionRules,
 } from './model';
 import { browserAssetFacets, browserAssetList } from './workspace';
+import type { AiPacksSnapshot, AiPackView } from './api';
+import {
+  applySections,
+  defaultRecipe,
+  extractSections,
+  isIdentityRecipe,
+  normalizeRecipe,
+  resetSections,
+  serializeRecipeForApi,
+  type EditPreset,
+  type EditRecipe,
+  type EditSection,
+  type EditSnapshot,
+} from './edit/recipe';
 
 const files = new Map<string, File>();
 const assets = new Map<string, Asset>();
 const demoCollections = new Map<string, Collection>();
 const demoCollectionItems = new Map<string, Set<string>>();
+const demoSnapshots = new Map<string, EditSnapshot>();
+const demoPresets = new Map<string, EditPreset>();
+const demoBatches = new Map<
+  string,
+  {
+    id: string;
+    label: string;
+    source: 'user' | 'auto' | 'ai';
+    undone: boolean;
+    created_at: string;
+    items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }>;
+  }
+>();
+
+let demoRuntimeAvailable = false;
+let demoRuntimePath: string | null = null;
+
+const demoAiPacks: AiPackView[] = [
+  {
+    id: 'sr-2x',
+    display_name: '超分辨率 2× 模型（Real-ESRGAN x2）',
+    category: 'super_res',
+    version: '1.0.0',
+    filename: 'realesrgan_x2.onnx',
+    estimated_bytes: 17_200_000,
+    description: '将照片长宽各放大 2 倍（像素量 4 倍），支持 512×512 羽化分块与 DirectML/CoreML 加速，适合人像、风光大幅输出与裁切补救。',
+    fallback_engine: 'builtin:lanczos_detail',
+    active_engine: 'builtin:lanczos_detail',
+    implemented: true,
+    status: 'not_installed',
+  },
+  {
+    id: 'sr-4x',
+    display_name: '超分辨率 4× 模型（Real-ESRGAN x4）',
+    category: 'super_res',
+    version: '1.0.0',
+    filename: 'realesrgan_x4.onnx',
+    estimated_bytes: 67_000_000,
+    description: '将小尺寸或大幅裁切照片长宽各放大 4 倍（像素量 16 倍），适合低像素老照片、网络图或长焦重裁画面精细重构。',
+    fallback_engine: 'builtin:lanczos_detail',
+    active_engine: 'builtin:lanczos_detail',
+    implemented: true,
+    status: 'not_installed',
+  },
+  {
+    id: 'geocalib-level',
+    display_name: 'GeoCalib 重力场调平',
+    category: 'level',
+    version: '1.0.0',
+    filename: 'geocalib_level_v1.onnx',
+    estimated_bytes: 18_400_000,
+    description: '基于重力场深度学习估计，补充无明显直线或自然风光场景的自动水平与透视调平。',
+    fallback_engine: 'builtin:lsd',
+    active_engine: 'builtin:lsd',
+    implemented: false,
+    status: 'not_installed',
+  },
+  {
+    id: 'fivek-tone',
+    display_name: 'FiveK 白盒色调模型',
+    category: 'tone',
+    version: '1.0.0',
+    filename: 'fivek_tone_v1.onnx',
+    estimated_bytes: 12_600_000,
+    description: '学习专业摄影师调色偏好，直接输出可微调的白盒曝光/高光/阴影/对比度滑块参数。',
+    fallback_engine: 'builtin:oklab',
+    active_engine: 'builtin:oklab',
+    implemented: false,
+    status: 'not_installed',
+  },
+  {
+    id: 'nafnet-denoise',
+    display_name: 'NAFNet 深度高感降噪',
+    category: 'denoise',
+    version: '1.0.0',
+    filename: 'nafnet_denoise_v1.onnx',
+    estimated_bytes: 28_500_000,
+    description: '针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪（支持 DirectML/CoreML 加速），中间底图仅存受管缓存，绝不污染照片目录。',
+    fallback_engine: 'builtin:haar_mad',
+    active_engine: 'builtin:haar_mad',
+    implemented: true,
+    status: 'not_installed',
+  },
+];
+
+function demoAiPacksSnapshot(implementedOnly = true): AiPacksSnapshot {
+  const visible = implementedOnly ? demoAiPacks.filter((p) => p.implemented) : demoAiPacks;
+  const synced = visible.map((p) => ({
+    ...p,
+    active_engine:
+      p.implemented && p.status === 'installed' && demoRuntimeAvailable
+        ? `onnx:${p.id}`
+        : p.fallback_engine,
+  }));
+  const installed = synced.filter((p) => p.status === 'installed');
+  return {
+    runtime: {
+      runtime_available: demoRuntimeAvailable,
+      runtime_managed: demoRuntimeAvailable,
+      runtime_source: demoRuntimeAvailable ? 'managed' : 'none',
+      has_system_runtime: false,
+      runtime_path: demoRuntimePath,
+      runtime_version: demoRuntimeAvailable ? '1.19.2' : null,
+      provider: demoRuntimeAvailable ? 'DirectML' : 'builtin',
+      packs_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop\\ai-packs',
+      cache_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop\\cache\\ai-denoise',
+      installed_count: installed.length,
+      total_installed_bytes: installed.reduce((sum, p) => sum + (p.installed_bytes || 0), 0),
+    },
+    packs: synced,
+  };
+}
 const previewCache = new Map<string, Promise<{ url: string; width: number; height: number }>>();
 const mediaUrlCache = new Map<string, string>();
 const videoPosterCache = new Map<string, HTMLCanvasElement>();
@@ -552,17 +678,574 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         height: Number(params.height),
       };
       if (!validCrop(crop)) throw new Error('裁剪区域超出图像。');
-      asset.crop = crop;
+      const nextEdit = normalizeRecipe(asset.edit, crop);
+      nextEdit.geometry.crop = crop;
+      asset.edit = serializeRecipeForApi(nextEdit);
+      asset.crop = asset.edit?.geometry.crop ?? null;
+      asset.has_edits = Boolean(asset.edit || asset.crop);
       autoSyncDemoSidecar(asset);
       result = { ...asset };
       break;
     }
-    case 'asset.reset_crop':
+    case 'asset.reset_crop': {
       if (!asset) throw new Error('图片不存在。');
+      const nextEdit = normalizeRecipe(asset.edit, null);
+      nextEdit.geometry.crop = null;
+      asset.edit = serializeRecipeForApi(nextEdit);
       asset.crop = null;
+      asset.has_edits = Boolean(asset.edit);
       autoSyncDemoSidecar(asset);
       result = { ...asset };
       break;
+    }
+    case 'edit.get': {
+      if (!asset) throw new Error('图片不存在。');
+      const eff = serializeRecipeForApi(normalizeRecipe(asset.edit, asset.crop));
+      result = {
+        id: asset.id,
+        edit: eff,
+        has_edits: Boolean(eff),
+        external_xmp_advanced: Boolean(asset.external_xmp_advanced),
+      };
+      break;
+    }
+    case 'edit.set': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_UNSUPPORTED: 视频暂不支持调色与裁剪编辑');
+      let next: EditRecipe | null = null;
+      if ('recipe' in params) {
+        next = params.recipe
+          ? serializeRecipeForApi(normalizeRecipe(params.recipe as Partial<EditRecipe>))
+          : null;
+      } else if (params.patch && typeof params.patch === 'object') {
+        const cur = normalizeRecipe(asset.edit, asset.crop);
+        const p = params.patch as Record<string, Record<string, unknown>>;
+        const merged = {
+          ...cur,
+          geometry: { ...cur.geometry, ...(p.geometry || {}) },
+          optics: { ...cur.optics, ...(p.optics || {}) },
+          wb: { ...cur.wb, ...(p.wb || {}) },
+          tone: { ...cur.tone, ...(p.tone || {}) },
+          color: { ...cur.color, ...(p.color || {}) },
+          detail: { ...cur.detail, ...(p.detail || {}) },
+        } as EditRecipe;
+        next = serializeRecipeForApi(normalizeRecipe(merged));
+      }
+      asset.edit = next;
+      asset.crop = next?.geometry.crop ?? null;
+      asset.has_edits = Boolean(next || asset.crop);
+      autoSyncDemoSidecar(asset);
+      result = { ...asset };
+      break;
+    }
+    case 'edit.reset': {
+      if (!asset) throw new Error('图片不存在。');
+      const secs = Array.isArray(params.sections) ? (params.sections as EditSection[]) : [];
+      if (!secs.length || (secs as string[]).includes('all')) {
+        asset.edit = null;
+        asset.crop = null;
+        asset.has_edits = false;
+      } else {
+        const cur = normalizeRecipe(asset.edit, asset.crop);
+        const next = serializeRecipeForApi(resetSections(cur, secs));
+        asset.edit = next;
+        asset.crop = next?.geometry.crop ?? null;
+        asset.has_edits = Boolean(next);
+      }
+      autoSyncDemoSidecar(asset);
+      result = { ...asset };
+      break;
+    }
+    case 'edit.analyze': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_UNSUPPORTED: 视频暂不支持图像诊断分析');
+      const canvas = await canvasFor(asset.id);
+      const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+      let sumL = 0;
+      const total = Math.max(1, canvas.width * canvas.height);
+      for (let i = 0; i < data.length; i += 4) {
+        sumL += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      }
+      const meanLuma = sumL / total;
+      result = {
+        id: asset.id,
+        analysis: { mean_luma: meanLuma },
+        optical: {
+          analyzed_width: canvas.width,
+          analyzed_height: canvas.height,
+          mean_luma: Math.round(meanLuma * 1000) / 1000,
+          is_night_scene: meanLuma < 0.24,
+          skin_ratio: 0,
+          sigma_luma: 0.006,
+          sigma_chroma: 0.003,
+          effective_iso: 200,
+          auto_level: { angle_deg: 0, confidence: 0.2, applied: false, reason: '未检测到清晰水平或垂直参考线' },
+          auto_wb: { temp: 5650, tint: 2, confidence: 0.72, ambient_protected: false },
+          lens_profile: null,
+        },
+      };
+      break;
+    }
+    case 'edit.auto': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_UNSUPPORTED: 视频暂不支持一键智能编辑');
+      const actions = Array.isArray(params.actions) ? (params.actions as string[]) : ['all'];
+      const style = String(params.style || 'natural');
+      const strength = Math.max(0, Math.min(100, Number(params.strength ?? 80))) / 100;
+      const targetParam = typeof params.target_param === 'string' ? params.target_param : null;
+      const shouldApply = params.apply !== false;
+      const canvas = await canvasFor(asset.id);
+      const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+      let sumL = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      const total = Math.max(1, canvas.width * canvas.height);
+      for (let i = 0; i < data.length; i += 4) {
+        sumR += data[i] / 255;
+        sumG += data[i + 1] / 255;
+        sumB += data[i + 2] / 255;
+        sumL += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      }
+      const meanL = sumL / total;
+      const avgR = sumR / total;
+      const avgG = sumG / total;
+      const avgB = sumB / total;
+      const solvedExp = Math.round(Math.max(-1.2, Math.min(1.4, (0.52 - meanL) * 2.2)) * strength * 100) / 100;
+      const solvedContrast = Math.round((style === 'vivid' ? 22 : style === 'portrait' ? 6 : 12) * strength);
+      const solvedVib = Math.round((style === 'vivid' ? 24 : style === 'portrait' ? 8 : 14) * strength);
+      const solvedTemp = Math.round((5500 + (avgB - avgR) * 1400 * strength) / 10) * 10;
+      const solvedTint = Math.round(((avgG - (avgR + avgB) * 0.5) * 80) * strength);
+
+      const next = normalizeRecipe(asset.edit, asset.crop);
+      const appliedActions: string[] = [];
+      const skipped: Record<string, string> = {};
+      if (targetParam) {
+        if (targetParam === 'exposure') next.tone.exposure = solvedExp;
+        else if (targetParam === 'contrast') next.tone.contrast = solvedContrast;
+        else if (targetParam === 'highlights') next.tone.highlights = Math.round(-16 * strength);
+        else if (targetParam === 'shadows') next.tone.shadows = Math.round(18 * strength);
+        else if (targetParam === 'whites') next.tone.whites = Math.round(10 * strength);
+        else if (targetParam === 'blacks') next.tone.blacks = Math.round(-8 * strength);
+        else if (targetParam === 'vibrance') next.color.vibrance = solvedVib;
+        else if (targetParam === 'saturation') next.color.saturation = Math.round(4 * strength);
+        appliedActions.push(`param:${targetParam}`);
+      } else {
+        const hasAll = !actions.length || actions.includes('all');
+        const want = (k: string) => hasAll || actions.includes(k);
+        if (want('wb')) {
+          next.wb.mode = 'custom';
+          next.wb.temp = Math.max(2000, Math.min(15000, solvedTemp));
+          next.wb.tint = Math.max(-150, Math.min(150, solvedTint));
+          appliedActions.push('wb');
+        }
+        if (want('tone')) {
+          next.tone.exposure = solvedExp;
+          next.tone.contrast = solvedContrast;
+          next.tone.highlights = Math.round(-14 * strength);
+          next.tone.shadows = Math.round(16 * strength);
+          appliedActions.push('tone');
+        }
+        if (want('color')) {
+          next.color.vibrance = solvedVib;
+          appliedActions.push('color');
+        }
+        if (want('level')) {
+          skipped.level = '未检测到清晰水平或垂直参考线';
+        }
+        if (want('denoise')) {
+          skipped.denoise = '画面洁净低噪，已保持零降噪以保留细节';
+        }
+        if (want('optics')) {
+          skipped.optics = '未在内置镜头库中匹配到 EXIF 镜头信息';
+        }
+      }
+      if (shouldApply) {
+        asset.edit = serializeRecipeForApi(next);
+        asset.crop = asset.edit?.geometry.crop ?? null;
+        asset.has_edits = Boolean(asset.edit || asset.crop);
+        autoSyncDemoSidecar(asset);
+      }
+      result = {
+        id: asset.id,
+        applied: shouldApply,
+        asset: { ...asset },
+        recipe: next,
+        applied_actions: appliedActions,
+        skipped,
+        optical: {
+          analyzed_width: canvas.width,
+          analyzed_height: canvas.height,
+          mean_luma: Math.round(meanL * 1000) / 1000,
+          is_night_scene: meanL < 0.24,
+          skin_ratio: 0,
+          sigma_luma: 0.006,
+          sigma_chroma: 0.003,
+          effective_iso: 200,
+          auto_level: { angle_deg: 0, confidence: 0.2, applied: false, reason: skipped.level ?? null },
+          auto_wb: { temp: solvedTemp, tint: solvedTint, confidence: 0.72, ambient_protected: false },
+          lens_profile: null,
+        },
+      };
+      break;
+    }
+    case 'edit.batch_auto': {
+      const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
+      const batchId = crypto.randomUUID();
+      const items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }> = [];
+      const skipped: string[] = [];
+      for (const targetId of [...new Set(ids)]) {
+        const target = assets.get(targetId);
+        if (!target) throw new Error(`图片 ${targetId} 不存在。`);
+        if (target.kind === 'video') {
+          skipped.push(targetId);
+          continue;
+        }
+        items.push({
+          id: targetId,
+          beforeEdit: target.edit ? normalizeRecipe(target.edit) : null,
+          beforeCrop: target.crop ? { ...target.crop } : null,
+        });
+        const next = normalizeRecipe(target.edit, target.crop);
+        next.tone.exposure = 0.25;
+        next.tone.contrast = 12;
+        next.color.vibrance = 14;
+        target.edit = serializeRecipeForApi(next);
+        target.crop = target.edit?.geometry.crop ?? null;
+        target.has_edits = Boolean(target.edit || target.crop);
+        autoSyncDemoSidecar(target);
+      }
+      if (items.length) {
+        demoBatches.set(batchId, {
+          id: batchId,
+          label: String(params.label || '批量一键优化'),
+          source: (params.source as 'user' | 'auto' | 'ai') || 'auto',
+          undone: false,
+          created_at: new Date().toISOString(),
+          items,
+        });
+      }
+      result = { batch_id: items.length ? batchId : null, updated: items.length, skipped };
+      break;
+    }
+    case 'edit.batch_apply': {
+      const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
+      const secs = Array.isArray(params.sections) ? (params.sections as EditSection[]) : [];
+      const srcRecipe = params.recipe
+        ? normalizeRecipe(params.recipe as Partial<EditRecipe>)
+        : null;
+      const batchId = crypto.randomUUID();
+      const items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }> = [];
+      const skipped: string[] = [];
+      for (const id of ids) {
+        const target = assets.get(id);
+        if (!target) continue;
+        if (target.kind === 'video') {
+          skipped.push(id);
+          continue;
+        }
+        const beforeEdit = target.edit ? normalizeRecipe(target.edit) : null;
+        const beforeCrop = target.crop ? { ...target.crop } : null;
+        items.push({ id, beforeEdit, beforeCrop });
+        let next: EditRecipe | null = null;
+        if (params.recipe === null) {
+          next = secs.length
+            ? serializeRecipeForApi(resetSections(normalizeRecipe(target.edit, target.crop), secs))
+            : null;
+        } else if (srcRecipe) {
+          next = secs.length
+            ? serializeRecipeForApi(applySections(normalizeRecipe(target.edit, target.crop), srcRecipe, secs))
+            : serializeRecipeForApi(srcRecipe);
+        } else if (params.patch && typeof params.patch === 'object') {
+          const cur = normalizeRecipe(target.edit, target.crop);
+          const p = params.patch as Record<string, Record<string, unknown>>;
+          const merged = {
+            ...cur,
+            geometry: { ...cur.geometry, ...(p.geometry || {}) },
+            optics: { ...cur.optics, ...(p.optics || {}) },
+            wb: { ...cur.wb, ...(p.wb || {}) },
+            tone: { ...cur.tone, ...(p.tone || {}) },
+            curve: { ...cur.curve, ...(p.curve || {}) },
+            color: { ...cur.color, ...(p.color || {}) },
+            detail: { ...cur.detail, ...(p.detail || {}) },
+          } as EditRecipe;
+          next = serializeRecipeForApi(normalizeRecipe(merged));
+        }
+        target.edit = next;
+        target.crop = next?.geometry.crop ?? null;
+        target.has_edits = Boolean(next || target.crop);
+        autoSyncDemoSidecar(target);
+      }
+      if (items.length) {
+        demoBatches.set(batchId, {
+          id: batchId,
+          label: String(params.label || '批量编辑'),
+          source: (params.source as 'user' | 'auto' | 'ai') || 'user',
+          undone: false,
+          created_at: new Date().toISOString(),
+          items,
+        });
+      }
+      result = { batch_id: items.length ? batchId : null, updated: items.length, skipped };
+      break;
+    }
+    case 'ai.packs.list':
+    case 'ai.packs.verify': {
+      const implOnly = params.implemented_only !== false;
+      result = demoAiPacksSnapshot(implOnly);
+      break;
+    }
+    case 'ai.packs.install': {
+      const packId = String(params.id || '');
+      const pack = demoAiPacks.find((p) => p.id === packId);
+      if (!pack) throw new Error(`未知扩展包：${packId}`);
+      pack.status = 'installed';
+      pack.installed_bytes = pack.estimated_bytes;
+      pack.sha256 = 'a'.repeat(64);
+      pack.installed_at = new Date().toISOString();
+      pack.source_label = `local:${String(params.path || pack.filename)}`;
+      pack.issue = null;
+      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot(params.implemented_only !== false) };
+      break;
+    }
+    case 'ai.packs.remove': {
+      const packId = String(params.id || '');
+      const pack = demoAiPacks.find((p) => p.id === packId);
+      if (!pack) throw new Error(`未知扩展包：${packId}`);
+      pack.status = 'not_installed';
+      pack.installed_bytes = null;
+      pack.sha256 = null;
+      pack.installed_at = null;
+      pack.source_label = null;
+      pack.issue = null;
+      result = { pack: { ...pack }, snapshot: demoAiPacksSnapshot(params.implemented_only !== false) };
+      break;
+    }
+    case 'ai.runtime.install': {
+      demoRuntimeAvailable = true;
+      demoRuntimePath = `browser-demo/ai-packs/runtime/${String(params.path || 'onnxruntime.dll').split(/[\\/]/).pop()}`;
+      const snap = demoAiPacksSnapshot(true);
+      result = { runtime: snap.runtime, snapshot: snap };
+      break;
+    }
+    case 'ai.runtime.remove': {
+      demoRuntimeAvailable = false;
+      demoRuntimePath = null;
+      const snap = demoAiPacksSnapshot(true);
+      result = { runtime: snap.runtime, snapshot: snap };
+      break;
+    }
+    case 'asset.super_res.prepare': {
+      if (!asset) throw new Error('E_NOT_FOUND: 找不到指定照片');
+      if (asset.kind === 'video') throw new Error('E_INVALID: 视频文件暂不支持超分辨率放大');
+      const scale = Number(params.scale) === 4 ? 4 : 2;
+      const checkOnly = Boolean(params.check_only);
+      const srcW = asset.width || 4000;
+      const srcH = asset.height || 2667;
+      const dstW = srcW * scale;
+      const dstH = srcH * scale;
+      if (dstW > 16384 || dstH > 16384 || dstW * dstH > 150_000_000) {
+        throw new Error('E_LIMIT: 输出分辨率超出安全上限（16384 px / 150 MP）');
+      }
+      const key = `${asset.id}:${scale}`;
+      const cached = demoSrPrepared.has(key);
+      if (checkOnly && !cached) {
+        throw new Error('E_CACHE_MISS: 超分辨率底图尚未生成');
+      }
+      demoSrPrepared.add(key);
+      const packId = scale === 4 ? 'sr-4x' : 'sr-2x';
+      const installed =
+        demoAiPacks.some((p) => p.id === packId && p.status === 'installed') &&
+        demoRuntimeAvailable;
+      result = {
+        cached,
+        source_width: srcW,
+        source_height: srcH,
+        width: dstW,
+        height: dstH,
+        scale,
+        engine: installed ? `onnx:${packId}` : 'builtin:lanczos_detail',
+        execution_provider: installed ? 'DirectML' : 'builtin',
+        fallback_reason: installed ? null : '未安装 ONNX Runtime 与模型包',
+      };
+      break;
+    }
+    case 'asset.super_res': {
+      if (!asset) throw new Error('图片不存在。');
+      if (asset.kind === 'video') throw new Error('E_INVALID: 视频文件暂不支持超分辨率放大');
+      const scale = Number(params.scale) === 4 ? 4 : 2;
+      const fmt = String(params.format || 'jpg');
+      const ext = fmt === 'png' ? 'png' : fmt === 'tiff' ? 'tiff' : 'jpg';
+      const srcCanvas = applyCrop(await canvasFor(asset.id), asset.crop);
+      const dstW = srcCanvas.width * scale;
+      const dstH = srcCanvas.height * scale;
+      if (dstW > 16384 || dstH > 16384 || dstW * dstH > 150_000_000) {
+        throw new Error(`E_LIMIT: ${scale}× 输出尺寸超过安全上限（16384 px / 150 MP）`);
+      }
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = Math.min(dstW, 4096);
+      outCanvas.height = Math.min(dstH, 4096);
+      const ctx = outCanvas.getContext('2d')!;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(srcCanvas, 0, 0, outCanvas.width, outCanvas.height);
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        outCanvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('浏览器演示无法编码超分图'))),
+          ext === 'png' ? 'image/png' : 'image/jpeg',
+          0.95,
+        ),
+      );
+      const stem = asset.filename.replace(/\.[^.]+$/, '');
+      const newName = `${stem}_SR${scale}x.${ext}`;
+      const newId = crypto.randomUUID();
+      const newFile = new File([blob], newName, { type: blob.type || 'image/jpeg' });
+      files.set(newId, newFile);
+      const newAsset: Asset = {
+        ...asset,
+        id: newId,
+        filename: newName,
+        path: `${asset.path.replace(/[^\\/]+$/, '')}${newName}`,
+        extension: ext,
+        kind: 'raster',
+        size: newFile.size,
+        width: dstW,
+        height: dstH,
+        edit: null,
+        crop: null,
+        has_edits: false,
+        flag: 'none',
+        variants: undefined,
+        modified_at: new Date().toISOString(),
+      };
+      assets.set(newId, newAsset);
+      const packId = scale === 4 ? 'sr-4x' : 'sr-2x';
+      const pack = demoAiPacks.find((p) => p.id === packId);
+      const useOnnx = Boolean(demoRuntimeAvailable && pack?.status === 'installed');
+      result = {
+        result: {
+          path: newAsset.path,
+          source_width: srcCanvas.width,
+          source_height: srcCanvas.height,
+          width: dstW,
+          height: dstH,
+          scale,
+          format: ext,
+          engine: useOnnx ? `onnx:${packId}` : 'builtin:lanczos_detail',
+          execution_provider: useOnnx ? 'DirectML' : 'builtin',
+          fallback_reason: useOnnx ? null : '未安装 ONNX Runtime 与超分模型包',
+          tiles: Math.max(1, Math.ceil(srcCanvas.width / 512) * Math.ceil(srcCanvas.height / 512)),
+        },
+        asset: newAsset,
+      };
+      break;
+    }
+    case 'edit.batch_undo': {
+      const batchId = String(params.batch_id || '');
+      const entry = demoBatches.get(batchId);
+      if (!entry) throw new Error('E_NOT_FOUND: Edit batch does not exist');
+      if (entry.undone) throw new Error('E_CONFLICT: Edit batch has already been undone');
+      let restored = 0;
+      for (const item of entry.items) {
+        const target = assets.get(item.id);
+        if (!target) continue;
+        target.edit = item.beforeEdit;
+        target.crop = item.beforeCrop;
+        target.has_edits = Boolean(item.beforeEdit || item.beforeCrop);
+        autoSyncDemoSidecar(target);
+        restored++;
+      }
+      entry.undone = true;
+      result = { batch_id: batchId, restored };
+      break;
+    }
+    case 'edit.batch_list': {
+      result = [...demoBatches.values()]
+        .reverse()
+        .map((b) => ({
+          id: b.id,
+          label: b.label,
+          source: b.source,
+          count: b.items.length,
+          undone: b.undone,
+          created_at: b.created_at,
+        }));
+      break;
+    }
+    case 'edit.snapshot.list': {
+      const aid = String(params.asset_id || '');
+      result = [...demoSnapshots.values()]
+        .filter((s) => s.asset_id === aid)
+        .reverse();
+      break;
+    }
+    case 'edit.snapshot.create': {
+      const target = assets.get(String(params.asset_id || ''));
+      if (!target) throw new Error('图片不存在。');
+      const snap: EditSnapshot = {
+        id: crypto.randomUUID(),
+        asset_id: target.id,
+        name: String(params.name || '快照'),
+        source: (params.source as 'user' | 'auto' | 'ai') || 'user',
+        edit: serializeRecipeForApi(normalizeRecipe(target.edit, target.crop)),
+        created_at: new Date().toISOString(),
+      };
+      demoSnapshots.set(snap.id, snap);
+      result = snap;
+      break;
+    }
+    case 'edit.snapshot.restore': {
+      const snap = demoSnapshots.get(String(params.id || ''));
+      if (!snap) throw new Error('快照不存在。');
+      const target = assets.get(snap.asset_id);
+      if (!target) throw new Error('图片不存在。');
+      target.edit = snap.edit ? normalizeRecipe(snap.edit) : null;
+      target.crop = target.edit?.geometry.crop ?? null;
+      target.has_edits = Boolean(target.edit || target.crop);
+      result = { ...target };
+      break;
+    }
+    case 'edit.snapshot.delete': {
+      const sid = String(params.id || '');
+      demoSnapshots.delete(sid);
+      result = { id: sid, deleted: true };
+      break;
+    }
+    case 'edit.preset.list': {
+      result = [...demoPresets.values()];
+      break;
+    }
+    case 'edit.preset.save': {
+      const pid = (params.id as string) || crypto.randomUUID();
+      const now = new Date().toISOString();
+      const sections = (
+        Array.isArray(params.sections) && params.sections.length
+          ? params.sections
+          : ['wb', 'tone', 'color', 'detail']
+      ) as EditSection[];
+      const recipe = extractSections(
+        normalizeRecipe(params.recipe as Partial<EditRecipe>),
+        sections,
+      );
+      const preset: EditPreset = {
+        id: pid,
+        name: String(params.name || '预设'),
+        category: String(params.category || '自定义'),
+        recipe: isIdentityRecipe(recipe) ? defaultRecipe() : recipe,
+        sections,
+        created_at: demoPresets.get(pid)?.created_at || now,
+        updated_at: now,
+      };
+      demoPresets.set(pid, preset);
+      result = preset;
+      break;
+    }
+    case 'edit.preset.delete': {
+      const pid = String(params.id || '');
+      demoPresets.delete(pid);
+      result = { id: pid, deleted: true };
+      break;
+    }
     case 'asset.preview': {
       const tier = demoTier(params);
       if (!asset || !files.has(asset.id))
@@ -820,6 +1503,8 @@ function renderDemoPreview(
   }
   return entry;
 }
+const demoSrPrepared = new Set<string>();
+
 /** Browser demo counterpart of the desktop `neb` protocol URL. */
 export async function demoPreviewUrl(
   id: string,
@@ -827,7 +1512,9 @@ export async function demoPreviewUrl(
   uncropped = false,
   revision = 0,
   preferRaw = false,
+  superResScale: 1 | 2 | 4 = 1,
 ): Promise<string> {
+  void superResScale;
   return (await renderDemoPreview(id, tier, uncropped, revision, preferRaw)).url;
 }
 

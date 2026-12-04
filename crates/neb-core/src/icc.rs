@@ -6,7 +6,7 @@ use exif::{In, Tag, Value};
 use image::RgbImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KnownGamut {
+pub enum KnownGamut {
     Srgb,
     DisplayP3,
     AdobeRgb,
@@ -139,7 +139,7 @@ pub(crate) fn convert_rgb_image(rgb: &mut RgbImage, from: KnownGamut, to: KnownG
 }
 
 #[inline]
-fn srgb_to_linear(u: f32) -> f32 {
+pub(crate) fn srgb_to_linear(u: f32) -> f32 {
     if u <= 0.04045 {
         u / 12.92
     } else {
@@ -148,7 +148,7 @@ fn srgb_to_linear(u: f32) -> f32 {
 }
 
 #[inline]
-fn linear_to_srgb(l: f32) -> f32 {
+pub(crate) fn linear_to_srgb(l: f32) -> f32 {
     if l <= 0.003_130_8 {
         l * 12.92
     } else {
@@ -156,8 +156,25 @@ fn linear_to_srgb(l: f32) -> f32 {
     }
 }
 
+#[inline]
+pub(crate) fn gamut_to_linear(u: f32, gamut: KnownGamut) -> f32 {
+    match gamut {
+        KnownGamut::Srgb | KnownGamut::DisplayP3 => srgb_to_linear(u),
+        KnownGamut::AdobeRgb => u.max(0.0).powf(563.0 / 256.0),
+    }
+}
+
+#[inline]
+pub(crate) fn linear_to_gamut(l: f32, gamut: KnownGamut) -> f32 {
+    let clamped = l.clamp(0.0, 1.0);
+    match gamut {
+        KnownGamut::Srgb | KnownGamut::DisplayP3 => linear_to_srgb(clamped),
+        KnownGamut::AdobeRgb => clamped.powf(256.0 / 563.0),
+    }
+}
+
 #[allow(clippy::excessive_precision)]
-fn rgb_to_xyz_d65(gamut: KnownGamut) -> [[f32; 3]; 3] {
+pub(crate) fn rgb_to_xyz_d65(gamut: KnownGamut) -> [[f32; 3]; 3] {
     match gamut {
         KnownGamut::Srgb => [
             [0.412_456_4, 0.357_576_1, 0.180_437_5],
@@ -178,7 +195,7 @@ fn rgb_to_xyz_d65(gamut: KnownGamut) -> [[f32; 3]; 3] {
 }
 
 #[allow(clippy::excessive_precision)]
-fn xyz_d65_to_rgb(gamut: KnownGamut) -> [[f32; 3]; 3] {
+pub(crate) fn xyz_d65_to_rgb(gamut: KnownGamut) -> [[f32; 3]; 3] {
     match gamut {
         KnownGamut::Srgb => [
             [3.240_454_2, -1.537_138_5, -0.498_531_4],
@@ -198,7 +215,7 @@ fn xyz_d65_to_rgb(gamut: KnownGamut) -> [[f32; 3]; 3] {
     }
 }
 
-fn mul3x3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn mul3x3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let mut out = [[0.0_f32; 3]; 3];
     for r in 0..3 {
         for c in 0..3 {

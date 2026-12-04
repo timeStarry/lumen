@@ -1,7 +1,7 @@
 import { For, Show, createMemo, createSignal, type JSX } from 'solid-js';
 import Icon from './Icon';
 import OverflowMenu from './OverflowMenu';
-import { previewUrl } from './preview-url';
+import { previewCrossOrigin, previewUrl } from './preview-url';
 import { Badge, Button, EmptyState, PageHeader, StatusDot } from './ui';
 import type { MenuEntry } from './ui';
 import type { Library } from './model';
@@ -241,7 +241,15 @@ function Cover(props: { id: string }) {
   void Promise.resolve(previewUrl({ id: props.id }, 't256')).then(setSrc, () => undefined);
   return (
     <Show when={src()} fallback={<i />}>
-      {(url) => <img src={url()} alt="" loading="lazy" draggable={false} />}
+      {(url) => (
+        <img
+          src={url()}
+          crossOrigin={previewCrossOrigin(url())}
+          alt=""
+          loading="lazy"
+          draggable={false}
+        />
+      )}
     </Show>
   );
 }

@@ -8,7 +8,7 @@ test('real browser files support review, crop invalidation, reset and JPEG expor
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/');
   await expect(page.getByRole('heading', { name: '图片库尚无照片' })).toBeVisible();
-  await expect(page.getByText('浏览器演示', { exact: true })).toBeVisible();
+  await expect(page.getByText('演示', { exact: true })).toBeVisible();
   await page.screenshot({ path: 'test-results/workspace-empty.png' });
   const encoded = await page.evaluate(() => {
     const canvas = document.createElement('canvas');
@@ -44,18 +44,15 @@ test('real browser files support review, crop invalidation, reset and JPEG expor
   await expect(viewer).toBeVisible();
   await expect(viewer.getByRole('complementary')).not.toBeVisible();
   await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 800);
-  await viewer.getByRole('button', { name: '裁剪（C）', exact: true }).click();
-  await viewer.getByLabel('左侧').fill('25');
-  await viewer.getByLabel('宽度').fill('50');
-  await viewer.getByRole('button', { name: '保存裁剪' }).click();
-  await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 400);
+  await viewer.getByRole('button', { name: '编辑（E）', exact: true }).click();
+  await viewer.getByTestId('edit-panel').getByRole('button', { name: '裁剪（R）', exact: true }).click();
+  await expect(viewer.getByTestId('crop-canvas')).toBeVisible();
+  await viewer.getByRole('group', { name: '裁切画幅比例' }).getByRole('button', { name: '1:1' }).click();
+  await viewer.getByTestId('edit-panel').getByRole('button', { name: '完成裁剪', exact: true }).click();
+  await viewer.getByTestId('edit-panel').getByRole('button', { name: '完成', exact: true }).click();
+  await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 600);
   await expect(viewer.locator('.histogram-source')).toHaveCount(0);
   await page.screenshot({ path: 'test-results/workspace-cropped.png' });
-  await viewer.getByRole('button', { name: '裁剪（C）', exact: true }).click();
-  await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 800);
-  await expect(viewer.getByLabel('左侧')).toHaveValue('25');
-  await viewer.getByRole('button', { name: '退出裁剪' }).click();
-  await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 400);
   const originalDownloadEvent = page.waitForEvent('download');
   await viewer.locator('.nl-viewer-bar').getByRole('button', { name: '更多' }).click();
   await page.getByRole('menuitem', { name: '导出原片…' }).click();
@@ -67,21 +64,22 @@ test('real browser files support review, crop invalidation, reset and JPEG expor
 
   const downloadEvent = page.waitForEvent('download');
   await viewer.locator('.nl-viewer-bar').getByRole('button', { name: '更多' }).click();
-  await page.getByRole('menuitem', { name: '导出 JPEG…' }).click();
-  const exportDialog = page.getByRole('dialog', { name: '导出 JPEG 交付件' });
+  await page.getByRole('menuitem', { name: '导出成片（JPEG）…' }).click();
+  const exportDialog = page.getByRole('dialog', { name: '导出成片（JPEG）' });
   await expect(exportDialog).toBeVisible();
   // Verify the ExportDialog <Select> inside Viewer does not render a nested double focus ring.
   const presetCombo = exportDialog.getByLabel('导出预设');
   await presetCombo.focus();
   const focusOutline = await presetCombo.evaluate((el) => getComputedStyle(el).outlineStyle);
   expect(focusOutline).toBe('none');
-  await exportDialog.getByRole('button', { name: '导出 JPEG', exact: true }).click();
+  await exportDialog.getByRole('button', { name: '导出成片', exact: true }).click();
   const download = await downloadEvent;
   expect(download.suggestedFilename()).toBe('review-fixture-edited.jpg');
   const data = await fs.readFile((await download.path())!);
   expect(data[0]).toBe(0xff);
   expect(data[1]).toBe(0xd8);
   expect(data.length).toBeGreaterThan(500);
+  await viewer.getByRole('button', { name: '影像信息（I）' }).click();
   await viewer.getByRole('button', { name: '重置', exact: true }).click();
   await expect(page.locator('.main-photo')).toHaveJSProperty('naturalWidth', 800);
   await expect(viewer.locator('.histogram-source')).toHaveCount(0);

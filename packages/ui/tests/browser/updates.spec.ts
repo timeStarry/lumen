@@ -86,7 +86,10 @@ async function openSettings(page: Page) {
     .getByRole('navigation', { name: '主导航' })
     .getByRole('button', { name: '设置', exact: true })
     .click();
-  await page.getByRole('tab', { name: '关于', exact: true }).click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: /^关于/ })
+    .click();
   return page.getByRole('region', { name: 'Lumen' });
 }
 
@@ -193,7 +196,10 @@ test('workspace update bar stays compact and dismissing preserves the settings b
   // Pending update remains indicated on the Settings rail icon and actionable inside About.
   await expect(settingsBtn).toHaveAttribute('data-has-update', 'true');
   await settingsBtn.click();
-  await page.getByRole('tab', { name: '关于', exact: true }).click();
+  await page
+    .getByRole('navigation', { name: '设置导航' })
+    .getByRole('button', { name: /^关于/ })
+    .click();
   await expect(page.getByRole('region', { name: 'Lumen 0.2.0 可用' })).toBeVisible();
   await expect(page.locator('.update-bar')).toHaveCount(0);
 });

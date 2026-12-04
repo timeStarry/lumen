@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_PACKAGES = {
     "neb-app", "neb-cli", "neb-core", "neb-ingest", "neb-service", "neb-storage"
 }
-MINIMUM_COUNTS = {"rust_passed": 299, "ui_unit": 129, "edge_workflows": 141}
+MINIMUM_COUNTS = {"rust_passed": 380, "ui_unit": 230, "edge_workflows": 175}
 PASSING_CHECKS = (
     "clippy", "fmt", "tsc", "production_build", "windows_release_and_nsis"
 )
@@ -232,6 +232,7 @@ def check_macos_updater_archive(path: Path) -> dict[str, int | str]:
     required_members = {
         "Lumen.app/Contents/Info.plist",
         "Lumen.app/Contents/MacOS/lumen",
+        "Lumen.app/Contents/MacOS/lumen-cli",
         "Lumen.app/Contents/_CodeSignature/CodeResources",
     }
     missing = sorted(required_members - members)
@@ -326,9 +327,11 @@ def package(args: argparse.Namespace) -> dict:
     ).hexdigest()
     target = resolve_path(args.target_dir) / "release"
     exe_source = target / "lumen.exe"
+    cli_source = target / "lumen-cli.exe"
     installer_name = f"Lumen_{args.version}_x64-setup.exe"
     installer_source = target / "bundle/nsis" / installer_name
     exe_record = check_executable(exe_source, newest_input)
+    cli_record = check_executable(cli_source, newest_input)
     installer_record = check_executable(installer_source, newest_input)
     signature_name = f"{installer_name}.sig"
     signature_source = installer_source.with_name(signature_name)
@@ -354,6 +357,7 @@ def package(args: argparse.Namespace) -> dict:
     source_paths = (
         validation_path,
         exe_source,
+        cli_source,
         installer_source,
         signature_source,
         macos_dmg_source,
@@ -397,15 +401,16 @@ def package(args: argparse.Namespace) -> dict:
         "source": identity,
         "unsigned": verification["unsigned"],
         "application": {"filename": "Lumen.exe", **exe_record},
+        "cli": {"filename": "lumen-cli.exe", **cli_record},
         "data_storage": "system_application_data_directory",
         "requirements": ["Microsoft Edge WebView2 Runtime"],
     }
     readme = (
         f"Lumen {args.version} · Windows x64\n\n"
-        "解压后运行 Lumen.exe；需要 Microsoft Edge WebView2 Runtime。\n"
+        "解压后运行 Lumen.exe（同目录附带命令行工具 lumen-cli.exe）；需要 Microsoft Edge WebView2 Runtime。\n"
         "独立程序仍使用系统应用数据目录保存图库索引、设置和缓存，"
         "不会将用户数据保存在本 ZIP 内，也不是随程序目录携带数据的便携数据模式。\n"
-        "原片默认只读；导入保留来源，裁剪保存配方，导出生成新文件。\n"
+        "原片默认只读；导入保留来源，裁剪与调色保存无损配方，导出生成新文件。\n"
         "本包不含用户数据库、照片、连接配置、凭据或测试日志。\n"
         f"源码标签：{identity['tag']}\n提交：{identity['commit']}\n"
         f"Windows 代码签名：{'未签名' if verification['unsigned'] else '已签名（见发布验证）'}\n"
@@ -415,6 +420,7 @@ def package(args: argparse.Namespace) -> dict:
     contents = {"README.txt": readme, "manifest.json": json_bytes(runtime)}
     member_records = {
         "Lumen.exe": exe_record,
+        "lumen-cli.exe": cli_record,
         **{
             name: {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
             for name, content in contents.items()
@@ -452,6 +458,7 @@ def package(args: argparse.Namespace) -> dict:
     archive = output / archive_name
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
         bundle.write(exe_source, "Lumen.exe")
+        bundle.write(cli_source, "lumen-cli.exe")
         for name, content in sorted(contents.items()):
             bundle.writestr(name, content)
     with zipfile.ZipFile(archive) as bundle:
@@ -466,6 +473,7 @@ def package(args: argparse.Namespace) -> dict:
             with bundle.open(name) as stream:
                 require(stream_digest(stream) == record["sha256"], f"ZIP member hash differs: {name}")
     require(info(exe_source) == exe_record, "Application changed during ZIP creation")
+    require(info(cli_source) == cli_record, "CLI changed during ZIP creation")
     archive_record = info(archive)
     manifest = {
         "schema_version": 1,
@@ -481,6 +489,7 @@ def package(args: argparse.Namespace) -> dict:
         "unsigned": verification["unsigned"],
         "artifacts": {
             "application": {"archive_member": "Lumen.exe", **exe_record},
+            "cli": {"archive_member": "lumen-cli.exe", **cli_record},
             "installer": {"filename": installer_name, **installer_record},
             "updater_signature": {"filename": signature_name, **signature_record},
             "portable_archive": {"filename": archive_name, **archive_record},
@@ -521,6 +530,7 @@ def package(args: argparse.Namespace) -> dict:
     require(info(macos_sig_source) == macos_sig_record, "macOS updater signature source changed while packaging")
     require(notes_path.read_bytes() == notes_raw, "Release notes source changed while packaging")
     require(info(exe_source) == exe_record, "Application source changed while packaging")
+    require(info(cli_source) == cli_record, "CLI source changed while packaging")
     require(digest(validation_path) == validation_sha, "Validation changed while packaging")
     assert_clean()
     require(source_identity() == {key: identity[key] for key in ("commit", "tree")}, "HEAD changed while packaging")

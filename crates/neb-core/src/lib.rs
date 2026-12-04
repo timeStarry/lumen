@@ -3,10 +3,14 @@
 //! Originals are read-only. Editing stores normalized recipes in SQLite; only
 //! explicit exports create a new file. A catalog remains usable offline.
 
+pub mod ai_packs;
+pub mod auto_edit;
 pub mod cache;
 pub mod capture_time;
 mod catalog;
 mod cr3;
+pub mod denoise_ai;
+pub mod edit;
 mod embedded_preview;
 mod focus_points;
 mod icc;
@@ -19,24 +23,53 @@ mod macos_imageio;
 mod macos_video;
 mod model;
 mod nikon_raw;
+pub mod ort_runtime;
+pub mod pipeline;
 pub mod preview;
 pub mod recycle;
 mod remote_exif;
+pub mod super_res;
 pub mod video;
 pub mod xmp;
 
+pub use ai_packs::{
+    find_pack_spec, AiPackCategory, AiPackManager, AiPackSpec, AiPackStatus, AiPackView,
+    AiPacksSnapshot, AiRuntimeStatus, AI_PACK_CATALOG,
+};
+pub use auto_edit::{
+    analyze_optical_image, match_lens_profile, run_auto_edit, AutoEditOptions, AutoEditReport,
+    AutoLevelEstimate, AutoStyle, AutoWbEstimate, LensProfileMatch, OklabPercentiles,
+    OpticalAnalysis,
+};
 pub use cache::{CacheLease, CacheManager, Reservation};
 pub use catalog::{compute_xmp_update, Core, PendingXmpUpdate};
+pub use edit::{
+    build_curve_lut, constrain_rotated_crop, ColorEdit, CurveEdit, DetailEdit, EditRecipe,
+    GeometryEdit, OpticsEdit, ToneEdit, WhiteBalanceEdit, EDIT_RECIPE_VERSION,
+};
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};
+pub use icc::KnownGamut;
 pub use imaging::{
-    downsample_preview, export_original_file, export_original_from_reader, fallback_video_slate,
-    histogram_from_jpeg, remote_preview, remote_preview_bundle, stream_preview_from_bytes,
-    ExportColorSpace, ExportOptions,
+    analyze_image_file, analyze_optical_file, analyze_optical_jpeg, apply_edit_to_preview_jpeg,
+    downsample_preview, encode_srgb_jpeg, export_original_file, export_original_from_reader,
+    export_with_edit, fallback_video_slate, histogram_from_jpeg, prepare_super_res_base_for_path,
+    preview_super_res_base_cached, preview_with_edit, remote_preview, remote_preview_bundle,
+    render_ai_proxy, render_ai_proxy_from_jpeg, render_contact_sheet_from_jpegs,
+    render_edited_rgb_from_jpeg, stream_preview_from_bytes, AiProxyRender, ExportColorSpace,
+    ExportOptions, PreparedSuperResBase,
 };
 pub use ingest_records::{Card, CardIdentity, ImportBatch, ImportPreset};
-pub use model::{Asset, Collection, Crop, Library, Location, ScanProgress, ScanReport};
+pub use model::{
+    Asset, Collection, Crop, EditBatchSummary, EditPreset, EditSnapshot, Library, Location,
+    ScanProgress, ScanReport,
+};
+pub use pipeline::{AiProxyProfile, ImageAnalysis};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
+pub use super_res::{
+    super_res_file, validate_output_bounds, SuperResFormat, SuperResOptions, SuperResOutputMode,
+    SuperResProgress, SuperResRenderResult, MAX_SR_OUTPUT_EDGE, MAX_SR_OUTPUT_PIXELS,
+};
 
 pub fn image_kind(extension: &str) -> Option<&'static str> {
     imaging::kind(extension)
@@ -73,7 +106,7 @@ pub fn capabilities() -> serde_json::Value {
         "catalog": "sqlite_fts5",
         "raster": raster,
         "raw": {
-            "engine": "rawloader 0.37.2 + rawler 0.8.0 (Nikon Z5 II) + bounded CR3/TIFF embedded preview",
+            "engine": "rawloader 0.37.2 + rawler 0.8.0 (Nikon Z5 II / Nikon Z 30) + bounded CR3/TIFF embedded preview",
             "mode": "embedded_camera_jpeg_default_with_optional_sensor_demosaic",
             "preview_fallback": "bounded_standard_tiff_and_cr3_embedded_jpeg; viewing and rendered RGB histograms only",
             "formats": ["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "raw"],
@@ -87,7 +120,32 @@ pub fn capabilities() -> serde_json::Value {
             "mode": "explicit recorded area coordinates, normalized to oriented full image",
             "limitations": "JPEG/classic TIFF only; selected area does not confirm achieved focus. Other vendors/versions and point-grid-only records are unsupported. No inferred positions or private MakerNote fields are returned."
         },
-        "editing": ["normalized_non_destructive_crop", "reset_crop", "jpeg_export_no_overwrite", "xmp_sidecar_sync"],
+        "editing": [
+            "normalized_non_destructive_crop",
+            "straighten_and_rotate",
+            "linear_tone_and_wb",
+            "oklab_color",
+            "wavelet_denoise_and_sharpen",
+            "optics_correction",
+            "edit_snapshots",
+            "edit_presets",
+            "atomic_edit_batch_undo",
+            "reset_crop",
+            "jpeg_export_no_overwrite",
+            "xmp_sidecar_sync",
+            "auto_edit_builtin",
+            "optional_ai_packs"
+        ],
+        "ai_packs": {
+            "managed_only": true,
+            "catalog_ids": ai_packs::AI_PACK_CATALOG.iter().map(|p| p.id).collect::<Vec<_>>(),
+            "fallback": "builtin_pure_rust"
+        },
+        "cli": {
+            "binary": "lumen-cli",
+            "skill_command": "lumen-cli skill",
+            "vision_profiles": ["ai-triage", "ai-edit", "ai-detail"]
+        },
         "export": {
             "formats": ["jpeg"],
             "color_spaces": ["preserve", "srgb", "display_p3", "adobe_rgb"],

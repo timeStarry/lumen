@@ -72,6 +72,7 @@ export function cullKeyAction(event: KeyLike): CullAction | null {
   if (event.shiftKey) {
     if (key === 'c') return { kind: 'mode' };
     if (key === 'f') return { kind: 'focus' };
+    if (key === 'r') return { kind: 'raw_mode' };
     return null;
   }
   const stepDelta = ratingStepDelta(event);
@@ -100,8 +101,6 @@ export function cullKeyAction(event: KeyLike): CullAction | null {
       return { kind: 'zoom' };
     case 'j':
       return { kind: 'clipping' };
-    case 'r':
-      return { kind: 'raw_mode' };
     case 'tab':
     case 'd':
       return { kind: 'overlay' };

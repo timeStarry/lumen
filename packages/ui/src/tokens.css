@@ -8,6 +8,7 @@
     -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
   --nl-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
+  --nl-t-10: 10px;
   --nl-t-11: 11px;
   --nl-t-12: 12px;
   --nl-t-13: 13px;
@@ -69,7 +70,14 @@
   --nl-af-halo: #181818cc;
   --nl-crop-mask: rgba(0, 0, 0, 0.4);
   --nl-crop-mask-edit: rgba(0, 0, 0, 0.47);
+  --nl-crop-scrim: rgba(0, 0, 0, 0.72);
   --nl-crop-grid: rgba(255, 255, 255, 0.4);
+  --nl-crop-guide: rgba(255, 255, 255, 0.48);
+  --nl-crop-guide-strong: rgba(255, 255, 255, 0.9);
+  --nl-wb-temp-track: linear-gradient(90deg, #4b73a8 0%, #5a5a5a 50%, #b88c4a 100%);
+  --nl-wb-tint-track: linear-gradient(90deg, #4e8a62 0%, #5a5a5a 50%, #9e5a88 100%);
+  --nl-clip-shadow: #3d7ef2;
+  --nl-clip-highlight: #ee4c43;
 
   /* The viewer is dark in both themes. */
   --nl-v-stage: #1b1b1b;
@@ -86,6 +94,7 @@
   --nl-v-dim: rgba(27, 27, 27, 0.6);
   --nl-v-glass: rgba(27, 27, 27, 0.84);
   --nl-v-highlight: rgba(255, 255, 255, 0.08);
+  --nl-v-recipe: #b6a3d6;
 }
 
 :root,
@@ -124,6 +133,7 @@
   --nl-tint-reject-strong: rgba(232, 120, 111, 0.24);
   --nl-tint-warn: rgba(227, 178, 92, 0.14);
   --nl-tint-info: rgba(91, 143, 217, 0.16);
+  --nl-tint-info-strong: rgba(91, 143, 217, 0.26);
 
   --nl-surface-canvas: var(--nl-canvas);
   --nl-surface-sidebar: var(--nl-side);
@@ -180,6 +190,7 @@
   --nl-tint-reject-strong: rgba(184, 69, 59, 0.18);
   --nl-tint-warn: rgba(138, 98, 22, 0.1);
   --nl-tint-info: rgba(47, 99, 176, 0.1);
+  --nl-tint-info-strong: rgba(47, 99, 176, 0.18);
 
   --nl-surface-canvas: var(--nl-canvas);
   --nl-surface-sidebar: var(--nl-side);

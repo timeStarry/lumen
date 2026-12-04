@@ -42,7 +42,10 @@ describe('non-destructive crop coordinates', () => {
     expect(imageRequestKey({ ...original, preview_revision: 1 })).not.toBe(
       imageRequestKey(original),
     );
-    expect(imageRequestKey({ ...original, preview_revision: 1 }, true)).not.toBe(
+    expect(imageRequestKey({ ...original, preview_revision: 1 }, true)).toBe(
+      imageRequestKey(original, true),
+    );
+    expect(imageRequestKey({ ...original, source_revision: 1 }, true)).not.toBe(
       imageRequestKey(original, true),
     );
   });

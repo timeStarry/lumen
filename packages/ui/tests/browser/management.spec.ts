@@ -580,7 +580,10 @@ test('library management is the default, metadata is on demand, photos open in p
   page.on('pageerror', (e) => errors.push(e.message));
   const calls = await fixture(page);
   await expect(page.getByRole('button', { name: '打开图片库 NAS 旅行' })).toBeVisible();
-  expect(calls.filter((call) => call.command === 'asset.list')).toHaveLength(0);
+  expect(
+    calls.filter((call) => call.command === 'asset.list' && call.params.library_id === remote.id),
+  ).toHaveLength(0);
+  expect(calls.filter((call) => call.command === 'asset.get')).toHaveLength(0);
   await expect(page.getByText('D:\\Cache\\internal')).not.toBeVisible();
   await page.screenshot({ path: 'test-results/management-libraries.png' });
   await page.getByRole('button', { name: '打开图片库 本地摄影' }).click();
@@ -978,8 +981,10 @@ test('viewer holds navigation during an edit and explicitly refreshing the origi
   await page.keyboard.press('i');
   await page.getByRole('button', { name: '评为 4 星' }).click();
   await expect.poll(() => calls.some((call) => call.command === 'asset.rate')).toBe(true);
+  await expect(page.getByRole('button', { name: '评为 4 星' })).toBeVisible();
   await page.keyboard.press('ArrowRight');
-  expect(calls.some((call) => call.command === 'asset.get' && call.params.id === 'photo-b')).toBe(
+  await expect(page.locator('.inspector-heading h2')).toHaveText(photo.filename);
+  expect(calls.some((call) => call.command === 'asset.preview' && call.params.id === 'photo-b')).toBe(
     false,
   );
   releaseRating({ ...photo, rating: 4 });
@@ -1483,7 +1488,7 @@ test('batch dock renders numberless star icons and never clips trash or clear bu
     const bounds = await dock.evaluate((el) => {
       const bar = el.getBoundingClientRect();
       const trash = [...el.querySelectorAll('button')].find((b) =>
-        b.textContent?.includes('移到废纸篓'),
+        b.textContent?.includes('删除'),
       )!.getBoundingClientRect();
       const clear = el
         .querySelector('button[aria-label="取消选择"]')!
@@ -1496,20 +1501,20 @@ test('batch dock renders numberless star icons and never clips trash or clear bu
   }
 });
 
-test('settings sections switch with a segmented control and keep their content', async ({
+test('settings sections switch with sidebar navigation and keep their content', async ({
   page,
 }) => {
   await fixture(page);
   await nav(page, '设置').click();
-  const header = page.locator('.nl-page-header:visible');
-  await expect(header.getByRole('heading', { name: '设置' })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: '设置分区' })).toHaveCount(0);
-  await header.getByRole('tab', { name: '快捷键' }).click();
+  const settingsNav = page.getByRole('navigation', { name: '设置导航' });
+  await expect(page.locator('.settings-nav').getByRole('heading', { name: '设置' })).toBeVisible();
+  await expect(settingsNav).toBeVisible();
+  await settingsNav.getByRole('button', { name: '快捷键', exact: true }).click();
   await expect(page.getByRole('table', { name: '查看窗口' })).toContainText('显示或隐藏叠加信息');
   await expect(page.getByRole('table', { name: '查看窗口' })).toContainText('[ / ]');
   await expect(page.getByRole('table', { name: '选图模式' })).toContainText('显示或隐藏叠加信息');
   await expect(page.getByRole('table', { name: '选图模式' })).toContainText('[ / ]');
-  await header.getByRole('tab', { name: '外观与浏览' }).click();
+  await settingsNav.getByRole('button', { name: '浏览与选片', exact: true }).click();
   await page.getByRole('switch', { name: '叠加信息随工具栏淡出' }).click();
   expect(await page.evaluate(() => localStorage.getItem('nebulume.viewer.overlay-fades'))).toBe(
     'true',

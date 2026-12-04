@@ -59,6 +59,68 @@ export function formatDurationSeconds(seconds: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+import type { EditRecipe } from './edit/recipe';
+
+export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind' | 'has_edits'>;
+
+export interface PairBadgeInfo {
+  isPair: boolean;
+  rawExt: string;
+  jpgExt: string;
+  rawEdited: boolean;
+  jpgEdited: boolean;
+  anyEdited: boolean;
+  currentIsRaw: boolean;
+  tooltip: string;
+}
+
+/**
+ * Computes consistent RAW+JPEG pair badge presentation across Gallery, Filmstrip, Viewer, and Inspector.
+ * Always keeps pair identity stable (never flips from JPG to NEF) while highlighting whichever side has edits.
+ */
+export function describePairBadge(asset: Pick<Asset, 'id' | 'extension' | 'kind' | 'has_edits' | 'crop' | 'variants'>): PairBadgeInfo {
+  const variants = asset.variants;
+  if (!Array.isArray(variants) || variants.length !== 2) {
+    const edited = Boolean(asset.has_edits || asset.crop);
+    return {
+      isPair: false,
+      rawExt: asset.kind === 'raw' ? asset.extension.toUpperCase() : '',
+      jpgExt: asset.kind !== 'raw' ? asset.extension.toUpperCase() : '',
+      rawEdited: asset.kind === 'raw' && edited,
+      jpgEdited: asset.kind !== 'raw' && edited,
+      anyEdited: edited,
+      currentIsRaw: asset.kind === 'raw',
+      tooltip: asset.extension.toUpperCase(),
+    };
+  }
+  const rawSide = variants.find((v) => v.kind === 'raw') ?? variants[0]!;
+  const jpgSide = variants.find((v) => v.kind !== 'raw') ?? variants[1]!;
+  const rawExt = rawSide.extension.toUpperCase();
+  const jpgExt = jpgSide.extension.toUpperCase();
+  const selfEdited = Boolean(asset.has_edits || asset.crop);
+  const rawEdited = asset.id === rawSide.id ? selfEdited : Boolean(rawSide.has_edits);
+  const jpgEdited = asset.id === jpgSide.id ? selfEdited : Boolean(jpgSide.has_edits);
+  const anyEdited = rawEdited || jpgEdited;
+  const tooltip =
+    rawEdited && jpgEdited
+      ? `RAW + JPEG 配对（${rawExt} 与 ${jpgExt} 均已编辑）`
+      : rawEdited
+        ? `RAW + JPEG 配对（已编辑 ${rawExt}）`
+        : jpgEdited
+          ? `RAW + JPEG 配对（已编辑 ${jpgExt}）`
+          : `RAW + JPEG 配对（未编辑 · 默认优先编辑 ${rawExt}）`;
+  return {
+    isPair: true,
+    rawExt,
+    jpgExt,
+    rawEdited,
+    jpgEdited,
+    anyEdited,
+    currentIsRaw: asset.kind === 'raw',
+    tooltip,
+  };
+}
+
 export interface Asset {
   id: string;
   library_id: string;
@@ -84,13 +146,21 @@ export interface Asset {
   keywords?: string[];
   metadata: Record<string, string>;
   crop?: Crop | null;
+  /** Non-destructive editing recipe (v15). Omitted/null when unedited. */
+  edit?: EditRecipe | null;
+  /** Fast indicator for grid badges and filters. */
+  has_edits?: boolean;
+  /** True when the sidecar `.xmp` contains external advanced `crs:*` tags preserved read-only. */
+  external_xmp_advanced?: boolean;
   availability: string;
   source_key?: string | null;
   cache_pinned?: boolean;
   cache_update_available?: boolean;
-  /** Client-side refresh token; never persisted to the catalog. */
+  /** Client-side refresh token for rendered previews (bumped on edit/crop/refresh); never persisted. */
   preview_revision?: number;
-  variants?: Pick<Asset, 'id' | 'filename' | 'extension' | 'kind'>[];
+  /** Client-side refresh token for raw uncropped source pixels (bumped ONLY on asset.refresh). */
+  source_revision?: number;
+  variants?: PairVariant[];
 }
 export type Flag = 'none' | 'pick' | 'reject';
 export type FlagFilter = 'any' | 'pick' | 'none' | 'reject' | 'not_reject';
@@ -525,17 +595,48 @@ export function cropFromPoints(
     height: Math.max(0.005, clamp(Math.max(start.y, end.y)) - y),
   };
 }
+export function resolveEffectivePreferRaw(
+  asset: Partial<
+    Pick<Asset, 'kind' | 'extension' | 'source_key' | 'availability' | 'cache_pinned'>
+  > | undefined,
+  options: {
+    editActive?: boolean;
+    cropMode?: boolean;
+    preferRaw?: boolean;
+    rawFallback?: boolean;
+    rawUnavailable?: boolean;
+  },
+): boolean {
+  if (!asset || asset.kind !== 'raw') return false;
+  if (options.rawUnavailable || options.rawFallback) return false;
+  // Keep remote NAS/WebDAV/S3 RAWs on streamed/embedded previews unless pinned locally,
+  // so neither viewing nor entering Edit mode triggers E_DOWNLOAD_REQUIRED.
+  if (asset.source_key && !asset.cache_pinned) return false;
+  const ext = (asset.extension || '').toLowerCase();
+  if (options.editActive) {
+    // True RAW sensor demosaic in Darkroom for WYSIWYG parity with export; skip known embedded-only CR3.
+    return ext !== 'cr3';
+  }
+  if (options.cropMode) return false;
+  return Boolean(options.preferRaw);
+}
+
 export function imageRequestKey(
-  asset: Pick<Asset, 'id' | 'crop' | 'preview_revision'>,
+  asset: Pick<Asset, 'id' | 'crop' | 'edit' | 'preview_revision' | 'source_revision'>,
   uncropped = false,
   preferRaw = false,
+  superResScale: 1 | 2 | 4 = 1,
 ): string {
+  const sr = uncropped && (superResScale === 2 || superResScale === 4) ? superResScale : 1;
   return JSON.stringify({
     id: asset.id,
     crop: uncropped ? null : asset.crop || null,
+    ...(uncropped || !asset.edit ? {} : { edit: asset.edit }),
     uncropped,
-    revision: asset.preview_revision || 0,
+    // Uncropped Darkroom base pixels never change on edit/crop auto-saves — only on source refresh.
+    revision: uncropped ? asset.source_revision || 0 : asset.preview_revision || 0,
     ...(preferRaw ? { preferRaw: true } : {}),
+    ...(sr > 1 ? { sr } : {}),
   });
 }
 export function histogramFromPixels(data: ArrayLike<number>): Omit<Histogram, 'source'> {

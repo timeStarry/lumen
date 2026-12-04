@@ -45,14 +45,14 @@
 .batch-star-btn:hover,
 .batch-star-btn:focus-visible {
   background: var(--nl-hover);
-  color: var(--nl-warn);
+  color: var(--nl-star);
 }
 .batch-star-btn:focus-visible {
   outline: 2px solid var(--nl-ring);
   outline-offset: -2px;
 }
 .batch-star-btn.filled {
-  color: var(--nl-warn);
+  color: var(--nl-star);
 }
 .batch-star-btn.filled svg {
   fill: currentColor;
@@ -90,4 +90,51 @@
 }
 .batch-color-swatch[data-color='blue'] {
   background: var(--nl-label-blue);
+}
+.batch-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.batch-popover-menu {
+  position: absolute;
+  bottom: calc(100% + var(--nl-s-2));
+  left: 0;
+  min-width: 156px;
+  padding: var(--nl-s-1);
+  border-radius: var(--nl-r-md);
+  border: 1px solid var(--nl-line-strong);
+  background: var(--nl-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+.batch-popover-menu.align-end {
+  left: auto;
+  right: 0;
+}
+.batch-popover-item {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+  width: 100%;
+  height: var(--nl-h-sm);
+  padding: 0 var(--nl-s-2);
+  border: 0;
+  border-radius: var(--nl-r-xs);
+  background: transparent;
+  color: var(--nl-text);
+  font: inherit;
+  font-size: var(--nl-t-12);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.batch-popover-item:hover:not(:disabled) {
+  background: var(--nl-hover);
+}
+.batch-popover-item:disabled {
+  opacity: 0.45;
+  cursor: default;
 }

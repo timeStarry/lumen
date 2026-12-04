@@ -88,6 +88,12 @@
   white-space: nowrap;
   animation: nl-dock-in var(--nl-d-spring) var(--nl-spring);
 }
+.nl-floating-dock:has(.batch-popover-menu) {
+  z-index: 35;
+}
+.nl-floating-dock .batch-popover-menu {
+  box-shadow: 0 8px 24px var(--nl-scrim);
+}
 .nl-floating-dock > * {
   flex-shrink: 0;
 }

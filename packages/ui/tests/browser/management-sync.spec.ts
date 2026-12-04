@@ -34,6 +34,14 @@ async function fixture(
       export const readPregenerate = ()=>false, writePregenerate = ()=>{}, pregeneratePreviews = async()=>{};
       export const readWatchLibraries = ()=>false, writeWatchLibraries = ()=>{}, watchLibraries = async()=>[];
       export const revealInFolder = async()=>{}, openDataDirectory = async()=>{}, openProjectUrl = async()=>{}, openExternal = async()=>{}, chooseExternalApp = async()=>null, ejectVolume = async()=>{};
+      export const AI_PACKS_CHANGED_EVENT = 'lumen-ai-packs-changed', AI_OPEN_SETTINGS_EVENT = 'lumen-open-ai-settings';
+      export const broadcastAiPacksChanged = ()=>{}, subscribeAiPacksChanged = ()=>()=>{}, requestOpenAiSettingsInManager = async()=>{};
+      export const prepareSuperResBase = async()=>({width:100,height:80,cached:true,engine:'builtin',execution_provider:'cpu'});
+      export const cancelSuperRes = async()=>true;
+      export const getCliStatus = async()=>({bundled:false,binary_path:null,bin_dir:null,on_path:false,version:null,command_name:'lumen-cli',data_dir:'',skill_markdown:'',agent_prompt:''});
+      export const installCliToPath = getCliStatus, uninstallCliFromPath = getCliStatus, probeCli = async()=>({ok:false,binary_path:'',latency_ms:0,version:null,summary:''});
+      export const chooseSkillExportPath = async()=>null, exportCliSkill = async(p)=>p;
+      export const chooseModelFile = async()=>null, chooseRuntimeFile = async()=>null;
     `,
       }),
     );
@@ -1025,7 +1033,15 @@ test('right-click opens a concise action menu for the photo or selection without
   // Flat star/flag/color options are removed from the right-click menu; primary actions remain.
   await expect(menu.getByRole('menuitem', { name: /评为/ })).toHaveCount(0);
   await expect(menu.getByRole('menuitem', { name: '留用' })).toHaveCount(0);
-  for (const label of ['在查看器中打开', '在新窗口中打开', '从此照片开始选图', '加入精选集…', '导出原片…', '导出 JPEG…', '移到废纸篓']) {
+  for (const label of [
+    '在查看器中打开',
+    '在新窗口中打开',
+    '从此照片开始选图',
+    '加入精选集…',
+    '导出原片…',
+    '导出成片（JPEG）…',
+    '移到废纸篓',
+  ]) {
     await expect(menu.getByRole('menuitem', { name: label })).toBeVisible();
   }
   await menu.getByRole('menuitem', { name: '在新窗口中打开' }).click();
@@ -1039,7 +1055,7 @@ test('right-click opens a concise action menu for the photo or selection without
   const batchMenu = page.getByRole('menu', { name: '所选 4 张照片 操作' });
   await expect(batchMenu).toBeVisible();
   await expect(batchMenu.getByRole('menuitem', { name: '导出所选 4 张原片…' })).toBeVisible();
-  await expect(batchMenu.getByRole('menuitem', { name: '导出所选 4 张为 JPEG…' })).toBeVisible();
+  await expect(batchMenu.getByRole('menuitem', { name: '导出所选 4 张成片（JPEG）…' })).toBeVisible();
   await batchMenu.getByRole('menuitem', { name: '将所选 4 张移到废纸篓' }).click();
   await expect
     .poll(() => calls.find((call) => call.command === 'asset.trash')?.params)
@@ -1272,7 +1288,8 @@ test('batch export copies originals directly and renders JPEG deliveries without
   await expect(bar).toContainText('已选 3 张');
 
   // 1. Single-format selection exports originals directly with collision numbering.
-  await bar.getByRole('button', { name: '导出原片…' }).click();
+  await bar.getByRole('button', { name: '导出' }).click();
+  await bar.getByRole('menuitem', { name: '导出原片…' }).click();
   await expect(page.getByRole('alert')).toContainText('已导出 2 个原片，1 个失败');
   await expect(page.getByRole('alert')).toContainText('Photo-003.jpg');
   const originals = calls
@@ -1286,8 +1303,9 @@ test('batch export copies originals directly and renders JPEG deliveries without
   ]);
 
   // 2. Preset JPEG delivery export opens ExportDialog, preserves Escape inside Select, and renders JPEGs.
-  await bar.getByRole('button', { name: '导出 JPEG…' }).click();
-  const dialog = page.getByRole('dialog', { name: '导出 3 张照片' });
+  await bar.getByRole('button', { name: '导出' }).click();
+  await bar.getByRole('menuitem', { name: '导出成片（JPEG）…' }).click();
+  const dialog = page.getByRole('dialog', { name: '导出 3 张成片' });
   await expect(dialog).toBeVisible();
   await dialog.getByLabel('导出预设').click();
   await expect(page.locator('.nl-select-popover[role="listbox"]')).toBeVisible();

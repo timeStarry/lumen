@@ -1,6 +1,6 @@
 import type { Asset, AssetListOptions } from './model';
 
-export type AssetChange = 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'metadata' | 'refresh';
+export type AssetChange = 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'edit' | 'metadata' | 'refresh';
 export interface AssetUpdated {
   id: string;
   revision?: number;
@@ -24,6 +24,7 @@ export function changedAssetFields(
     previous.availability !== next.availability
   )
     return 'refresh';
+  if (JSON.stringify(previous.edit || null) !== JSON.stringify(next.edit || null)) return 'edit';
   if (JSON.stringify(previous.crop || null) !== JSON.stringify(next.crop || null)) return 'crop';
   if (
     previous.created_at !== next.created_at ||
@@ -48,7 +49,14 @@ export function needsCatalogReconcile(
   next: Asset,
 ): boolean {
   if (!change || (options.library_id && next.library_id !== options.library_id)) return false;
-  if (change === 'crop') return false;
+  if (change === 'edit' || change === 'crop') {
+    if (!previous) return true;
+    const isPaired = Boolean(previous.variants?.length || next.variants?.length);
+    if (!isPaired) return false;
+    const prevEdited = Boolean(previous.has_edits || previous.edit || previous.crop);
+    const nextEdited = Boolean(next.has_edits || next.edit || next.crop);
+    return prevEdited !== nextEdited;
+  }
   if (options.collection_id) {
     if (change === 'rating' || change === 'flag' || change === 'color_label' || change === 'keywords')
       return true;
@@ -79,7 +87,7 @@ export function mergePendingUpdate(
   const priority = (change?: AssetChange) =>
     change === 'refresh'
       ? 4
-      : change === 'crop'
+      : change === 'crop' || change === 'edit'
         ? 3
         : change === 'metadata' || change === 'keywords'
           ? 2

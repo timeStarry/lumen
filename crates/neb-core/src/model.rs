@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::edit::EditRecipe;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Library {
     pub id: String,
@@ -96,6 +98,16 @@ pub struct Asset {
     pub rating: u8,
     pub metadata: BTreeMap<String, String>,
     pub crop: Option<Crop>,
+    /// Non-destructive editing recipe (v15). Omitted/None when unedited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<EditRecipe>,
+    /// Fast indicator for grid badges and filters (`true` when `edit` or `crop` is active).
+    #[serde(default)]
+    pub has_edits: bool,
+    /// True when the sidecar `.xmp` contains external advanced `crs:*` adjustments
+    /// (such as tone curves or local masks) that Lumen preserves read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_xmp_advanced: bool,
     pub availability: String,
     pub source_key: Option<String>,
     /// Culling flag: none, pick or reject.
@@ -113,6 +125,26 @@ pub struct Asset {
     pub key: Option<String>,
 }
 
+impl Asset {
+    /// Returns the effective non-destructive edit recipe combining `edit` and legacy `crop`.
+    /// Returns `None` when the photo is completely unedited.
+    pub fn effective_edit(&self) -> Option<EditRecipe> {
+        let mut recipe = match (&self.edit, self.crop) {
+            (Some(edit), crop) => {
+                let mut cloned = edit.clone();
+                if cloned.geometry.crop.is_none() {
+                    cloned.geometry.crop = crop;
+                }
+                cloned
+            }
+            (None, Some(crop)) => EditRecipe::from_crop(crop),
+            (None, None) => return None,
+        };
+        recipe.canonicalize();
+        (!recipe.is_identity()).then_some(recipe)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Collection {
     pub id: String,
@@ -123,6 +155,39 @@ pub struct Collection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<serde_json::Value>,
     pub item_count: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EditSnapshot {
+    pub id: String,
+    pub asset_id: String,
+    pub name: String,
+    /// `user`, `auto`, or `ai`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<EditRecipe>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EditPreset {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub recipe: EditRecipe,
+    pub sections: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EditBatchSummary {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub count: usize,
+    pub undone: bool,
     pub created_at: String,
 }
 

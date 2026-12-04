@@ -8,7 +8,18 @@ export type CommandAction =
   | { type: 'library-overview' }
   | { type: 'open-import' }
   | { type: 'open-storage' }
-  | { type: 'open-settings'; section: 'general' | 'cache' | 'shortcuts' | 'about' }
+  | {
+      type: 'open-settings';
+      section:
+        | 'appearance'
+        | 'browsing'
+        | 'shortcuts'
+        | 'edit'
+        | 'cache'
+        | 'ai'
+        | 'about'
+        | 'general';
+    }
   | { type: 'select-collection'; collectionId: string }
   | { type: 'create-collection'; kind: 'manual' | 'smart' }
   | { type: 'select-folder'; path: string }
@@ -118,14 +129,42 @@ export function buildCommandItems(source: CommandPaletteSource): CommandItem[] {
       action: { type: 'open-storage' },
     },
     {
-      id: 'act:settings-general',
+      id: 'act:settings-appearance',
       category: 'action',
       categoryLabel: '导航与操作',
-      title: '设置 · 外观与浏览',
-      subtitle: '主题色、网格密度与 XMP 伴随文件同步策略',
+      title: '设置 · 外观',
+      subtitle: '主题色（深色 / 浅色 / 跟随系统）与界面动效',
       shortcut: '⌘,',
-      keywords: ['settings', 'theme', 'xmp', '设置', '外观', '主题'],
-      action: { type: 'open-settings', section: 'general' },
+      keywords: ['settings', 'appearance', 'theme', 'dark', 'light', 'motion', '设置', '外观', '主题', '动效'],
+      action: { type: 'open-settings', section: 'appearance' },
+    },
+    {
+      id: 'act:settings-browsing',
+      category: 'action',
+      categoryLabel: '导航与操作',
+      title: '设置 · 浏览与选片',
+      subtitle: '图库默认排序、查看器预加载、打标自动下一张与本地库监听',
+      keywords: ['settings', 'browsing', 'cull', 'sort', 'prefetch', 'watch', '设置', '浏览', '选片', '排序', '预加载', '监听'],
+      action: { type: 'open-settings', section: 'browsing' },
+    },
+    {
+      id: 'act:settings-shortcuts',
+      category: 'action',
+      categoryLabel: '导航与操作',
+      title: '设置 · 快捷键',
+      subtitle: '图片库、查看器、暗房编辑与选图模式的全部键盘热键',
+      shortcut: '?',
+      keywords: ['settings', 'shortcuts', 'keymap', 'hotkeys', '设置', '快捷键', '键盘'],
+      action: { type: 'open-settings', section: 'shortcuts' },
+    },
+    {
+      id: 'act:settings-edit',
+      category: 'action',
+      categoryLabel: '导航与操作',
+      title: '设置 · 编辑与导出',
+      subtitle: 'RAW+JPG 默认编辑目标、XMP 伴随文件同步与成片导出目录',
+      keywords: ['settings', 'edit', 'export', 'raw', 'xmp', 'jpg', '设置', '编辑', '导出', '成片'],
+      action: { type: 'open-settings', section: 'edit' },
     },
     {
       id: 'act:settings-cache',
@@ -133,26 +172,25 @@ export function buildCommandItems(source: CommandPaletteSource): CommandItem[] {
       categoryLabel: '导航与操作',
       title: '设置 · 缓存与离线',
       subtitle: '管理本地预览与远端缓存配额、清理与目录迁移',
-      keywords: ['cache', 'offline', 'quota', '缓存', '离线', '清理'],
+      keywords: ['settings', 'cache', 'offline', 'quota', '设置', '缓存', '离线', '清理'],
       action: { type: 'open-settings', section: 'cache' },
     },
     {
-      id: 'act:settings-shortcuts',
+      id: 'act:settings-ai',
       category: 'action',
       categoryLabel: '导航与操作',
-      title: '设置 · 快捷键速查',
-      subtitle: '选片旗标、星级、色标与审片键盘热键',
-      shortcut: '?',
-      keywords: ['shortcuts', 'keymap', 'hotkeys', '快捷键', '键盘'],
-      action: { type: 'open-settings', section: 'shortcuts' },
+      title: '设置 · 智能与 AI',
+      subtitle: 'ONNX 推理运行时、本地超分/降噪模型与 lumen-cli 集成',
+      keywords: ['settings', 'ai', 'onnx', 'superres', 'denoise', 'cli', '设置', '智能', '超分', '降噪', '模型'],
+      action: { type: 'open-settings', section: 'ai' },
     },
     {
       id: 'act:settings-about',
       category: 'action',
       categoryLabel: '导航与操作',
-      title: '设置 · 关于与版本更新',
-      subtitle: '版本状态、自动更新、打开数据目录与诊断摘要',
-      keywords: ['about', 'update', 'version', '关于', '更新', '诊断'],
+      title: '设置 · 关于',
+      subtitle: '版本状态、软件更新、打开数据目录与诊断摘要',
+      keywords: ['settings', 'about', 'update', 'version', '设置', '关于', '更新', '诊断'],
       action: { type: 'open-settings', section: 'about' },
     },
   );

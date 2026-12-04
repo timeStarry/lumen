@@ -9,23 +9,41 @@ import {
   onMount,
   Show,
 } from 'solid-js';
-import { execute, schedulePreview } from './api';
+import { execute, schedulePreview, subscribeAiPacksChanged } from './api';
 import { isQueueAbort, untilAborted } from './concurrency';
-import { loadImage, previewUrl, type PreviewTier } from './preview-url';
+import { loadImage, previewCrossOrigin, previewUrl, type PreviewTier } from './preview-url';
+import ClippingIcon from './ClippingIcon';
 import ClippingOverlay from './ClippingOverlay';
 import { needsFullTier } from './compare-sync';
 import { cropFromPointsWithAspect } from './crop-aspect';
 import {
+  describePairBadge,
   errorMessage,
   imageRequestKey,
+  resolveEffectivePreferRaw,
   type Asset,
   type Crop,
   type Preview,
   type FocusRegion,
 } from './model';
 import Icon from './Icon';
+import CropCanvas from './edit/CropCanvas';
+import type { CropOverlayKind } from './edit/crop-geometry';
+import {
+  defaultRecipe,
+  hasNonCropEdits,
+  wbFromSampledRgb,
+  type EditRecipe,
+} from './edit/recipe';
+import {
+  EditWebglEngine,
+  type LiveHistogram,
+  type ThresholdMode,
+} from './edit/webgl-engine';
 import {
   acquireViewerImage,
+  clearViewerFrameCache,
+  dropViewerFrame,
   getViewerFrame,
   rememberViewerFrame,
   viewerFrameKey,
@@ -276,7 +294,11 @@ export function Thumbnail(props: {
       }}
       aria-label={`${props.asset.filename}，${props.asset.rating} 星${flagLabel(props.asset.flag)}${colorLabelText(props.asset.color_label)}`}
       aria-pressed={!!props.selected}
-      title={props.asset.filename}
+      title={
+        describePairBadge(props.asset).isPair
+          ? `${props.asset.filename} · ${describePairBadge(props.asset).tooltip}`
+          : props.asset.filename
+      }
     >
       <div class="thumbnail-image">
         <Show when={!shown()}>
@@ -295,7 +317,48 @@ export function Thumbnail(props: {
         </Show>
         <For each={layers()}>{(layer) => layer.image}</For>
         <Show when={!props.tile}>
-          <span class="filetype">{props.asset.extension.toUpperCase()}</span>
+          {(() => {
+            const pair = () => describePairBadge(props.asset);
+            return (
+              <Show
+                when={pair().isPair}
+                fallback={
+                  <span
+                    class="filetype"
+                    classList={{ 'filetype--raw': props.asset.kind === 'raw' }}
+                  >
+                    {props.asset.extension.toUpperCase()}
+                  </span>
+                }
+              >
+                <span
+                  class="filetype filetype--pair"
+                  classList={{ 'has-pair-edits': pair().anyEdited }}
+                  title={pair().tooltip}
+                >
+                  <span
+                    class="filetype-side"
+                    classList={{
+                      'is-edited': pair().rawEdited,
+                      'is-muted': pair().anyEdited && !pair().rawEdited,
+                    }}
+                  >
+                    {props.compact ? 'R' : pair().rawExt}
+                  </span>
+                  <span class="filetype-sep">+</span>
+                  <span
+                    class="filetype-side"
+                    classList={{
+                      'is-edited': pair().jpgEdited,
+                      'is-muted': !pair().jpgEdited,
+                    }}
+                  >
+                    J
+                  </span>
+                </span>
+              </Show>
+            );
+          })()}
         </Show>
         <Show when={props.asset.kind === 'video'}>
           <span class="video-badge" aria-label="视频片段">
@@ -309,17 +372,52 @@ export function Thumbnail(props: {
         <Show when={props.tile}>
           <Show when={props.asset.flag === 'pick' || props.asset.flag === 'reject'}>
             <span class={`tile-flag ${props.asset.flag}`} aria-hidden="true">
-              <Icon name={props.asset.flag === 'pick' ? 'check' : 'close'} size={13} />
+              <Icon name={props.asset.flag === 'pick' ? 'flag-check' : 'flag-x'} size={13} />
             </span>
           </Show>
           <span class="tile-meta" aria-hidden="true">
             <span>{props.asset.filename}</span>
+            <Show when={describePairBadge(props.asset).isPair}>
+              {(() => {
+                const pair = () => describePairBadge(props.asset);
+                return (
+                  <span class="tile-pair-tag">
+                    <span
+                      class="filetype-side"
+                      classList={{
+                        'is-edited': pair().rawEdited,
+                        'is-muted': pair().anyEdited && !pair().rawEdited,
+                      }}
+                    >
+                      {pair().rawExt}
+                    </span>
+                    <span class="filetype-sep">+</span>
+                    <span
+                      class="filetype-side"
+                      classList={{
+                        'is-edited': pair().jpgEdited,
+                        'is-muted': !pair().jpgEdited,
+                      }}
+                    >
+                      J
+                    </span>
+                  </span>
+                );
+              })()}
+            </Show>
             <span class="tile-stars">{'★'.repeat(props.asset.rating)}</span>
           </span>
         </Show>
-        <Show when={props.asset.crop}>
-          <span class="crop-badge" title="含裁剪配方">
-            <Icon name="crop" size={13} />
+        <Show when={props.asset.has_edits || props.asset.crop || describePairBadge(props.asset).anyEdited}>
+          <span
+            class="crop-badge is-recipe"
+            title={hasNonCropEdits(props.asset.edit) ? '已编辑调色/裁剪' : '含无损编辑/裁剪配方'}
+            data-testid="edited-badge"
+          >
+            <Icon
+              name={hasNonCropEdits(props.asset.edit) || describePairBadge(props.asset).anyEdited ? 'adjustments-horizontal' : 'crop'}
+              size={props.compact ? 11 : 13}
+            />
           </span>
         </Show>
       </div>
@@ -329,11 +427,13 @@ export function Thumbnail(props: {
           <small>
             <Show when={props.asset.flag === 'pick'}>
               <span class="thumbnail-flag pick" aria-hidden="true">
+                <Icon name="flag-check" size={11} />
                 留用
               </span>
             </Show>
             <Show when={props.asset.flag === 'reject'}>
               <span class="thumbnail-flag reject" aria-hidden="true">
+                <Icon name="flag-x" size={11} />
                 淘汰
               </span>
             </Show>
@@ -343,6 +443,23 @@ export function Thumbnail(props: {
       </Show>
     </button>
   );
+}
+
+export interface PhotoViewportState {
+  zoom: number;
+  fitScale: number;
+  /** Displayed image pixel scale relative to native source (fitScale * zoom). */
+  actualScale: number;
+  /** Normalized visible rectangle [0..1] over the image for the Navigator minimap. */
+  rect: { x: number; y: number; width: number; height: number };
+  /** True when the image overflows the stage and can be panned. */
+  pannable: boolean;
+}
+
+export interface PhotoViewportController {
+  fit: () => void;
+  setActualScale: (scale: number) => void;
+  panToNormalizedCenter: (nx: number, ny: number) => void;
 }
 
 export default function PhotoView(props: {
@@ -361,10 +478,30 @@ export default function PhotoView(props: {
   /** Fill the window edge to edge (standalone viewer); chrome floats over the photo. */
   fill?: boolean;
   preferRaw?: boolean;
+  rawUnavailable?: boolean;
+  rawFallback?: boolean;
+  onRawFallback?: (assetId: string) => void;
+  superResScale?: 1 | 2 | 4;
+  superResReadyTick?: number;
+  onSuperResCacheMiss?: (scale: 2 | 4) => void;
   onTogglePreferRaw?: () => void;
   clippingEnabled?: boolean;
   onToggleClipping?: () => void;
   cropAspect?: number | null;
+  editActive?: boolean;
+  editRecipe?: EditRecipe | null;
+  cropOverlay?: CropOverlayKind;
+  straightenActive?: boolean;
+  eyedropperActive?: boolean;
+  showBefore?: boolean;
+  splitBeforeAfter?: boolean;
+  thresholdMode?: ThresholdMode;
+  onChangeAngle?: (angle: number, nextCrop: Crop) => void;
+  onFinishStraighten?: () => void;
+  onSampleWb?: (temp: number, tint: number) => void;
+  onLiveHistogram?: (hist: LiveHistogram | null) => void;
+  onViewportChange?: (state: PhotoViewportState) => void;
+  onRegisterViewportController?: (ctrl: PhotoViewportController) => void;
   onPreviewStateChange?: (state: {
     key: string;
     loading: boolean;
@@ -384,6 +521,14 @@ export default function PhotoView(props: {
 
   let stage!: HTMLDivElement;
   let wrap!: HTMLDivElement;
+  const [editCanvasEl, setEditCanvasEl] = createSignal<HTMLCanvasElement | null>(null);
+  let engine: EditWebglEngine | null = null;
+  let engineCanvas: HTMLCanvasElement | null = null;
+  const [engineRev, setEngineRev] = createSignal(0);
+  let histTimer: ReturnType<typeof setTimeout> | undefined;
+  const [splitPos, setSplitPos] = createSignal(0.5);
+  const [splitAxis, setSplitAxis] = createSignal<'vertical' | 'horizontal'>('vertical');
+  const [splitSwap, setSplitSwap] = createSignal(false);
   const [size, setSize] = createSignal({ width: 1, height: 1 });
   const [zoom, setZoom] = createSignal(1);
   const [pan, setPan] = createSignal({ x: 0, y: 0 });
@@ -414,42 +559,87 @@ export default function PhotoView(props: {
   onCleanup(() => {
     disposed = true;
     clearTimers();
+    clearTimeout(histTimer);
+    engine?.dispose();
+    engine = null;
     previewController?.abort();
     fullController?.abort();
   });
   let drag: { x: number; y: number; px: number; py: number; crop: boolean } | undefined;
-  const effectivePreferRaw = () => !props.cropMode && !!props.preferRaw && props.asset.kind === 'raw';
+  const wantUncroppedBase = () => props.cropMode || !!props.editActive;
+  const activeSuperResScale = (): 1 | 2 | 4 =>
+    props.editActive && (props.superResScale === 2 || props.superResScale === 4)
+      ? props.superResScale
+      : 1;
+  const effectivePreferRaw = () =>
+    resolveEffectivePreferRaw(props.asset, {
+      editActive: props.editActive,
+      cropMode: props.cropMode,
+      preferRaw: props.preferRaw,
+      rawFallback: props.rawFallback,
+      rawUnavailable: props.rawUnavailable,
+    });
   const requestKey = createMemo(() =>
-    imageRequestKey(props.asset, props.cropMode, effectivePreferRaw()),
+    imageRequestKey(props.asset, wantUncroppedBase(), effectivePreferRaw(), activeSuperResScale()),
   );
+  // Keep the most recent 1× uncropped frame for this asset so holding `\` or dragging `Y` split
+  // while super-resolution is active compares true 1× original vs 2×/4× super-res + edits.
+  const [beforeOrigLayer, setBeforeOrigLayer] = createSignal<{
+    assetId: string;
+    image: HTMLImageElement;
+  } | null>(null);
+  let lastUploadedKey = '';
   // While p2560 decodes on a cold photo, an already decoded thumbnail can sit inside the exact
   // same locked-aspect-ratio `.photo-wrap` box instead of stretching edge-to-edge.
-  const placeholder = () => (props.cropMode ? undefined : decodedThumbnail(props.asset));
+  const placeholder = () => (wantUncroppedBase() ? undefined : decodedThumbnail(props.asset));
 
   const frameCacheKey = createMemo(() => viewerFrameKey(requestKey(), props.asset));
 
+  let prevSrReadyTick = props.superResReadyTick || 0;
+  let beforeOrigController: AbortController | undefined;
+  onCleanup(() => {
+    beforeOrigController?.abort();
+  });
+  onMount(() => {
+    const unsubAi = subscribeAiPacksChanged(() => {
+      clearViewerFrameCache();
+      setFullLayer(null);
+      setReloadTick((n) => n + 1);
+    });
+    onCleanup(unsubAi);
+  });
+
   createEffect(
-    on([requestKey, frameCacheKey, reloadTick], ([key, fKey]) => {
-      const assetSnap = props.asset;
+    on(
+      [requestKey, frameCacheKey, reloadTick, () => props.superResReadyTick || 0],
+      ([key, fKey, _tick, srTick]) => {
+        const assetSnap = props.asset;
+        if (srTick !== prevSrReadyTick) {
+          prevSrReadyTick = srTick;
+          dropViewerFrame(fKey);
+        }
 
-      clearTimers();
-      previewController?.abort();
-      fullController?.abort();
-      setFullLoading(false);
+        clearTimers();
+        previewController?.abort();
+        fullController?.abort();
+        setFullLoading(false);
 
-      const warm = getViewerFrame(fKey, assetSnap.filename);
-      if (warm) {
-        batch(() => {
-          setDisplayed({
-            requestKey: key,
-            asset: assetSnap,
-            cropMode: props.cropMode,
-            data: warm.data,
-            image: warm.image,
-          });
-          setPendingLoading(false);
-          setPastHold(false);
-          setPastSpinnerDelay(false);
+        const warm = getViewerFrame(fKey, assetSnap.filename);
+        if (warm) {
+          if (wantUncroppedBase() && activeSuperResScale() === 1) {
+            setBeforeOrigLayer({ assetId: assetSnap.id, image: warm.image });
+          }
+          batch(() => {
+            setDisplayed({
+              requestKey: key,
+              asset: assetSnap,
+              cropMode: wantUncroppedBase(),
+              data: warm.data,
+              image: warm.image,
+            });
+            setPendingLoading(false);
+            setPastHold(false);
+            setPastSpinnerDelay(false);
           setPreviewError('');
         });
         props.onPreviewStateChange?.({
@@ -477,12 +667,14 @@ export default function PhotoView(props: {
       }
       spinnerTimer = setTimeout(() => setPastSpinnerDelay(true), 240);
 
-      const { id, uncropped, revision, preferRaw } = JSON.parse(key) as {
+      const { id, uncropped, revision, preferRaw, sr } = JSON.parse(key) as {
         id: string;
         uncropped: boolean;
         revision: number;
         preferRaw?: boolean;
+        sr?: 2 | 4;
       };
+      const srScale: 1 | 2 | 4 = sr === 2 || sr === 4 ? sr : 1;
       const controller = (previewController = new AbortController());
       const lane = {
         source: assetSnap.source_key ? ('remote' as const) : ('local' as const),
@@ -492,28 +684,42 @@ export default function PhotoView(props: {
 
       void (async () => {
         try {
-          // IPC carries metadata and errors (E_DOWNLOAD_REQUIRED); pixels come from the protocol.
+          // IPC carries metadata and errors (E_DOWNLOAD_REQUIRED / E_CACHE_MISS); pixels come from the protocol.
           const data = await execute<Preview>(
             'asset.preview',
-            { id, tier: 'p2560', uncropped, ...(preferRaw ? { prefer_raw: true } : {}) },
+            {
+              id,
+              tier: 'p2560',
+              uncropped,
+              ...(preferRaw ? { prefer_raw: true } : {}),
+              ...(uncropped && srScale > 1 ? { super_res_scale: srScale } : {}),
+            },
             lane,
           );
           const url = await previewUrl(
-            { id, preview_revision: revision },
+            {
+              id,
+              preview_revision: revision,
+              source_revision: assetSnap.source_revision || 0,
+            },
             data.tier || 'p2560',
             uncropped,
             !!preferRaw,
+            srScale,
           );
           const image = await acquireViewerImage(url, assetSnap.filename, lane);
           if (disposed || controller.signal.aborted || requestKey() !== key) return;
           clearTimers();
-          if (!uncropped && !preferRaw) {
+          if (!uncropped && !preferRaw && srScale === 1) {
             rememberDecodedPreview(
               { id, preview_revision: revision },
               url,
               image.naturalWidth,
               image.naturalHeight,
             );
+          }
+          if (uncropped && srScale === 1) {
+            setBeforeOrigLayer({ assetId: id, image });
           }
           rememberViewerFrame(viewerFrameKey(key, props.asset), data, image);
           batch(() => {
@@ -542,6 +748,33 @@ export default function PhotoView(props: {
             return;
           clearTimers();
           const message = errorMessage(error);
+          // Safe graceful downgrade when an unsupported RAW codec (e.g. Nikon HE* / CR3) fails
+          // true-RAW demosaic: switch this asset silently to embedded preview.
+          if (
+            preferRaw &&
+            props.onRawFallback &&
+            (message.includes('E_UNSUPPORTED_CODEC') ||
+              message.includes('暂不支持传感器原始显影') ||
+              message.includes('RAW decoding failed'))
+          ) {
+            props.onRawFallback(id);
+            return;
+          }
+          if (
+            props.editActive &&
+            (srScale === 2 || srScale === 4) &&
+            props.onSuperResCacheMiss &&
+            message.includes('E_CACHE_MISS')
+          ) {
+            setPendingLoading(false);
+            props.onPreviewStateChange?.({
+              key,
+              loading: false,
+              failed: false,
+            });
+            props.onSuperResCacheMiss(srScale);
+            return;
+          }
           batch(() => {
             setPreviewError(message);
             setPendingLoading(false);
@@ -626,15 +859,34 @@ export default function PhotoView(props: {
     () => !showingCurrentFrame() && !previewError() && !useTargetPlaceholder() && !!displayed(),
   );
 
-  const sourceDims = createMemo(() => {
+  // Uncropped, unrotated base image dimensions (used for full-tier upgrade & GPU clamp checks).
+  const baseSourceDims = createMemo(() => {
     const frame = displayed();
     if (showingCurrentFrame() && frame) {
-      return dimsFromPreview(frame.data, props.asset, props.cropMode);
+      return dimsFromPreview(frame.data, props.asset, wantUncroppedBase());
     }
     if (holdingDisplayedFrame() && frame) {
       return dimsFromPreview(frame.data, frame.asset, frame.cropMode);
     }
-    return estimatedDimsFromAsset(props.asset, props.cropMode);
+    return estimatedDimsFromAsset(props.asset, wantUncroppedBase());
+  });
+
+  const sourceDims = createMemo(() => {
+    const base = baseSourceDims();
+    if (props.editActive && props.editRecipe) {
+      const rot = props.editRecipe.geometry.rotate_90;
+      const swapped = rot === 90 || rot === 270;
+      const orientW = swapped ? base.height : base.width;
+      const orientH = swapped ? base.width : base.height;
+      if (!props.cropMode && props.editRecipe.geometry.crop) {
+        return {
+          width: Math.max(1, Math.round(orientW * props.editRecipe.geometry.crop.width)),
+          height: Math.max(1, Math.round(orientH * props.editRecipe.geometry.crop.height)),
+        };
+      }
+      return { width: orientW, height: orientH };
+    }
+    return base;
   });
 
   const fitScale = createMemo(() => {
@@ -654,18 +906,21 @@ export default function PhotoView(props: {
     width: sourceDims().width * fitScale() * zoom(),
     height: sourceDims().height * fitScale() * zoom(),
   }));
-  // Seamless background upgrade to `full` native pixel tier when zoomed past p2560.
+  // Seamless background upgrade to `full` native pixel tier when zoomed past p2560,
+  // including inside Darkroom Edit mode (clamped safely to GPU MAX_TEXTURE_SIZE).
   createEffect(() => {
     const key = requestKey();
+    const baseDims = baseSourceDims();
     const src = sourceDims();
     const frame = displayed();
     const alreadyFull =
       !!frame &&
       frame.requestKey === key &&
-      frame.data.width >= src.width &&
-      frame.data.height >= src.height;
+      frame.data.width >= baseDims.width &&
+      frame.data.height >= baseDims.height;
     const wantFull =
       !props.cropMode &&
+      (!wantUncroppedBase() || !!props.editActive) &&
       showingCurrentFrame() &&
       !pendingLoading() &&
       !alreadyFull &&
@@ -685,7 +940,11 @@ export default function PhotoView(props: {
     if (fullLayer()?.key === key) return;
     fullController?.abort();
     const controller = (fullController = new AbortController());
+    const uncropped = !!props.editActive;
     const preferRaw = effectivePreferRaw();
+    const srScale = activeSuperResScale();
+    const maxEdgeCap =
+      uncropped && srScale > 1 ? (engine ? engine.getMaxTextureSize() : 8192) : undefined;
     const revision = props.asset.preview_revision || 0;
     const lane = {
       source: props.asset.source_key ? ('remote' as const) : ('local' as const),
@@ -700,16 +959,24 @@ export default function PhotoView(props: {
           {
             id: props.asset.id,
             tier: 'full',
-            uncropped: false,
+            uncropped,
             ...(preferRaw ? { prefer_raw: true } : {}),
+            ...(uncropped && srScale > 1 ? { super_res_scale: srScale } : {}),
+            ...(maxEdgeCap ? { max_edge: maxEdgeCap } : {}),
           },
           lane,
         );
         const url = await previewUrl(
-          { id: props.asset.id, preview_revision: revision },
+          {
+            id: props.asset.id,
+            preview_revision: revision,
+            source_revision: props.asset.source_revision || 0,
+          },
           'full',
-          false,
+          uncropped,
           preferRaw,
+          srScale,
+          maxEdgeCap,
         );
         const image = document.createElement('img');
         image.className = 'main-photo';
@@ -722,7 +989,17 @@ export default function PhotoView(props: {
         if (!disposed && !controller.signal.aborted && requestKey() === key) {
           setFullLayer({ key, image });
         }
-      } catch {
+      } catch (err) {
+        if (
+          !disposed &&
+          !controller.signal.aborted &&
+          props.editActive &&
+          (srScale === 2 || srScale === 4) &&
+          props.onSuperResCacheMiss &&
+          errorMessage(err).includes('E_CACHE_MISS')
+        ) {
+          props.onSuperResCacheMiss(srScale);
+        }
         /* Keep sharp p2560 preview on screen if full tier is cancelled or unsupported. */
       } finally {
         if (fullController === controller) setFullLoading(false);
@@ -732,34 +1009,299 @@ export default function PhotoView(props: {
   const activeImage = createMemo(() => {
     const key = requestKey();
     if (showingCurrentFrame()) {
-      if (!props.cropMode && fullLayer()?.key === key) return fullLayer()!.image;
+      if (!props.cropMode && (!wantUncroppedBase() || !!props.editActive) && fullLayer()?.key === key)
+        return fullLayer()!.image;
       return displayed()?.image ?? null;
     }
     if (holdingDisplayedFrame()) return displayed()?.image ?? null;
     return null;
   });
+
+  const useWebglCanvas = createMemo(
+    () => Boolean(props.editActive && showingCurrentFrame() && activeImage()),
+  );
+
+  // Upload decoded image to WebGL2 engine whenever canvas mounts or active photo changes.
+  // Same-key p2560 -> full upgrades use zero-flicker atomic `upgradeSourceImage` without
+  // re-drawing sampleCanvas or resetting live histogram.
+  createEffect(() => {
+    const active = useWebglCanvas();
+    const img = activeImage();
+    const key = requestKey();
+    const isFullUpgrade = !props.cropMode && fullLayer()?.key === key && fullLayer()?.image === img;
+    const canvas = editCanvasEl();
+    if (!active || !img || !canvas) {
+      if (!props.editActive && engine) {
+        engine.dispose();
+        engine = null;
+        engineCanvas = null;
+        lastUploadedKey = '';
+      }
+      return;
+    }
+    const recreated = !engine || engineCanvas !== canvas;
+    if (recreated) {
+      engine?.dispose();
+      engine = new EditWebglEngine(canvas);
+      engineCanvas = canvas;
+      lastUploadedKey = '';
+    }
+    const canHotUpgrade = !recreated && isFullUpgrade && lastUploadedKey === key;
+    try {
+      if (canHotUpgrade) {
+        engine!.upgradeSourceImage(img);
+      } else {
+        engine!.setImage(img);
+        lastUploadedKey = key;
+        setEngineRev((n) => n + 1);
+      }
+    } catch {
+      // Defensive fallback if an image arrived without CORS (e.g. legacy cache entry).
+      const src = img.currentSrc || img.src;
+      if (!src) return;
+      const corsImg = new Image();
+      corsImg.crossOrigin = 'anonymous';
+      corsImg.src = src;
+      void corsImg.decode().then(
+        () => {
+          if (!disposed && engine && activeImage() === img) {
+            if (canHotUpgrade) {
+              engine.upgradeSourceImage(corsImg);
+            } else {
+              engine.setImage(corsImg);
+              lastUploadedKey = key;
+              setEngineRev((n) => n + 1);
+            }
+          }
+        },
+        () => undefined,
+      );
+    }
+  });
+
+  // When entering Darkroom on a photo that already has super_res > 1 (or after cache eviction),
+  // silently load a 1× uncropped p2560 reference frame so `\` / `Y` compare always compares real 1× vs 2×/4×.
+  createEffect(() => {
+    const sr = activeSuperResScale();
+    const assetSnap = props.asset;
+    const preferRaw = effectivePreferRaw();
+    if (!props.editActive || sr <= 1 || beforeOrigLayer()?.assetId === assetSnap.id) {
+      beforeOrigController?.abort();
+      return;
+    }
+    beforeOrigController?.abort();
+    const controller = (beforeOrigController = new AbortController());
+    const id = assetSnap.id;
+    const revision = assetSnap.preview_revision || 0;
+    const lane = {
+      source: assetSnap.source_key ? ('remote' as const) : ('local' as const),
+      priority: 'viewer' as const,
+      signal: controller.signal,
+    };
+    void (async () => {
+      try {
+        await execute<Preview>(
+          'asset.preview',
+          {
+            id,
+            tier: 'p2560',
+            uncropped: true,
+            ...(preferRaw ? { prefer_raw: true } : {}),
+          },
+          lane,
+        );
+        const url = await previewUrl(
+          {
+            id,
+            preview_revision: revision,
+            source_revision: assetSnap.source_revision || 0,
+          },
+          'p2560',
+          true,
+          preferRaw,
+          1,
+        );
+        const image = await acquireViewerImage(url, assetSnap.filename, lane);
+        if (!disposed && !controller.signal.aborted && props.asset.id === id) {
+          setBeforeOrigLayer({ assetId: id, image });
+        }
+      } catch {
+        /* Optional 1× reference fetch is best-effort. */
+      }
+    })();
+  });
+
+  // Sync optional 1× original comparison texture for `\` and `Y` split compare when super-res is active.
+  createEffect(() => {
+    engineRev();
+    if (!useWebglCanvas() || !engine) return;
+    const sr = activeSuperResScale();
+    const orig = beforeOrigLayer();
+    if (sr > 1 && orig && orig.assetId === props.asset.id) {
+      engine.setBeforeImage(orig.image);
+    } else {
+      engine.setBeforeImage(null);
+    }
+  });
+
+  // Re-render WebGL2 canvas at 60fps whenever engine/image, recipe, view flags, or display size change.
+  createEffect(() => {
+    engineRev();
+    const active = useWebglCanvas();
+    const img = activeImage();
+    const canvas = editCanvasEl();
+    const recipe = props.editRecipe ?? defaultRecipe();
+    const dim = imageSize();
+    const cropPrev = props.cropMode;
+    const showOrig = Boolean(props.showBefore);
+    const split = props.splitBeforeAfter && !props.cropMode ? splitPos() : null;
+    const axis = splitAxis();
+    const swap = splitSwap();
+    const clip = Boolean(props.clippingEnabled);
+    const thresh = props.thresholdMode ?? 'none';
+    if (!active || !img || !canvas || !engine) return;
+    engine.render(
+      {
+        recipe,
+        cropPreviewMode: cropPrev,
+        showOriginal: showOrig,
+        splitPosition: split,
+        splitAxis: axis,
+        splitSwap: swap,
+        clippingWarning: clip,
+        thresholdMode: thresh,
+      },
+      dim.width,
+      dim.height,
+    );
+  });
+
+  // Compute the live histogram from the offscreen display-agnostic FBO.
+  // Intentionally decoupled from viewport zoom, pan, window size, split compare, showBefore (`\`),
+  // clipping overlay (`J`), threshold masks (`Alt`), and crop preview mode.
+  createEffect(() => {
+    engineRev();
+    const active = useWebglCanvas();
+    const recipe = props.editRecipe ?? defaultRecipe();
+    const onHist = props.onLiveHistogram;
+    clearTimeout(histTimer);
+    if (!active || !engine || !onHist) return;
+    histTimer = setTimeout(() => {
+      if (!disposed && engine) {
+        onHist(engine.computeLiveHistogram(recipe));
+      }
+    }, 60);
+  });
+  function clampPan(nextPan: { x: number; y: number }, forZoom = zoom()) {
+    const stageW = size().width;
+    const stageH = size().height;
+    const imgW = sourceDims().width * fitScale() * forZoom;
+    const imgH = sourceDims().height * fitScale() * forZoom;
+    const marginX = imgW > stageW ? Math.min(36, stageW * 0.06) : 0;
+    const marginY = imgH > stageH ? Math.min(36, stageH * 0.06) : 0;
+    const maxX = Math.max(0, (imgW - stageW) / 2 + marginX);
+    const maxY = Math.max(0, (imgH - stageH) / 2 + marginY);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
+      y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+    };
+  }
   function fit() {
     setZoom(1);
     setPan({ x: 0, y: 0 });
   }
   /** Zooms so the image point under the cursor stays under it. */
   function zoomAt(next: number, clientX?: number, clientY?: number) {
-    const target = Math.min(8 / fitScale(), Math.max(0.2, next));
-    const factor = target / zoom();
+    const minZ = 0.2;
+    const maxZ = 8 / fitScale();
+    const target = Math.min(maxZ, Math.max(minZ, next));
+    const curZoom = zoom();
+    if (Math.abs(target - curZoom) < 1e-6) return;
+    const factor = target / curZoom;
     const rect = stage.getBoundingClientRect();
     const cx = clientX === undefined ? 0 : clientX - (rect.left + rect.width / 2);
     const cy = clientY === undefined ? 0 : clientY - (rect.top + rect.height / 2);
     const current = pan();
     setZoom(target);
-    if (Math.abs(target - 1) < 0.001) return setPan({ x: 0, y: 0 });
-    setPan({ x: cx - (cx - current.x) * factor, y: cy - (cy - current.y) * factor });
+    const nextPan = {
+      x: cx - (cx - current.x) * factor,
+      y: cy - (cy - current.y) * factor,
+    };
+    setPan(clampPan(nextPan, target));
   }
-  /** Fit ⇄ 100 %, centred on the cursor when there is one. */
+  /** Idempotent snap to 100 % native pixels (used by the 1:1 segmented button). */
+  function setActual(clientX?: number, clientY?: number) {
+    if (props.cropMode) return;
+    zoomAt(1 / fitScale(), clientX, clientY);
+  }
+  /** Fit ⇄ 100 %, centred on the cursor when there is one (Z shortcut & double-click). */
   function toggleActual(clientX?: number, clientY?: number) {
     if (props.cropMode) return;
     if (Math.abs(zoom() - 1) < 0.001) zoomAt(1 / fitScale(), clientX, clientY);
     else fit();
   }
+  const isFitZoom = createMemo(() => Math.abs(zoom() - 1) < 0.02);
+  const isActualZoom = createMemo(
+    () => !isFitZoom() && Math.abs(fitScale() * zoom() - 1) < 0.02,
+  );
+  const isSmallImage = createMemo(() => fitScale() >= 0.995);
+  const displayZoomPercent = createMemo(() => Math.round(fitScale() * zoom() * 100));
+  const isFullLayerReady = createMemo(() => fullLayer()?.key === requestKey());
+  const isRemoteUnpinnedRaw = createMemo(
+    () => props.asset.kind === 'raw' && Boolean(props.asset.source_key && !props.asset.cache_pinned),
+  );
+  const isRawUnavailableOrFallback = createMemo(
+    () => props.asset.kind === 'raw' && Boolean(props.rawUnavailable || props.rawFallback),
+  );
+  const hasRightStatusSlot = createMemo(
+    () =>
+      !props.cropMode &&
+      ((props.editActive && showingCurrentFrame()) || (!props.editActive && props.asset.kind === 'raw')),
+  );
+  createEffect(() => {
+    const stageW = Math.max(1, size().width);
+    const stageH = Math.max(1, size().height);
+    const imgW = Math.max(1, imageSize().width);
+    const imgH = Math.max(1, imageSize().height);
+    const curPan = pan();
+    const clamped = clampPan(curPan, zoom());
+    if (Math.abs(clamped.x - curPan.x) > 0.5 || Math.abs(clamped.y - curPan.y) > 0.5) {
+      setPan(clamped);
+    }
+    if (props.onViewportChange) {
+      const visW = Math.min(1, stageW / imgW);
+      const visH = Math.min(1, stageH / imgH);
+      const centerX = 0.5 - clamped.x / imgW;
+      const centerY = 0.5 - clamped.y / imgH;
+      const rx = Math.max(0, Math.min(1 - visW, centerX - visW / 2));
+      const ry = Math.max(0, Math.min(1 - visH, centerY - visH / 2));
+      props.onViewportChange({
+        zoom: zoom(),
+        fitScale: fitScale(),
+        actualScale: fitScale() * zoom(),
+        rect: { x: rx, y: ry, width: visW, height: visH },
+        pannable: imgW > stageW + 1 || imgH > stageH + 1,
+      });
+    }
+  });
+  onMount(() => {
+    props.onRegisterViewportController?.({
+      fit,
+      setActualScale: (scale: number) => {
+        if (props.cropMode) return;
+        zoomAt(scale / fitScale());
+      },
+      panToNormalizedCenter: (nx: number, ny: number) => {
+        const imgW = imageSize().width;
+        const imgH = imageSize().height;
+        const targetPan = {
+          x: (0.5 - nx) * imgW,
+          y: (0.5 - ny) * imgH,
+        };
+        setPan(clampPan(targetPan, zoom()));
+      },
+    });
+  });
   const activeVisualAssetId = createMemo(() =>
     holdingDisplayedFrame() ? displayed()?.asset.id : props.asset.id,
   );
@@ -795,10 +1337,26 @@ export default function PhotoView(props: {
   function pointerDown(event: PointerEvent) {
     if (event.button !== 0 || !showingCurrentFrame()) return;
     if ((event.target as HTMLElement).closest('button')) return;
-    if (props.cropMode) {
+    if (props.eyedropperActive && engine && wrap) {
       const p = point(event);
-      if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) return;
-      drag = { x: p.x, y: p.y, px: 0, py: 0, crop: true };
+      if (p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) {
+        const rgb = engine.sampleSourceRgb(
+          p.x,
+          p.y,
+          props.editRecipe ?? undefined,
+          Boolean(props.cropMode),
+        );
+        if (rgb) {
+          const { temp, tint } = wbFromSampledRgb(rgb[0], rgb[1], rgb[2]);
+          props.onSampleWb?.(temp, tint);
+        }
+      }
+      event.preventDefault();
+      return;
+    }
+    if (props.cropMode) {
+      // CropCanvas handles all 8-handle drags, pan, outside-rotate, and straighten lines directly.
+      return;
     } else drag = { x: event.clientX, y: event.clientY, px: pan().x, py: pan().y, crop: false };
     stage.setPointerCapture(event.pointerId);
     setDragging(true);
@@ -816,11 +1374,38 @@ export default function PhotoView(props: {
           sourceDims().height,
         ),
       );
-    else setPan({ x: drag.px + event.clientX - drag.x, y: drag.py + event.clientY - drag.y });
+    else
+      setPan(
+        clampPan({
+          x: drag.px + event.clientX - drag.x,
+          y: drag.py + event.clientY - drag.y,
+        }),
+      );
   }
   function pointerUp() {
     drag = undefined;
     setDragging(false);
+  }
+  function beginSplitDrag(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = wrap.getBoundingClientRect();
+    const axis = splitAxis();
+    const update = (e: PointerEvent) => {
+      const next =
+        axis === 'horizontal'
+          ? Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / Math.max(1, rect.height)))
+          : Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      setSplitPos(next);
+    };
+    const onMove = (e: PointerEvent) => update(e);
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
   }
   const hasStageFrame = () =>
     !previewError() && (showingCurrentFrame() || holdingDisplayedFrame() || useTargetPlaceholder());
@@ -828,7 +1413,7 @@ export default function PhotoView(props: {
   return (
     <div class="viewer">
       <div
-        class={`photo-stage ${props.cropMode ? 'cropping' : ''} ${dragging() ? 'dragging' : ''}`}
+        class={`photo-stage ${props.cropMode ? 'cropping' : ''} ${props.eyedropperActive ? 'eyedropper' : ''} ${dragging() ? 'dragging' : ''}`}
         ref={stage}
         onPointerDown={pointerDown}
         onPointerMove={pointerMove}
@@ -879,34 +1464,89 @@ export default function PhotoView(props: {
             <Show
               when={!useTargetPlaceholder()}
               fallback={
-                <img class="photo-placeholder" src={placeholder()!} alt="" aria-hidden="true" />
+                <img
+                  class="photo-placeholder"
+                  src={placeholder()!}
+                  crossOrigin={previewCrossOrigin(placeholder()!)}
+                  alt=""
+                  aria-hidden="true"
+                />
               }
             >
-              {activeImage()}
+              <Show when={useWebglCanvas()} fallback={activeImage()}>
+                <canvas
+                  ref={(el) => {
+                    setEditCanvasEl(el);
+                  }}
+                  class="main-photo edit-webgl-canvas"
+                  data-testid="edit-webgl-canvas"
+                  aria-label={props.asset.filename}
+                />
+              </Show>
             </Show>
             <ClippingOverlay
               image={showingCurrentFrame() ? activeImage() : null}
-              enabled={!!props.clippingEnabled && !props.cropMode && showingCurrentFrame()}
+              enabled={
+                !!props.clippingEnabled &&
+                !props.cropMode &&
+                !useWebglCanvas() &&
+                showingCurrentFrame()
+              }
             />
-            <Show when={props.cropMode && showingCurrentFrame()}>
+            <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode && !props.showBefore}>
               <div
-                class="crop-overlay editable"
-                style={{
-                  left: `${props.crop.x * 100}%`,
-                  top: `${props.crop.y * 100}%`,
-                  width: `${props.crop.width * 100}%`,
-                  height: `${props.crop.height * 100}%`,
+                class={`edit-split-handle ${splitAxis() === 'horizontal' ? 'is-horizontal' : 'is-vertical'}`}
+                style={
+                  splitAxis() === 'horizontal'
+                    ? { top: `${splitPos() * 100}%` }
+                    : { left: `${splitPos() * 100}%` }
+                }
+                data-testid="edit-split-handle"
+                title="拖动分割线对比（双击切换横/竖分割）"
+                onPointerDown={beginSplitDrag}
+                onDblClick={(e) => {
+                  e.stopPropagation();
+                  setSplitAxis((a) => (a === 'vertical' ? 'horizontal' : 'vertical'));
                 }}
               >
-                <i />
-                <i />
-                <i />
-                <i />
-                <span class="crop-corner top-left" />
-                <span class="crop-corner top-right" />
-                <span class="crop-corner bottom-left" />
-                <span class="crop-corner bottom-right" />
+                <span class="edit-split-knob" aria-hidden="true">
+                  <Icon name={splitAxis() === 'horizontal' ? 'arrows-sort' : 'grip-vertical'} size={13} />
+                </span>
+                <span class="edit-split-badge first">
+                  {splitSwap()
+                    ? activeSuperResScale() > 1
+                      ? `编辑后 · ${activeSuperResScale()}×`
+                      : '编辑后'
+                    : '原图'}
+                </span>
+                <span class="edit-split-badge second">
+                  {splitSwap()
+                    ? '原图'
+                    : activeSuperResScale() > 1
+                      ? `编辑后 · ${activeSuperResScale()}×`
+                      : '编辑后'}
+                </span>
               </div>
+            </Show>
+            <Show when={props.showBefore && useWebglCanvas()}>
+              <div class="crop-angle-pill" data-testid="before-badge">
+                {activeSuperResScale() > 1 && beforeOrigLayer()?.assetId === props.asset.id
+                  ? '原图预览（未超分 · 松开 \\ 返回）'
+                  : '原图预览（松开 \\ 返回）'}
+              </div>
+            </Show>
+            <Show when={props.cropMode && showingCurrentFrame()}>
+              <CropCanvas
+                crop={props.crop}
+                angle={props.editRecipe?.geometry.angle ?? 0}
+                imageAspect={sourceDims().width / Math.max(1, sourceDims().height)}
+                targetAspect={props.cropAspect ?? null}
+                overlay={props.cropOverlay ?? 'thirds'}
+                straightenActive={Boolean(props.straightenActive)}
+                onChangeCrop={props.setCrop}
+                onChangeAngle={(angle, nextCrop) => props.onChangeAngle?.(angle, nextCrop)}
+                onFinishStraighten={props.onFinishStraighten}
+              />
             </Show>
             <Show
               when={
@@ -939,16 +1579,66 @@ export default function PhotoView(props: {
             </Show>
           </div>
           <Show when={pendingLoading() && pastSpinnerDelay()}>
-            <div class="viewer-message over-placeholder" role="status" aria-live="polite">
-              <span class="spinner" />
-              正在解析影像…
-            </div>
+            <Show
+              when={props.editActive && effectivePreferRaw()}
+              fallback={
+                <div class="viewer-message over-placeholder" role="status" aria-live="polite">
+                  <span class="spinner" />
+                  正在解析影像…
+                </div>
+              }
+            >
+              <div class="viewer-raw-decode-pill" role="status" aria-live="polite">
+                <span class="spinner small" />
+                <span>正在解码 RAW 原片…</span>
+              </div>
+            </Show>
           </Show>
         </Show>
         <Show when={!previewError() && !hasStageFrame()}>
           <div class="viewer-message" role="status" aria-live="polite">
             <span class="spinner" />
             正在解析影像…
+          </div>
+        </Show>
+        <Show when={props.splitBeforeAfter && useWebglCanvas() && !props.cropMode && !props.showBefore}>
+          <div
+            class="edit-split-bar"
+            role="toolbar"
+            aria-label="前后对比设置"
+            data-testid="edit-split-bar"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              class="edit-split-bar-btn"
+              classList={{ active: splitAxis() === 'vertical' }}
+              aria-pressed={splitAxis() === 'vertical'}
+              onClick={() => setSplitAxis('vertical')}
+            >
+              竖分
+            </button>
+            <button
+              type="button"
+              class="edit-split-bar-btn"
+              classList={{ active: splitAxis() === 'horizontal' }}
+              aria-pressed={splitAxis() === 'horizontal'}
+              onClick={() => setSplitAxis('horizontal')}
+            >
+              横分
+            </button>
+            <span class="edit-split-bar-sep" aria-hidden="true" />
+            <button
+              type="button"
+              class="edit-split-bar-btn"
+              classList={{ active: splitSwap() }}
+              aria-pressed={splitSwap()}
+              title="交换两侧原图与编辑后画面"
+              onClick={() => setSplitSwap((v) => !v)}
+            >
+              <Icon name="arrows-sort" size={12} />
+              <span>交换</span>
+            </button>
           </div>
         </Show>
         <Show when={!props.cropMode}>
@@ -972,57 +1662,302 @@ export default function PhotoView(props: {
       </div>
       <div class="viewer-controls">
         <div class="zoom-controls">
-          <button onClick={fit} title="适合窗口 · 滚轮缩放，拖动平移">
-            适合窗口
-          </button>
-          <button
-            class={Math.abs(fitScale() * zoom() - 1) < 0.02 && zoom() > 1.02 ? 'active' : ''}
-            title="原生像素 1:1 查焦（Z）· 自动升级高清原生预览"
-            onClick={() => toggleActual()}
-            disabled={props.cropMode}
-          >
-            {fullLoading() ? '1:1…' : fullLayer()?.key === requestKey() ? '1:1 原生' : '1:1'}
-          </button>
-          <span class="divider" />
-          <button
-            class="icon-button"
-            onClick={() => setZoom((z) => Math.max(0.2, z / 1.25))}
-            disabled={props.cropMode}
-            aria-label="缩小"
-          >
-            <Icon name="minus" size={15} />
-          </button>
-          <span>{Math.round(fitScale() * zoom() * 100)}%</span>
-          <button
-            class="icon-button"
-            onClick={() => setZoom((z) => Math.min(8 / fitScale(), z * 1.25))}
-            disabled={props.cropMode}
-            aria-label="放大"
-          >
-            <Icon name="plus" size={15} />
-          </button>
-          <Show when={props.onToggleClipping && !props.cropMode}>
-            <span class="divider" />
+          <div class="zoom-seg" role="group" aria-label="缩放预设">
             <button
-              class={props.clippingEnabled ? 'active' : ''}
-              aria-pressed={!!props.clippingEnabled}
-              aria-keyshortcuts="J"
-              onClick={props.onToggleClipping}
-              title="高光/暗部溢出警告（J）· 红色高光过曝，蓝色暗部死黑"
+              type="button"
+              class="zoom-seg-fit"
+              aria-pressed={isFitZoom()}
+              aria-label="适合窗口"
+              data-testid="zoom-fit-btn"
+              data-tooltip={
+                isFitZoom()
+                  ? isSmallImage()
+                    ? '适合窗口 · 当前（100%）\n原图已按 1:1 完整显示'
+                    : '适合窗口 · 当前\n滚轮缩放，放大后拖动平移'
+                  : '适合窗口\n完整显示画面（滚轮缩放，拖动平移）'
+              }
+              data-tip-side="top"
+              onClick={fit}
             >
-              溢出警告
+              适合
             </button>
+            <button
+              type="button"
+              class="zoom-seg-actual"
+              classList={{ 'is-loading': fullLoading() && !hasRightStatusSlot() }}
+              aria-pressed={isActualZoom()}
+              aria-busy={fullLoading() || undefined}
+              aria-keyshortcuts="Z"
+              aria-label={fullLoading() ? '原生像素 1:1，正在升级全尺寸' : '原生像素 1:1'}
+              data-testid="zoom-actual-btn"
+              data-tooltip={
+                fullLoading()
+                  ? '原生像素 1:1 · 升级全尺寸中…\n当前暂以 2560px 高清预览显示'
+                  : isActualZoom()
+                    ? isFullLayerReady()
+                      ? `原生像素 1:1 · 已就绪\n全尺寸原生像素（${sourceDims().width} × ${sourceDims().height}）`
+                      : `原生像素 1:1 · 当前\n${sourceDims().width} × ${sourceDims().height}`
+                    : isSmallImage() && isFitZoom()
+                      ? '原生像素 1:1\n当前画面已按 100% 原生像素显示'
+                      : '原生像素 1:1 查焦\n自动升级全尺寸高清预览'
+              }
+              data-kbd="Z"
+              data-tip-side="top"
+              onClick={() => setActual()}
+              disabled={props.cropMode}
+            >
+              1:1
+            </button>
+          </div>
+          <span class="divider" aria-hidden="true" />
+          <div class="zoom-stepper">
+            <button
+              type="button"
+              class="zoom-step-btn"
+              onClick={() => zoomAt(zoom() / 1.25)}
+              disabled={props.cropMode}
+              aria-label="缩小"
+              data-tooltip="缩小"
+              data-tip-side="top"
+            >
+              <Icon name="minus" size={14} />
+            </button>
+            <span
+              class="zoom-percent"
+              aria-label={`当前缩放比例 ${displayZoomPercent()}%`}
+            >
+              {displayZoomPercent()}%
+            </span>
+            <button
+              type="button"
+              class="zoom-step-btn"
+              onClick={() => zoomAt(zoom() * 1.25)}
+              disabled={props.cropMode}
+              aria-label="放大"
+              data-tooltip="放大"
+              data-tip-side="top"
+            >
+              <Icon name="plus" size={14} />
+            </button>
+          </div>
+          <Show
+            when={
+              !props.cropMode &&
+              (props.onToggleClipping || (!props.editActive && props.asset.kind === 'raw'))
+            }
+          >
+            <span class="divider" aria-hidden="true" />
+            <Show when={props.onToggleClipping}>
+              <button
+                type="button"
+                class="zoom-icon-toggle zoom-clip-toggle"
+                aria-pressed={!!props.clippingEnabled}
+                aria-keyshortcuts="J"
+                aria-label={
+                  props.clippingEnabled ? '关闭高光与暗部溢出警告' : '开启高光与暗部溢出警告'
+                }
+                data-testid="zoom-clip-toggle"
+                data-tooltip={
+                  props.clippingEnabled
+                    ? '溢出警告 · 已开启\n红色为高光过曝，蓝色为暗部死黑'
+                    : '溢出警告 · 已关闭\n开启后红显过曝高光，蓝显死黑暗部'
+                }
+                data-kbd="J"
+                data-tip-side="top"
+                data-tip-align={!hasRightStatusSlot() ? 'end' : undefined}
+                onClick={props.onToggleClipping}
+              >
+                <ClippingIcon />
+              </button>
+            </Show>
+            <Show when={!props.editActive && props.asset.kind === 'raw'}>
+              <Show
+                when={
+                  !isRemoteUnpinnedRaw() &&
+                  !isRawUnavailableOrFallback() &&
+                  props.onTogglePreferRaw
+                }
+                fallback={
+                  <>
+                    <Show when={props.onToggleClipping}>
+                      <span class="divider" aria-hidden="true" />
+                    </Show>
+                    <span
+                      class="zoom-base-indicator"
+                      classList={{ 'is-fallback': isRawUnavailableOrFallback() && !isRemoteUnpinnedRaw() }}
+                      tabIndex={0}
+                      role="status"
+                      data-testid="zoom-raw-status"
+                      aria-label={
+                        isRemoteUnpinnedRaw()
+                          ? '远端机内快览，未下载本地原片'
+                          : '机内快览，当前解码器暂不支持此 RAW 格式'
+                      }
+                      data-tooltip={
+                        isRemoteUnpinnedRaw()
+                          ? '远端机内快览 · 只读\n未下载本地原片，下载缓存后可切换 RAW 原片'
+                          : '机内快览 · RAW 解码暂不可用\n当前解码器暂不支持此格式原始显影'
+                      }
+                      data-tip-side="top"
+                      data-tip-align="end"
+                    >
+                      <Show
+                        when={!fullLoading()}
+                        fallback={<span class="spinner small" aria-hidden="true" />}
+                      >
+                        <Icon
+                          name={isRemoteUnpinnedRaw() ? 'cloud' : 'alert-circle'}
+                          size={14}
+                        />
+                      </Show>
+                    </span>
+                  </>
+                }
+              >
+                <button
+                  type="button"
+                  class="zoom-icon-toggle zoom-raw-toggle"
+                  aria-pressed={!!props.preferRaw}
+                  aria-keyshortcuts="Shift+R"
+                  aria-label={
+                    props.preferRaw
+                      ? '当前为 RAW 原片，点击切回机内快览'
+                      : '当前为机内快览，点击切换至 RAW 原片'
+                  }
+                  data-testid="zoom-raw-toggle"
+                  data-tooltip={
+                    props.preferRaw
+                      ? 'RAW 原片 · 点击切回机内快览\n传感器原始显影，还原完整宽容度'
+                      : '机内快览 · 点击切换 RAW 原片\n使用相机内嵌预览，切图零等待'
+                  }
+                  data-kbd="Shift+R"
+                  data-tip-side="top"
+                  data-tip-align="end"
+                  onClick={props.onTogglePreferRaw}
+                >
+                  <Show
+                    when={!fullLoading()}
+                    fallback={<span class="spinner small" aria-hidden="true" />}
+                  >
+                    <Icon name={props.preferRaw ? 'aperture' : 'camera'} size={14} />
+                  </Show>
+                </button>
+              </Show>
+            </Show>
           </Show>
-          <Show when={props.asset.kind === 'raw' && props.onTogglePreferRaw && !props.cropMode}>
-            <button
-              class={props.preferRaw ? 'active' : ''}
-              aria-pressed={!!props.preferRaw}
-              aria-keyshortcuts="R"
-              onClick={props.onTogglePreferRaw}
-              title="切换相机内嵌预览与 RAW 传感器显影（R）"
-            >
-              {props.preferRaw ? 'RAW 显影' : '相机预览'}
-            </button>
+          <Show when={props.editActive && !props.cropMode && showingCurrentFrame()}>
+            {(() => {
+              const badge = createMemo(() => {
+                engineRev();
+                const sr = activeSuperResScale();
+                const isRaw = props.asset.kind === 'raw';
+                const isRemoteUnpinned = Boolean(props.asset.source_key && !props.asset.cache_pinned);
+                const frame = displayed();
+                const baseDims = baseSourceDims();
+                const src = sourceDims();
+                const decodedSrc = frame?.data.source;
+                const isFallbackEmbedded =
+                  isRaw && (props.rawFallback || decodedSrc === 'embedded_jpeg' || !effectivePreferRaw());
+                const isFullLoaded =
+                  fullLayer()?.key === requestKey() ||
+                  (!!frame &&
+                    frame.data.width >= baseDims.width &&
+                    frame.data.height >= baseDims.height);
+                const glMax = engine ? engine.getMaxTextureSize() : 8192;
+                const gpuClamped = sr > 1 && Math.max(baseDims.width, baseDims.height) > glMax;
+                if (sr > 1) {
+                  const tooltip = fullLoading()
+                    ? `正在加载 ${sr}× 超分底图（${baseDims.width} × ${baseDims.height}）…\n可继续调色，加载完成后自动切换`
+                    : gpuClamped
+                      ? `${sr}× 无损超分 · 导出 ${baseDims.width} × ${baseDims.height}\n预览受显卡纹理上限（${glMax}px）限制，导出保留完整尺寸`
+                      : `${sr}× 无损超分 · ${src.width} × ${src.height}\n已复用本地缓存，导出按超分尺寸输出`;
+                  return {
+                    icon: 'sparkles' as const,
+                    tooltip,
+                    tone: 'super-res' as const,
+                    loading: fullLoading(),
+                  };
+                }
+                if (isRaw) {
+                  if (isFallbackEmbedded) {
+                    if (isRemoteUnpinned) {
+                      return {
+                        icon: 'cloud' as const,
+                        tooltip: `远端机内快览 · ${baseDims.width} × ${baseDims.height}\n未下载本地原片，调色即时响应；导出时按需读取原片`,
+                        tone: 'neutral' as const,
+                        loading: fullLoading(),
+                      };
+                    }
+                    return {
+                      icon: 'alert-circle' as const,
+                      tooltip: `机内快览 · RAW 解码暂不可用（${baseDims.width} × ${baseDims.height}）\n当前解码器暂不支持此格式显影，仅基于内嵌预览调色`,
+                      tone: 'fallback' as const,
+                      loading: fullLoading(),
+                    };
+                  }
+                  if (fullLoading()) {
+                    return {
+                      icon: 'aperture' as const,
+                      tooltip: `RAW 原片 · 升级全尺寸中（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
+                      tone: 'neutral' as const,
+                      loading: true,
+                    };
+                  }
+                  return {
+                    icon: 'aperture' as const,
+                    tooltip: isFullLoaded
+                      ? `RAW 原片 · ${src.width} × ${src.height}（全尺寸）\n暗房预览与导出画质一致`
+                      : `RAW 原片 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸，导出始终使用原片`,
+                    tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
+                    loading: false,
+                  };
+                }
+                if (fullLoading()) {
+                  return {
+                    icon: 'photo' as const,
+                    tooltip: `原图底图 · 升级全尺寸中（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
+                    tone: 'neutral' as const,
+                    loading: true,
+                  };
+                }
+                return {
+                  icon: 'photo' as const,
+                  tooltip: isFullLoaded
+                    ? `原图全尺寸 · ${src.width} × ${src.height}\n暗房预览与导出画质一致`
+                    : `原图底图 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸`,
+                  tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
+                  loading: false,
+                };
+              });
+              return (
+                <>
+                  <span class="divider" aria-hidden="true" />
+                  <span
+                    class="zoom-base-indicator"
+                    classList={{
+                      'is-super-res': badge().tone === 'super-res',
+                      'is-fallback': badge().tone === 'fallback',
+                      'is-full': badge().tone === 'full',
+                      'is-proxy': badge().tone === 'proxy',
+                    }}
+                    tabIndex={0}
+                    role="status"
+                    aria-label={badge().tooltip}
+                    data-tooltip={badge().tooltip}
+                    data-tip-side="top"
+                    data-tip-align="end"
+                    data-testid="edit-base-badge"
+                  >
+                    <Show
+                      when={!badge().loading}
+                      fallback={<span class="spinner small" aria-hidden="true" />}
+                    >
+                      <Icon name={badge().icon} size={14} />
+                    </Show>
+                  </span>
+                </>
+              );
+            })()}
           </Show>
         </div>
       </div>

@@ -1,5 +1,5 @@
 //! Modern Nikon support without changing the established decoder for other cameras.
-//! Adapt only the verified Z5 II Bayer layout to the shared basic development path.
+//! Adapt verified Nikon Z Bayer layouts (Z 5 II, Z 30) to the shared basic development path.
 
 use std::path::Path;
 
@@ -8,10 +8,16 @@ use exif::{In, Tag};
 use rawler::{decoders::RawDecodeParams, imgop::xyz::Illuminant, rawsource::RawSource};
 
 pub(crate) const MODEL: &str = "NIKON Z5_2";
+pub(crate) const MODEL_Z30: &str = "NIKON Z 30";
+pub(crate) const SUPPORTED_MODELS: &[&str] = &[MODEL, MODEL_Z30];
 pub(crate) const DECODER: &str = "rawler 0.8.0 · basic sensor rendering";
 
 #[cfg(test)]
 mod regression;
+
+pub(crate) fn is_supported_model(model: &str) -> bool {
+    SUPPORTED_MODELS.contains(&model)
+}
 
 pub(crate) fn supports(exif: &exif::Exif) -> bool {
     let text = |tag| -> Option<&[u8]> {
@@ -22,7 +28,10 @@ pub(crate) fn supports(exif: &exif::Exif) -> bool {
             })
             .map(|bytes| bytes.strip_suffix(&[0]).unwrap_or(bytes))
     };
-    text(Tag::Make) == Some(b"NIKON CORPORATION") && text(Tag::Model) == Some(MODEL.as_bytes())
+    text(Tag::Make) == Some(b"NIKON CORPORATION")
+        && text(Tag::Model)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .is_some_and(is_supported_model)
 }
 
 pub(crate) fn decode_path(
@@ -116,7 +125,7 @@ fn decode_source(source: &RawSource, orientation: u16, dummy: bool) -> Result<ra
 
 fn validate(raw: &rawler::RawImage) -> Result<()> {
     ensure!(
-        raw.model == MODEL && raw.cpp == 1 && raw.camera.cfa.to_string() == "RGGB",
+        is_supported_model(&raw.model) && raw.cpp == 1 && raw.camera.cfa.to_string() == "RGGB",
         "E_UNSUPPORTED_CODEC: Unverified Nikon sensor layout"
     );
     ensure!(
@@ -277,7 +286,12 @@ mod tests {
         let mut raw = fixture();
         raw.camera.cfa = rawler::CFA::new("BGGR");
         assert!(adapt(raw, 1).is_err());
-        for (width, height) in [(0, 6), (8, 0), (120_000_001, 1), (usize::MAX, 2)] {
+        for (width, height) in [
+            (0, 6),
+            (8, 0),
+            (crate::imaging::MAX_PIXELS as usize + 1, 1),
+            (usize::MAX, 2),
+        ] {
             let mut raw = fixture();
             raw.width = width;
             raw.height = height;

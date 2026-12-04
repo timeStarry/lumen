@@ -22,6 +22,7 @@ dunce = "1"
 tempfile.workspace = true
 sha2.workspace = true
 hex.workspace = true
+libloading = "0.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }

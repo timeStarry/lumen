@@ -183,7 +183,7 @@ export default function LibrarySidebar(props: {
       <div class="library-sidebar-head">
         <span>图片库</span>
         <Show when={props.demoLabel}>
-          <span class="demo-label">浏览器演示</span>
+          <span class="demo-label">演示</span>
         </Show>
         <span class="library-sidebar-actions">
           <Show when={props.onCommandPalette}>

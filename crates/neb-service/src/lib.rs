@@ -236,6 +236,7 @@ pub struct Service {
     capture_index: capture_index::CaptureIndexController,
     fingerprints: fingerprint::FingerprintController,
     remote_xmp: remote_xmp::RemoteXmpSyncer,
+    ai_packs: neb_core::AiPackManager,
 }
 
 /// Bounded memory of computed histograms, oldest dropped first.
@@ -275,7 +276,14 @@ impl From<anyhow::Error> for CommandError {
             "E_INVALID",
             "E_OFFLINE",
             "E_LIMIT",
+            "E_CANCELLED",
+            "E_ONNX",
+            "E_CHECKSUM",
+            "E_EXISTS_OR_IO",
+            "E_EXISTS",
             "E_DOWNLOAD_REQUIRED",
+            "E_CACHE_MISS",
+            "E_CACHE_BUSY",
             // Longer codes first: matching is by prefix.
             "E_RANGE_UNSATISFIABLE",
             "E_UNSUPPORTED_CODEC",
@@ -367,8 +375,12 @@ impl Service {
         let data_dir = data_dir.as_ref();
         std::fs::create_dir_all(data_dir).context("Create application data directory")?;
         let _process_catalog = process_catalog_lock(data_dir, true)?;
+        let ai_packs = neb_core::AiPackManager::open(data_dir);
         let service = Self {
-            core: Arc::new(Core::open(data_dir.join("catalog"))?),
+            core: Arc::new(Core::open_with_ai_packs(
+                data_dir.join("catalog"),
+                ai_packs.clone(),
+            )?),
             storage: Arc::new(Mutex::new(StorageRegistry::open(data_dir.join("storage"))?)),
             ingest: Mutex::new(IngestService::open(data_dir.join("ingest"))?),
             import_progress: ImportProgressTracker::default(),
@@ -388,6 +400,7 @@ impl Service {
             capture_index: capture_index::CaptureIndexController::default(),
             fingerprints: fingerprint::FingerprintController::default(),
             remote_xmp: remote_xmp::RemoteXmpSyncer::new(),
+            ai_packs,
         };
         service.sync_locations()?;
         if !service.cache.has_other_sessions().unwrap_or(true) {
@@ -501,10 +514,14 @@ impl Service {
             } else {
                 None
             }
-        } else if command.starts_with("asset.")
+        } else if (command.starts_with("asset.")
             && !matches!(
                 command,
                 "asset.list" | "asset.ids" | "asset.facets" | "asset.stats"
+            ))
+            || matches!(
+                command,
+                "edit.get" | "edit.set" | "edit.reset" | "edit.analyze" | "edit.auto"
             )
         {
             let asset = self
@@ -596,6 +613,114 @@ impl Service {
         })
     }
 
+    /// Renders a token-efficient sRGB color-managed proxy for multimodal AI Agents,
+    /// supporting sandbox `--recipe`, Before/After comparison sprites, and `ai-detail` 1:1 crops.
+    pub fn render_ai_proxy(
+        &self,
+        id: &str,
+        profile: neb_core::AiProxyProfile,
+        sandbox_recipe: Option<&neb_core::EditRecipe>,
+        compare_before: bool,
+    ) -> Result<neb_core::AiProxyRender, CommandError> {
+        (|| -> Result<neb_core::AiProxyRender> {
+            let asset = self.core.asset(id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持 AI 调色代理渲染"
+            );
+            let base_edit = asset.effective_edit();
+            let focus_center = if profile == neb_core::AiProxyProfile::AiDetail {
+                self.asset_focus_center(&asset)
+            } else {
+                None
+            };
+            if asset.source_key.is_none() {
+                let path = self.core.local_original_path(id)?;
+                neb_core::render_ai_proxy(
+                    &path,
+                    base_edit.as_ref(),
+                    sandbox_recipe,
+                    profile,
+                    compare_before,
+                    &asset.metadata,
+                    focus_center,
+                )
+            } else {
+                let tier = if profile == neb_core::AiProxyProfile::AiDetail {
+                    PreviewTier::Full
+                } else {
+                    PreviewTier::P2560
+                };
+                let base_img = self.render_preview_with_mode(&asset, tier, true, false)?;
+                neb_core::render_ai_proxy_from_jpeg(
+                    &base_img.jpeg,
+                    base_edit.as_ref(),
+                    sandbox_recipe,
+                    profile,
+                    compare_before,
+                    &asset.metadata,
+                    focus_center,
+                )
+            }
+        })()
+        .map_err(Into::into)
+    }
+
+    fn asset_focus_center(&self, asset: &neb_core::Asset) -> Option<(f64, f64)> {
+        if asset.source_key.is_some() {
+            return None;
+        }
+        let path = self.core.local_original_path(&asset.id).ok()?;
+        let focus = self
+            .core
+            .dispatch("asset.focus", json!({"id": asset.id}))
+            .ok()?;
+        let _ = path;
+        let areas = focus.get("areas")?.as_array()?;
+        let first = areas.first()?;
+        let x = first.get("x")?.as_f64()?;
+        let y = first.get("y")?.as_f64()?;
+        let w = first.get("width")?.as_f64().unwrap_or(0.0);
+        let h = first.get("height")?.as_f64().unwrap_or(0.0);
+        Some((x + w * 0.5, y + h * 0.5))
+    }
+
+    /// Renders a numbered sRGB contact sheet (up to 16 photos) for multimodal AI triage.
+    pub fn render_contact_sheet(
+        &self,
+        ids: &[String],
+        tile_size: u32,
+    ) -> Result<(Vec<u8>, u32, u32, Vec<Value>), CommandError> {
+        (|| -> Result<(Vec<u8>, u32, u32, Vec<Value>)> {
+            ensure!(
+                (1..=16).contains(&ids.len()),
+                "E_INVALID: Contact sheet requires 1 to 16 asset ids"
+            );
+            let mut tiles = Vec::with_capacity(ids.len());
+            let mut manifest = Vec::with_capacity(ids.len());
+            for (idx, asset_id) in ids.iter().enumerate() {
+                let asset = self.core.asset(asset_id)?;
+                let preview =
+                    self.render_preview_with_mode(&asset, PreviewTier::T512, false, false)?;
+                let num = idx + 1;
+                tiles.push((num, preview.jpeg.clone()));
+                manifest.push(json!({
+                    "index": num,
+                    "id": asset.id,
+                    "filename": asset.filename,
+                    "kind": asset.kind,
+                    "rating": asset.rating,
+                    "flag": asset.flag,
+                    "has_edits": asset.has_edits,
+                }));
+            }
+            let (jpeg, width, height) =
+                neb_core::render_contact_sheet_from_jpegs(&tiles, tile_size)?;
+            Ok((jpeg, width, height, manifest))
+        })()
+        .map_err(Into::into)
+    }
+
     /// Quoted lowercase hex SHA-256 of the `preview-v3:` cache key. Never
     /// decodes pixels or contacts remote storage.
     pub fn preview_etag(
@@ -634,6 +759,41 @@ impl Service {
         prefer_raw: bool,
         if_none_match: Option<&str>,
     ) -> Result<PreviewProtocolResponse, CommandError> {
+        self.preview_response_with_options(id, tier, uncropped, prefer_raw, 1, None, if_none_match)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_response_with_options(
+        &self,
+        id: &str,
+        tier: PreviewTier,
+        uncropped: bool,
+        prefer_raw: bool,
+        super_res_scale: u8,
+        max_edge: Option<u32>,
+        if_none_match: Option<&str>,
+    ) -> Result<PreviewProtocolResponse, CommandError> {
+        if uncropped && super_res_scale > 1 {
+            let (key, etag) = (|| -> Result<(String, String)> {
+                let asset = self.core.asset(id)?;
+                let key =
+                    self.super_res_base_preview_key(&asset, tier, super_res_scale, max_edge)?;
+                let etag = Self::etag_for_key(&key);
+                Ok((key, etag))
+            })()
+            .map_err(CommandError::from)?;
+            if etag_header_matches(if_none_match, &etag) {
+                return Ok(PreviewProtocolResponse::NotModified { etag });
+            }
+            if let Some(image) = self.previews.get(&key) {
+                return Ok(PreviewProtocolResponse::Image { etag, image });
+            }
+            let image = self.preview_entry(id, || {
+                let asset = self.preview_asset(id)?;
+                self.render_super_res_base_preview(&asset, tier, super_res_scale, max_edge)
+            })?;
+            return Ok(PreviewProtocolResponse::Image { etag, image });
+        }
         let (key, etag) = (|| -> Result<(String, String)> {
             let asset = self.core.asset(id)?;
             let key = self.preview_key_with_mode(&asset, tier, uncropped, prefer_raw)?;
@@ -1474,6 +1634,350 @@ impl Service {
             self.enqueue_remote_xmp_if_enabled(&ids, command == "asset.keywords.set");
             return Ok(value);
         }
+        if command == "edit.analyze" {
+            let asset_id = string(&params, "id")?.to_owned();
+            let asset = self.core.asset(&asset_id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持图像诊断分析"
+            );
+            if asset.source_key.is_none() {
+                return self.core.dispatch(command, params);
+            }
+            let base_img =
+                self.render_preview_with_mode(&asset, PreviewTier::T1024, true, false)?;
+            let optical = neb_core::analyze_optical_jpeg(
+                &base_img.jpeg,
+                &asset.metadata,
+                &asset.kind,
+                &asset.extension,
+            )?;
+            let proxy = neb_core::render_ai_proxy_from_jpeg(
+                &base_img.jpeg,
+                asset.effective_edit().as_ref(),
+                None,
+                neb_core::AiProxyProfile::AiTriage,
+                false,
+                &asset.metadata,
+                None,
+            )?;
+            return Ok(json!({
+                "id": asset.id,
+                "analysis": proxy.analysis,
+                "optical": optical,
+            }));
+        }
+        if command == "edit.auto" {
+            let asset_id = string(&params, "id")?.to_owned();
+            let asset = self.core.asset(&asset_id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持一键智能编辑"
+            );
+            let should_apply = params.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            let mut result = if asset.source_key.is_none() {
+                self.core.dispatch(command, params)?
+            } else {
+                let actions: Vec<String> = params
+                    .get("actions")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let options = neb_core::AutoEditOptions {
+                    actions,
+                    style: neb_core::AutoStyle::parse(params.get("style").and_then(Value::as_str)),
+                    strength: params
+                        .get("strength")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(80.0)
+                        .clamp(0.0, 100.0),
+                    target_param: params
+                        .get("target_param")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    force_optics_on_jpeg: params
+                        .get("force_optics_on_jpeg")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let base_img =
+                    self.render_preview_with_mode(&asset, PreviewTier::T1024, true, false)?;
+                let optical = neb_core::analyze_optical_jpeg(
+                    &base_img.jpeg,
+                    &asset.metadata,
+                    &asset.kind,
+                    &asset.extension,
+                )?;
+                let base_recipe = asset.effective_edit().unwrap_or_default();
+                let aspect = match (asset.width, asset.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => (w as f64) / (h as f64),
+                    _ => (optical.analyzed_width as f64) / (optical.analyzed_height.max(1) as f64),
+                };
+                let report = neb_core::run_auto_edit(
+                    &base_recipe,
+                    &optical,
+                    &asset.metadata,
+                    aspect,
+                    &options,
+                );
+                if should_apply {
+                    self.core
+                        .dispatch("edit.set", json!({"id": asset_id, "recipe": report.recipe}))?;
+                }
+                json!({
+                    "id": asset_id,
+                    "applied": should_apply,
+                    "recipe": report.recipe,
+                    "applied_actions": report.applied_actions,
+                    "skipped": report.skipped,
+                    "optical": report.analysis,
+                })
+            };
+            if should_apply {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+                self.enqueue_remote_xmp_if_enabled(std::slice::from_ref(&asset_id), false);
+            }
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "asset".to_owned(),
+                    self.asset_value(&self.core.asset(&asset_id)?)?,
+                );
+                obj.insert(
+                    "engines".to_owned(),
+                    json!({
+                        "level": self.ai_packs.active_engine_for(neb_core::AiPackCategory::Level),
+                        "tone": self.ai_packs.active_engine_for(neb_core::AiPackCategory::Tone),
+                        "denoise": self.ai_packs.active_engine_for(neb_core::AiPackCategory::Denoise),
+                    }),
+                );
+            }
+            return Ok(result);
+        }
+        if command == "ai.packs.list" {
+            let verify = params
+                .get("verify")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            return Ok(serde_json::to_value(
+                self.ai_packs.snapshot_filtered(verify, implemented_only)?,
+            )?);
+        }
+        if command == "ai.packs.verify" {
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            return Ok(serde_json::to_value(
+                self.ai_packs.snapshot_filtered(true, implemented_only)?,
+            )?);
+        }
+        if command == "ai.packs.install" {
+            let pack_id = string(&params, "id")?;
+            let path = PathBuf::from(string(&params, "path")?);
+            let expected_sha256 = params.get("expected_sha256").and_then(Value::as_str);
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let pack = self
+                .ai_packs
+                .install_from_file(pack_id, &path, expected_sha256)?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
+            let snapshot = self.ai_packs.snapshot_filtered(false, implemented_only)?;
+            return Ok(json!({
+                "pack": pack,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "ai.packs.remove" {
+            let pack_id = string(&params, "id")?;
+            let implemented_only = params
+                .get("implemented_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let pack = self.ai_packs.remove(pack_id)?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
+            let snapshot = self.ai_packs.snapshot_filtered(false, implemented_only)?;
+            return Ok(json!({
+                "pack": pack,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "ai.runtime.install" {
+            let path = PathBuf::from(string(&params, "path")?);
+            let runtime = self.ai_packs.install_runtime_from_file(&path)?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
+            let snapshot = self.ai_packs.snapshot_filtered(false, true)?;
+            return Ok(json!({
+                "runtime": runtime,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "ai.runtime.remove" {
+            let runtime = self.ai_packs.remove_runtime()?;
+            self.core.clear_preview_memory();
+            self.previews.clear();
+            let snapshot = self.ai_packs.snapshot_filtered(false, true)?;
+            return Ok(json!({
+                "runtime": runtime,
+                "snapshot": snapshot,
+            }));
+        }
+        if command == "asset.super_res" {
+            let id = string(&params, "id")?;
+            let options = parse_super_res_options(&params)?;
+            return self.super_res_with_progress_inner(id, options, None, |_| {});
+        }
+        if command == "edit.batch_auto" {
+            let ids: Vec<String> = params
+                .get("ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            ensure!(
+                (1..=1000).contains(&ids.len()),
+                "E_INVALID: A batch must contain 1 to 1000 assets"
+            );
+            let mut unique_ids = Vec::with_capacity(ids.len());
+            for raw_id in &ids {
+                if !unique_ids.contains(raw_id) {
+                    unique_ids.push(raw_id.clone());
+                }
+            }
+            let actions: Vec<String> = params
+                .get("actions")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let options = neb_core::AutoEditOptions {
+                actions,
+                style: neb_core::AutoStyle::parse(params.get("style").and_then(Value::as_str)),
+                strength: params
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(80.0)
+                    .clamp(0.0, 100.0),
+                target_param: None,
+                force_optics_on_jpeg: params
+                    .get("force_optics_on_jpeg")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("批量一键优化");
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+
+            let mut computed = Vec::new();
+            let mut skipped = Vec::new();
+            for asset_id in &unique_ids {
+                let asset = self.core.asset(asset_id)?;
+                if asset.kind == "video" {
+                    skipped.push(asset_id.clone());
+                    continue;
+                }
+                let optical = if asset.source_key.is_none() {
+                    let path = self.core.local_original_path(asset_id)?;
+                    neb_core::analyze_optical_file(
+                        &path,
+                        &asset.metadata,
+                        &asset.kind,
+                        &asset.extension,
+                    )?
+                } else {
+                    let base_img =
+                        self.render_preview_with_mode(&asset, PreviewTier::T1024, true, false)?;
+                    neb_core::analyze_optical_jpeg(
+                        &base_img.jpeg,
+                        &asset.metadata,
+                        &asset.kind,
+                        &asset.extension,
+                    )?
+                };
+                let base_recipe = asset.effective_edit().unwrap_or_default();
+                let aspect = match (asset.width, asset.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => (w as f64) / (h as f64),
+                    _ => (optical.analyzed_width as f64) / (optical.analyzed_height.max(1) as f64),
+                };
+                let report = neb_core::run_auto_edit(
+                    &base_recipe,
+                    &optical,
+                    &asset.metadata,
+                    aspect,
+                    &options,
+                );
+                computed.push((asset_id.clone(), Some(report.recipe)));
+            }
+            let value = self
+                .core
+                .commit_edit_batch_recipes(&computed, &skipped, label, source)?;
+            for (asset_id, _) in &computed {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+            }
+            let updated_ids: Vec<String> = computed.into_iter().map(|(id, _)| id).collect();
+            self.enqueue_remote_xmp_if_enabled(&updated_ids, false);
+            return Ok(value);
+        }
+        if matches!(command, "edit.set" | "edit.reset") {
+            let asset_id = string(&params, "id")?.to_owned();
+            self.core.dispatch(command, params)?;
+            self.previews
+                .remove_prefix(&format!("preview-v3:{asset_id}:"));
+            self.enqueue_remote_xmp_if_enabled(std::slice::from_ref(&asset_id), false);
+            return self.asset_value(&self.core.asset(&asset_id)?);
+        }
+        if command == "edit.batch_apply" {
+            let ids: Vec<String> = params
+                .get("ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let value = self.core.dispatch(command, params)?;
+            for asset_id in &ids {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+            }
+            self.enqueue_remote_xmp_if_enabled(&ids, false);
+            return Ok(value);
+        }
+        if command == "edit.batch_undo" {
+            let mut value = self.core.dispatch(command, params)?;
+            self.previews.clear();
+            if let Some(ids) = value
+                .get("restored_ids")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            {
+                if !ids.is_empty() {
+                    self.enqueue_remote_xmp_if_enabled(&ids, false);
+                }
+            }
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("restored_ids");
+            }
+            return Ok(value);
+        }
+        if command == "edit.snapshot.restore" {
+            let value = self.core.dispatch(command, params)?;
+            if let Some(asset_id) = value.get("id").and_then(Value::as_str) {
+                self.previews
+                    .remove_prefix(&format!("preview-v3:{asset_id}:"));
+                self.enqueue_remote_xmp_if_enabled(&[asset_id.to_owned()], false);
+                return self.asset_value(&self.core.asset(asset_id)?);
+            }
+            return Ok(value);
+        }
+        if command.starts_with("edit.") {
+            return self.core.dispatch(command, params);
+        }
         if matches!(
             command,
             "asset.trash"
@@ -2003,6 +2507,185 @@ fn location_of(source: &StorageConfig) -> neb_core::Location {
     }
 }
 
+fn parse_super_res_options(params: &Value) -> Result<neb_core::SuperResOptions> {
+    let scale = params.get("scale").and_then(Value::as_u64).unwrap_or(2) as u32;
+    let format = neb_core::SuperResFormat::parse(params.get("format").and_then(Value::as_str))?;
+    let quality = params
+        .get("quality")
+        .and_then(Value::as_u64)
+        .unwrap_or(95)
+        .clamp(30, 100) as u8;
+    let color_space =
+        neb_core::ExportColorSpace::parse(params.get("color_space").and_then(Value::as_str))
+            .ok_or_else(|| anyhow!("E_INVALID: 不支持的色彩空间"))?;
+    let apply_edits = params
+        .get("apply_edits")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let output_mode =
+        neb_core::SuperResOutputMode::parse(params.get("output_mode").and_then(Value::as_str))?;
+    let subfolder_name = params
+        .get("subfolder_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SuperRes")
+        .to_owned();
+    let output_dir = params
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Ok(neb_core::SuperResOptions {
+        scale,
+        format,
+        quality,
+        color_space,
+        apply_edits,
+        output_mode,
+        subfolder_name,
+        output_dir,
+    })
+}
+
+impl Service {
+    /// Prepares (or probes) the non-destructive managed-cache Super-Resolution base image
+    /// for an asset without mutating the source photo or writing anything into the photo folder.
+    pub fn prepare_super_res_base_with_progress(
+        &self,
+        asset_id: &str,
+        scale: u8,
+        check_only: bool,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl FnMut(neb_core::SuperResProgress),
+    ) -> std::result::Result<Value, CommandError> {
+        let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
+        let _library_guard = process_library_lock(&self.data_dir, &asset.library_id, false)
+            .map_err(CommandError::from)?;
+        (|| -> Result<Value> {
+            ensure!(
+                matches!(scale, 2 | 4),
+                "E_INVALID: 超分辨率倍率仅支持 2 或 4"
+            );
+            ensure!(
+                asset.kind != "video",
+                "E_INVALID: 视频文件暂不支持超分辨率放大"
+            );
+            ensure!(
+                asset.availability != "missing",
+                "E_OFFLINE: 原片当前不可用或已离线，无法执行超分辨率放大"
+            );
+            ensure!(
+                asset.source_key.is_none(),
+                "E_UNSUPPORTED: 远端图库照片暂不支持原地超分辨率，请先下载至本地图库"
+            );
+            let source_path = self.core.local_original_path(&asset.id)?;
+            ensure!(
+                source_path.is_file(),
+                "E_OFFLINE: 原片文件不存在或未就绪：{}",
+                source_path.display()
+            );
+            let prepared = neb_core::prepare_super_res_base_for_path(
+                &source_path,
+                scale,
+                check_only,
+                &self.ai_packs,
+                cancel,
+                on_progress,
+            )?;
+            Ok(serde_json::to_value(prepared)?)
+        })()
+        .map_err(CommandError::from)
+    }
+
+    /// Runs tiled AI Super-Resolution with progress reporting and cancellation, acquiring only a
+    /// shared per-library lock so gallery browsing & viewing stay responsive during inference.
+    pub fn super_res_with_progress(
+        &self,
+        asset_id: &str,
+        options: neb_core::SuperResOptions,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl FnMut(neb_core::SuperResProgress),
+    ) -> std::result::Result<Value, CommandError> {
+        let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
+        let _library_guard = process_library_lock(&self.data_dir, &asset.library_id, false)
+            .map_err(CommandError::from)?;
+        self.super_res_with_progress_inner(asset_id, options, cancel, on_progress)
+            .map_err(CommandError::from)
+    }
+
+    fn super_res_with_progress_inner(
+        &self,
+        asset_id: &str,
+        options: neb_core::SuperResOptions,
+        cancel: Option<&AtomicBool>,
+        on_progress: impl FnMut(neb_core::SuperResProgress),
+    ) -> Result<Value> {
+        let asset = self.core.asset(asset_id)?;
+        ensure!(
+            asset.kind != "video",
+            "E_INVALID: 视频文件暂不支持超分辨率放大"
+        );
+        ensure!(
+            asset.availability != "missing",
+            "E_OFFLINE: 原片当前不可用或已离线，无法执行超分辨率放大"
+        );
+
+        let source_path = if asset.source_key.is_some() {
+            ensure!(
+                options.output_mode == neb_core::SuperResOutputMode::Custom
+                    && options.output_dir.is_some(),
+                "E_INVALID: 远端图库照片执行超分时需指定本地输出目录"
+            );
+            PathBuf::from(&asset.path)
+        } else {
+            self.core.local_original_path(&asset.id)?
+        };
+        ensure!(
+            source_path.is_file(),
+            "E_OFFLINE: 原片文件不存在或未下载至本地缓存：{}",
+            source_path.display()
+        );
+
+        let effective_edit = asset
+            .edit
+            .clone()
+            .or_else(|| asset.crop.map(neb_core::EditRecipe::from_crop));
+        let render = neb_core::super_res_file(
+            &source_path,
+            effective_edit.as_ref(),
+            &options,
+            Some(&self.ai_packs),
+            cancel,
+            on_progress,
+        )?;
+
+        // Immediately register the derived file in the catalog when it resides inside the local library root.
+        let (indexed_asset, index_warning) = if asset.source_key.is_none()
+            && !asset.library_id.is_empty()
+            && options.output_mode != neb_core::SuperResOutputMode::Custom
+        {
+            match self.core.index_single_file(
+                &asset.library_id,
+                Path::new(&render.path),
+                Some(&asset.id),
+            ) {
+                Ok(a) => (Some(a), None),
+                Err(err) => (None, Some(format!("{err:#}"))),
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(json!({
+            "result": render,
+            "asset": indexed_asset,
+            "index_warning": index_warning,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2229,5 +2912,57 @@ mod tests {
             .execute("library.scan_quick", json!({"library_id": lib_id}))
             .unwrap();
         assert_eq!(added["indexed"], 1);
+    }
+
+    #[test]
+    fn super_res_creates_derived_file_and_indexes_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let mut ppm = b"P6\n32 24\n255\n".to_vec();
+        ppm.resize(ppm.len() + 32 * 24 * 3, 120);
+        fs::write(source.path().join("DSC_1001.ppm"), &ppm).unwrap();
+
+        let svc = Service::open(dir.path()).unwrap();
+        let lib = svc
+            .execute(
+                "library.add",
+                json!({"name":"超分库", "root":source.path()}),
+            )
+            .unwrap();
+        let lib_id = lib["id"].as_str().unwrap();
+        svc.execute("library.scan", json!({"library_id": lib_id}))
+            .unwrap();
+        let list = svc
+            .execute("asset.list", json!({"library_id": lib_id}))
+            .unwrap();
+        let id = list["items"][0]["id"].as_str().unwrap();
+
+        let sr = svc
+            .execute(
+                "asset.super_res",
+                json!({
+                    "id": id,
+                    "scale": 2,
+                    "format": "jpg",
+                    "output_mode": "alongside"
+                }),
+            )
+            .unwrap();
+        assert_eq!(sr["result"]["width"], 64);
+        assert_eq!(sr["result"]["height"], 48);
+        assert_eq!(sr["result"]["engine"], "builtin:lanczos_detail");
+        assert!(sr["asset"]["id"].as_str().is_some());
+        assert_eq!(sr["asset"]["width"], 64);
+        assert_eq!(sr["asset"]["height"], 48);
+
+        // Catalog immediately contains both original and derived photo; quick scan is a 0-item no-op
+        let list_after = svc
+            .execute("asset.list", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(list_after["total"], 2);
+        let quick = svc
+            .execute("library.scan_quick", json!({"library_id": lib_id}))
+            .unwrap();
+        assert_eq!(quick["indexed"], 0);
     }
 }

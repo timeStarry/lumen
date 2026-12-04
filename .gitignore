@@ -15,6 +15,7 @@ playwright-report/
 *.db-wal
 /.local/
 /crates/neb-app/gen/
+/crates/neb-app/bin/
 __pycache__/
 *.py[cod]
 /assets/

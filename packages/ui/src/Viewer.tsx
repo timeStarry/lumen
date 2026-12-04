@@ -12,23 +12,57 @@ import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  cancelSuperRes,
   chooseDirectory,
   chooseExternalApp,
   chooseSave,
   desktop,
   execute,
   openExternal,
+  prepareSuperResBase,
   revealInFolder,
   viewerContext,
+  type SuperResProgressEvent,
 } from './api';
 import ExportDialog from './ExportDialog';
 import OriginalExportDialog from './OriginalExportDialog';
-import type { ExportRecipe } from './export-presets';
-import { previewUrl } from './preview-url';
+import { readLastExportState, type ExportRecipe } from './export-presets';
+import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
+import { previewCrossOrigin, previewUrl } from './preview-url';
 import AssetInspector from './AssetInspector';
 import CompareStage from './CompareStage';
 import { fitCropToAspect, resolveAspectRatio, type AspectPreset } from './crop-aspect';
-import PhotoView, { decodedThumbnail, rememberDecodedPreview } from './PhotoView';
+import EditLeftRail from './edit/EditLeftRail';
+import EditPanel from './edit/EditPanel';
+import {
+  nextCropOverlay,
+  type CropOverlayKind,
+} from './edit/crop-geometry';
+import {
+  activeRecipeSections,
+  applySections,
+  computeSuperResExportDims,
+  defaultRecipe,
+  describeRecipeDiff,
+  isFullCrop,
+  normalizeRecipe,
+  pruneAutoMetaForDiff,
+  readRecipeClipboard,
+  recipesEqual,
+  serializeRecipeForApi,
+  writeRecipeClipboard,
+  type AutoHistoryMeta,
+  type EditHistoryEntry,
+  type EditRecipe,
+  type SuperResScale,
+} from './edit/recipe';
+import type { LiveHistogram, ThresholdMode } from './edit/webgl-engine';
+import PhotoView, {
+  decodedThumbnail,
+  rememberDecodedPreview,
+  type PhotoViewportController,
+  type PhotoViewportState,
+} from './PhotoView';
 import VideoStage from './VideoStage';
 import { prefetchViewerImage, setViewerFramePoolLimit } from './viewer-frame-cache';
 import {
@@ -40,10 +74,12 @@ import {
 } from './prefetch-preferences';
 import Icon from './Icon';
 import {
+  describePairBadge,
   errorMessage,
   fullCrop,
   imageRequestKey,
   isTextEntry,
+  resolveEffectivePreferRaw,
   validCrop,
   type Asset,
   type AssetIdsResult,
@@ -76,11 +112,11 @@ import {
   type Mark,
 } from './culling';
 import { CullBar } from './CullPanel';
-import { IconButton, Segmented, Toggle, createHud } from './ui';
+import { Button, IconButton, Segmented, Toggle, createHud } from './ui';
 import { createUndoHistory, keyToColorLabel, markHudText, type UndoEntry } from './undo';
 import ViewerOverlay from './ViewerOverlay';
 import { readOverlayFades, readToolbarAutoHide } from './overlay-layout';
-import CullStrip from './CullStrip';
+import Filmstrip from './Filmstrip';
 import CullReview from './CullReview';
 import {
   exportOriginals,
@@ -121,6 +157,8 @@ export default function Viewer(props: {
   onCurrent?: (id: string) => void;
   /** Photos left the library (moved to the Trash or put back). */
   onTrashed?: () => void;
+  /** Navigate to Settings -> AI & Super-Resolution packs (embedded viewer only). */
+  onOpenAiSettings?: () => void;
 }) {
   const focusHelpId = createUniqueId();
   const initialMap: Record<string, Asset> = {};
@@ -136,9 +174,152 @@ export default function Viewer(props: {
   const [previousFrame, setPreviousFrame] = createSignal<string>();
   const [loading, setLoading] = createSignal(!initialKnown);
   const [error, setError] = createSignal('');
-  const [notice, setNotice] = createSignal('');
+  const [notice, setNoticeRaw] = createSignal('');
+  const [noticeAction, setNoticeAction] = createSignal<{ label: string; onClick: () => void } | null>(
+    null,
+  );
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let noticePaused = false;
+  function clearNotice() {
+    clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    noticePaused = false;
+    setNoticeRaw('');
+    setNoticeAction(null);
+  }
+  function scheduleNoticeDismiss() {
+    clearTimeout(noticeTimer);
+    if (!notice() || noticePaused) return;
+    noticeTimer = setTimeout(() => {
+      noticeTimer = undefined;
+      noticePaused = false;
+      setNoticeRaw('');
+      setNoticeAction(null);
+    }, 3600);
+  }
+  function setNotice(msg: string, action?: { label: string; onClick: () => void }) {
+    clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    noticePaused = false;
+    setNoticeRaw(msg);
+    setNoticeAction(action ?? null);
+    if (msg) scheduleNoticeDismiss();
+  }
+  onCleanup(() => {
+    clearTimeout(noticeTimer);
+  });
   const [busy, setBusy] = createSignal('');
   const [info, setInfo] = createSignal(false);
+  const [editOpen, setEditOpen] = createSignal(false);
+  const [editRecipe, setEditRecipe] = createSignal<EditRecipe>(
+    normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
+  );
+  const [editSessionBaseline, setEditSessionBaseline] = createSignal<EditRecipe>(
+    normalizeRecipe(initialKnown?.edit, initialKnown?.crop),
+  );
+  let editHistorySeq = 0;
+  const makeInitialHistory = (recipe: EditRecipe): EditHistoryEntry[] => [
+    {
+      id: ++editHistorySeq,
+      key: 'init',
+      label: '进入编辑',
+      detail: '初始状态',
+      timestamp: Date.now(),
+      recipe,
+    },
+  ];
+  const [editHistory, setEditHistory] = createSignal<EditHistoryEntry[]>(
+    makeInitialHistory(normalizeRecipe(initialKnown?.edit, initialKnown?.crop)),
+  );
+  const [editHistoryIndex, setEditHistoryIndex] = createSignal(0);
+  const currentEditHistoryEntry = createMemo(() => editHistory()[editHistoryIndex()]);
+  const canEditUndo = createMemo(() => editHistoryIndex() > 0);
+  const canEditRedo = createMemo(() => editHistoryIndex() < editHistory().length - 1);
+  const editSessionDirty = createMemo(
+    () => !recipesEqual(editRecipe(), editSessionBaseline()),
+  );
+  let lastEditBurstAt = 0;
+  let lastEditBurstKey = '';
+  const [editSaving, setEditSaving] = createSignal(false);
+  const [editSaveError, setEditSaveError] = createSignal('');
+  const [rawFallbackIds, setRawFallbackIds] = createSignal<Set<string>>(new Set());
+  const isRawFallback = (assetId?: string) => !!assetId && rawFallbackIds().has(assetId);
+  const markRawFallback = (assetId: string) => {
+    setRawFallbackIds((prev) => {
+      if (prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.add(assetId);
+      return next;
+    });
+    setNotice('此 RAW 暂不支持传感器原始显影，已自动回退至相机内嵌预览进行编辑。');
+  };
+  interface ActiveSuperResJob {
+    jobId: string;
+    assetId: string;
+    filename: string;
+    scale: 2 | 4;
+    srcW: number;
+    srcH: number;
+    visible: boolean;
+    cancelling: boolean;
+    phase: SuperResProgressEvent['phase'];
+    completedTiles: number;
+    totalTiles: number;
+    percent: number;
+    engine: string;
+    executionProvider: string;
+  }
+  const [srJob, setSrJob] = createSignal<ActiveSuperResJob | null>(null);
+  const [srReadyTick, setSrReadyTick] = createSignal(0);
+  const [srPreviewBypassedIds, setSrPreviewBypassedIds] = createSignal<Set<string>>(new Set());
+  let srMaskDelayTimer: ReturnType<typeof setTimeout> | undefined;
+  let srAbortController: AbortController | undefined;
+  let viewerDisposed = false;
+  let srJobSeq = 0;
+  let srCancelBtnRef: HTMLButtonElement | undefined;
+  const [autoTriggerSeq, setAutoTriggerSeq] = createSignal(0);
+  let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingSaveSnapshot: { assetId: string; recipe: EditRecipe } | null = null;
+  let activeSavePromise: Promise<boolean> | null = null;
+  let pendingStartCropForId: string | null = null;
+  onCleanup(() => {
+    viewerDisposed = true;
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = undefined;
+    clearTimeout(srMaskDelayTimer);
+    srMaskDelayTimer = undefined;
+    srAbortController?.abort();
+    const runningSr = srJob();
+    if (runningSr) {
+      void cancelSuperRes(runningSr.jobId).catch(() => undefined);
+    }
+    if (pendingSaveSnapshot) {
+      void flushEditSave();
+    }
+  });
+  createEffect(
+    on(
+      () => srJob()?.visible ?? false,
+      (visible, prev) => {
+        if (visible) {
+          queueMicrotask(() => srCancelBtnRef?.focus({ preventScroll: true }));
+        } else if (prev) {
+          queueMicrotask(() => container?.focus({ preventScroll: true }));
+        }
+      },
+    ),
+  );
+  const [variantToSlot, setVariantToSlot] = createSignal<Record<string, string>>({});
+  let explicitVariantChoice: { slotId: string; variantId: string } | null = null;
+  const [photoViewport, setPhotoViewport] = createSignal<PhotoViewportState | null>(null);
+  let viewportCtrl: PhotoViewportController | undefined;
+  const [liveHistogram, setLiveHistogram] = createSignal<LiveHistogram | null>(null);
+  const [cropOverlay, setCropOverlay] = createSignal<CropOverlayKind>('thirds');
+  const [straightenActive, setStraightenActive] = createSignal(false);
+  const [eyedropperActive, setEyedropperActive] = createSignal(false);
+  const [showBefore, setShowBefore] = createSignal(false);
+  const [splitBeforeAfter, setSplitBeforeAfter] = createSignal(false);
+  const [thresholdMode, setThresholdMode] = createSignal<ThresholdMode>('none');
   const [cropMode, setCropMode] = createSignal(false);
   const [crop, setCrop] = createSignal<Crop>({ ...(initialKnown?.crop || fullCrop) });
   const [controls, setControls] = createSignal(true);
@@ -167,7 +348,9 @@ export default function Viewer(props: {
   const [cropPreset, setCropPreset] = createSignal<AspectPreset>('free');
   const [cropSwapped, setCropSwapped] = createSignal(false);
   const OVERLAY_VISIBLE_KEY = 'nebulume.viewer.overlay-visible';
-  const STRIP_VISIBLE_KEY = 'nebulume.cull.strip-visible';
+  const STRIP_VISIBLE_KEY = 'nebulume.viewer.strip-visible';
+  const LEGACY_STRIP_KEY = 'nebulume.cull.strip-visible';
+  const LEFT_RAIL_KEY = 'nebulume.edit.left-rail';
   const readBoolPref = (key: string, fallback: boolean) => {
     try {
       const raw = localStorage.getItem(key);
@@ -195,11 +378,23 @@ export default function Viewer(props: {
       return resolved;
     });
   };
-  const [stripVisible, setStripVisibleRaw] = createSignal(readBoolPref(STRIP_VISIBLE_KEY, true));
+  const [stripVisible, setStripVisibleRaw] = createSignal(
+    readBoolPref(STRIP_VISIBLE_KEY, readBoolPref(LEGACY_STRIP_KEY, true)),
+  );
   const toggleStripVisible = () => {
     setStripVisibleRaw((prev) => {
       const next = !prev;
       writeBoolPref(STRIP_VISIBLE_KEY, next);
+      return next;
+    });
+  };
+  const [leftRailOpen, setLeftRailOpenRaw] = createSignal(
+    readBoolPref(LEFT_RAIL_KEY, typeof window === 'undefined' ? true : window.innerWidth >= 1360),
+  );
+  const toggleLeftRail = () => {
+    setLeftRailOpenRaw((prev) => {
+      const next = !prev;
+      writeBoolPref(LEFT_RAIL_KEY, next);
       return next;
     });
   };
@@ -220,6 +415,10 @@ export default function Viewer(props: {
   const [outside, setOutside] = createSignal(false);
   const [menu, setMenu] = createSignal<ContextMenuState>();
   const [exportTargets, setExportTargets] = createSignal<string[] | null>(null);
+  const [exportSuggestion, setExportSuggestion] = createSignal<{
+    directory?: string;
+    createParentDir?: boolean;
+  }>({});
   const [originalExportPlan, setOriginalExportPlan] = createSignal<OriginalExportPlan | null>(null);
   // Culling & instant navigation: known photos for the strip, counts, and zero-jump switching.
   const [items, setItems] = createSignal<Record<string, Asset>>(initialMap);
@@ -240,14 +439,23 @@ export default function Viewer(props: {
       setSeen((set) => new Set(set).add(current));
     }),
   );
-  // Without a listed queue (culling started from plain viewing), read the photos near the current one.
+  // Hydrate nearby filmstrip items across View, Cull, and Edit modes whenever the filmstrip is visible.
   const requested = new Set<string>();
+  const slotId = createMemo(() => {
+    const cur = id();
+    if (!cur) return '';
+    if (ids().includes(cur)) return cur;
+    return variantToSlot()[cur] || cur;
+  });
+  const index = createMemo(() => ids().indexOf(slotId()));
   createEffect(
-    on([ids, () => ids().indexOf(id() || ''), mode], ([list, at, now]) => {
-      if (now !== 'cull' || queueLoading()) return;
+    on([ids, index, stripVisible, mode], ([list, at, stripOn, now]) => {
+      if ((list.length <= 1 && now !== 'cull') || (!stripOn && now !== 'cull') || queueLoading())
+        return;
+      const currentId = id();
       const missing = list
         .slice(Math.max(0, at - 20), at + 21)
-        .filter((each) => !items()[each] && !requested.has(each));
+        .filter((each) => each !== currentId && !items()[each] && !requested.has(each));
       for (const each of missing) {
         requested.add(each);
         void execute<Asset>('asset.get', { id: each })
@@ -268,8 +476,8 @@ export default function Viewer(props: {
   let request = 0;
   let focusRequest = 0;
   const revisions = new Map<string, number>();
+  const sourceRevisions = new Map<string, number>();
   const focusCache = new Map<string, Promise<FocusInfo>>();
-  const index = createMemo(() => ids().indexOf(id() || ''));
   // Between cold unindexed photos asset() may still be empty: fill the stage with a decoded thumb.
   const stagePlaceholder = () => {
     const next = id();
@@ -284,7 +492,7 @@ export default function Viewer(props: {
       setViewerFramePoolLimit(plan.poolLimit);
       if (!current || compareIds().length || plan.ahead + plan.behind === 0) return;
       if (pending && current.kind !== 'video') return;
-      const position = ids().indexOf(current.id);
+      const position = ids().indexOf(slotId());
       if (position < 0) return;
       const browser = folder();
       const firstAhead = ids()[position + dir] ?? ids()[position - dir];
@@ -347,10 +555,26 @@ export default function Viewer(props: {
         })
       : false;
   });
+  const activeSuperResScale = createMemo<SuperResScale>(() => {
+    const cur = asset();
+    if (!editOpen() || !cur || cur.source_key) return 1;
+    if (srPreviewBypassedIds().has(cur.id)) return 1;
+    return editRecipe().super_res.scale;
+  });
   const currentPreviewKey = createMemo(() => {
     const current = asset();
+    const wantBase = cropMode() || editOpen();
+    const effectiveRaw = current
+      ? resolveEffectivePreferRaw(current, {
+          editActive: editOpen(),
+          cropMode: cropMode(),
+          preferRaw: preferRaw(),
+          rawUnavailable: rawUnavailable(current),
+          rawFallback: isRawFallback(current.id),
+        })
+      : false;
     return current?.id === id() && current
-      ? imageRequestKey(current, cropMode(), !cropMode() && preferRaw() && current.kind === 'raw')
+      ? imageRequestKey(current, wantBase, effectiveRaw, activeSuperResScale())
       : false;
   });
   createEffect(
@@ -455,13 +679,28 @@ export default function Viewer(props: {
     }
   }
   async function loadAsset(nextId: string) {
+    const runningSr = srJob();
+    if (runningSr && runningSr.assetId !== nextId) {
+      srAbortController?.abort();
+      clearTimeout(srMaskDelayTimer);
+      srMaskDelayTimer = undefined;
+      setSrJob(null);
+      void cancelSuperRes(runningSr.jobId).catch(() => undefined);
+    }
     const token = ++request;
     setPreviewFailed(false);
     setError('');
     setNotice('');
-    setCropMode(false);
+    const preserveStartCrop = pendingStartCropForId === nextId;
+    setCropMode(preserveStartCrop);
+    setStraightenActive(false);
+    setEyedropperActive(false);
+    setShowBefore(false);
+    setThresholdMode('none');
+    setLiveHistogram(null);
     setCropPreset('free');
     setCropSwapped(false);
+    setEditSaveError('');
 
     const browser = folder();
     const known = !FolderBrowser.isPlaceholder(nextId) ? items()[nextId] : undefined;
@@ -471,8 +710,20 @@ export default function Viewer(props: {
         ? { ...known, rating: pending.rating, flag: pending.flag }
         : known;
       const rev = revisions.get(nextId) ?? immediate.preview_revision;
-      setAsset({ ...immediate, ...(rev !== undefined ? { preview_revision: rev } : {}) });
+      const srcRev = sourceRevisions.get(nextId) ?? immediate.source_revision;
+      setAsset({
+        ...immediate,
+        ...(rev !== undefined ? { preview_revision: rev } : {}),
+        ...(srcRev !== undefined ? { source_revision: srcRev } : {}),
+      });
       setCrop({ ...(immediate.crop || fullCrop) });
+      const immediateNorm = normalizeRecipe(immediate.edit, immediate.crop);
+      setEditRecipe(immediateNorm);
+      setEditSessionBaseline(immediateNorm);
+      setEditHistory(makeInitialHistory(immediateNorm));
+      setEditHistoryIndex(0);
+      lastEditBurstAt = 0;
+      lastEditBurstKey = '';
       setLoading(false);
     } else {
       setLoading(true);
@@ -498,7 +749,33 @@ export default function Viewer(props: {
       const next = pending ? { ...loaded, rating: pending.rating, flag: pending.flag } : loaded;
       remember([next]);
       if (token === request && id() === nextId) {
+        // When navigating inside Edit mode with prefer_raw enabled, seamlessly step onto the paired RAW variant
+        // while preserving the queue slot index so the counter and next/prev navigation never lose track.
+        const currentSlot = ids().includes(next.id) ? next.id : variantToSlot()[next.id] || next.id;
+        const userExplicitForSlot =
+          explicitVariantChoice &&
+          explicitVariantChoice.slotId === currentSlot &&
+          explicitVariantChoice.variantId === next.id;
+        if (
+          editOpen() &&
+          !userExplicitForSlot &&
+          readEditSavePreferences().pairTarget === 'prefer_raw' &&
+          next.kind !== 'raw' &&
+          Array.isArray(next.variants) &&
+          next.variants.length === 2
+        ) {
+          const rawVariant = next.variants.find((v) => v.kind === 'raw' && v.id !== next.id);
+          if (rawVariant) {
+            if (pendingStartCropForId === next.id) {
+              pendingStartCropForId = rawVariant.id;
+            }
+            setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
+            setId(rawVariant.id);
+            return;
+          }
+        }
         const rev = revisions.get(next.id) ?? next.preview_revision;
+        const srcRev = sourceRevisions.get(next.id) ?? next.source_revision;
         setAsset((previous) => {
           const keepEnrichedMeta =
             previous?.id === next.id &&
@@ -510,14 +787,27 @@ export default function Viewer(props: {
             height: next.height || (previous?.id === next.id ? previous.height : undefined),
             metadata: keepEnrichedMeta ? previous!.metadata : next.metadata,
             ...(rev !== undefined ? { preview_revision: rev } : {}),
+            ...(srcRev !== undefined ? { source_revision: srcRev } : {}),
           };
         });
         setCrop({ ...(next.crop || fullCrop) });
+        const normalizedLoaded = normalizeRecipe(next.edit, next.crop);
+        setEditRecipe(normalizedLoaded);
+        setEditSessionBaseline(normalizedLoaded);
+        setEditHistory(makeInitialHistory(normalizedLoaded));
+        setEditHistoryIndex(0);
+        lastEditBurstAt = 0;
+        lastEditBurstKey = '';
+        if (pendingStartCropForId === next.id) {
+          pendingStartCropForId = null;
+          setCropMode(true);
+        }
         document.title = `${next.filename} — Lumen`;
         // Only a viewer window names itself; inside the library window the title stays.
         if (desktop && !props.onClose) await getCurrentWindow().setTitle(document.title);
       }
     } catch (e) {
+      if (pendingStartCropForId === nextId) pendingStartCropForId = null;
       if (token === request && id() === nextId) {
         if (!known) setAsset(undefined);
         setError(errorMessage(e));
@@ -581,11 +871,11 @@ export default function Viewer(props: {
           onSelect: () => void exportImage(),
         },
         {
-          label: '导出 JPEG…',
+          label: '导出成片（JPEG）…',
           icon: 'export',
           shortcut: '⌘⇧E',
           disabled: !target || target.kind === 'video' || !!busy() || cropMode(),
-          onSelect: () => target && setExportTargets([target.id]),
+          onSelect: () => void saveEditedWork(),
         },
         ...(desktop && local
           ? [
@@ -888,20 +1178,58 @@ export default function Viewer(props: {
         if (!fs) viewerEnteredFullscreen = false;
       }
     };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === '\\' || event.code === 'Backslash') {
+        setShowBefore(false);
+      }
+    };
+    const handleBlur = () => setShowBefore(false);
     syncFullscreen();
+    let unlistenCloseRequested: (() => void) | undefined;
+    if (desktop && !props.onClose) {
+      void getCurrentWindow()
+        .onCloseRequested(async (event) => {
+          const running = srJob();
+          if (running) {
+            event.preventDefault();
+            srAbortController?.abort();
+            await cancelSuperRes(running.jobId).catch(() => undefined);
+            setSrJob(null);
+            await getCurrentWindow().destroy().catch(() => undefined);
+          }
+        })
+        .then((unlisten) => {
+          if (viewerDisposed) {
+            void Promise.resolve()
+              .then(() => unlisten())
+              .catch(() => undefined);
+          } else {
+            unlistenCloseRequested = unlisten;
+          }
+        })
+        .catch(() => undefined);
+    }
     window.addEventListener('storage', syncStorage);
     window.addEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
     window.addEventListener('keydown', keyboard);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
     window.addEventListener('resize', syncFullscreen);
     document.addEventListener('fullscreenchange', syncFullscreen);
     onCleanup(() => {
+      void Promise.resolve()
+        .then(() => unlistenCloseRequested?.())
+        .catch(() => undefined);
       queueDisposed = true;
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);
+      clearTimeout(noticeTimer);
       window.removeEventListener('storage', syncStorage);
       window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
       window.removeEventListener('keydown', keyboard);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
       window.removeEventListener('resize', syncFullscreen);
       document.removeEventListener('fullscreenchange', syncFullscreen);
       request++;
@@ -911,12 +1239,16 @@ export default function Viewer(props: {
     });
   });
   function move(direction: number) {
-    if (cropMode() || busy() || (mode() === 'view' && optimistic.size > 0)) return;
+    if (cropMode() || busy() || srJob() || (mode() === 'view' && optimistic.size > 0)) return;
     if (!asset() && loading() && mode() !== 'cull') return;
-    cancelPulse();
-    setNavDir(direction < 0 ? -1 : 1);
     const next = ids()[index() + direction];
-    if (next) setId(next);
+    if (!next) return;
+    void flushEditAndProceed(() => {
+      cancelPulse();
+      explicitVariantChoice = null;
+      setNavDir(direction < 0 ? -1 : 1);
+      setId(next);
+    });
   }
   // Culling: optimistic marks, idle-debounced dwell confirmation, then optional auto-advance.
   function cancelPulse() {
@@ -954,7 +1286,17 @@ export default function Viewer(props: {
       flag: updated.flag,
       ...(updated.color_label !== undefined ? { color_label: updated.color_label } : {}),
     });
-    setItems((map) => (map[updated.id] ? { ...map, [updated.id]: patch(map[updated.id]) } : map));
+    const mirrorSlot = updated.id === id() && slotId() && slotId() !== updated.id ? slotId() : undefined;
+    setItems((map) => {
+      let nextMap = map;
+      if (map[updated.id]) {
+        nextMap = { ...nextMap, [updated.id]: patch(map[updated.id]) };
+      }
+      if (mirrorSlot && map[mirrorSlot]) {
+        nextMap = { ...nextMap, [mirrorSlot]: patch(map[mirrorSlot]) };
+      }
+      return nextMap;
+    });
     setAsset((previous) =>
       previous && previous.id === updated.id ? patch(previous) : previous,
     );
@@ -1024,7 +1366,7 @@ export default function Viewer(props: {
       next.flag === before.flag &&
       (next.color_label ?? 'none') === (before.color_label ?? 'none');
     applyLocal(next);
-    const position = ids().indexOf(targetId);
+    const position = ids().indexOf(slotId());
     const modeNow = autoAdvanceMode();
     const shouldAdvance = cullView() !== 'compare' && modeNow !== 'off';
     const step = nextAfterMark(position, ids().length, shouldAdvance);
@@ -1104,7 +1446,16 @@ export default function Viewer(props: {
       });
   }
   function toggleMode() {
+    if (srJob()) return;
     cancelPulse();
+    if (editOpen()) {
+      void flushEditAndProceed(() => {
+        exitEditModeImmediate();
+        setMode((value) => (value === 'cull' ? 'view' : 'cull'));
+        activity();
+      });
+      return;
+    }
     if (cropMode()) setCropMode(false);
     setMode((value) => (value === 'cull' ? 'view' : 'cull'));
     activity();
@@ -1145,7 +1496,7 @@ export default function Viewer(props: {
   function toggleClipping(fromKeyboard = false) {
     const next = !clippingEnabled();
     setClippingEnabled(next);
-    if (fromKeyboard) hud.show(next ? '高光/暗部溢出警告：开启' : '高光/暗部溢出警告：关闭', 'info');
+    if (fromKeyboard) hud.show(next ? '溢出警告：开启' : '溢出警告：关闭', 'info');
     activity();
   }
   function rawUnavailable(target: Asset | undefined) {
@@ -1159,16 +1510,22 @@ export default function Viewer(props: {
       return;
     }
     if (target.kind !== 'raw') {
-      if (fromKeyboard) hud.show('当前为光栅图像，已使用原图解码', 'photo');
+      if (fromKeyboard) hud.show('当前为普通原图，无需切换 RAW 原片', 'photo');
       return;
     }
-    if (rawUnavailable(target)) {
-      if (fromKeyboard) hud.show('此 RAW 暂不支持传感器显影，已使用相机预览', 'photo');
+    if (target.source_key && !target.cache_pinned) {
+      if (fromKeyboard) hud.show('远端原片未下载，当前使用机内快览', 'cloud');
+      return;
+    }
+    if (rawUnavailable(target) || isRawFallback(target.id)) {
+      if (fromKeyboard) hud.show('当前 RAW 暂不支持原始显影，已使用机内快览', 'alert-circle');
       return;
     }
     const next = !preferRaw();
     setPreferRaw(next);
-    if (fromKeyboard) hud.show(next ? 'RAW 传感器显影' : '相机内嵌预览', 'photo');
+    if (fromKeyboard) {
+      hud.show(next ? '已切换至 RAW 原片' : '已切换至机内快览', next ? 'aperture' : 'camera');
+    }
     activity();
   }
   function cullKeyboard(event: KeyboardEvent): boolean {
@@ -1225,7 +1582,7 @@ export default function Viewer(props: {
     else if (action.kind === 'escape') void escape();
     return true;
   }
-  async function close() {
+  async function closeImmediate() {
     try {
       if (props.onClose) {
         if (desktop && viewerEnteredFullscreen) {
@@ -1238,6 +1595,31 @@ export default function Viewer(props: {
     } catch (e) {
       setError(errorMessage(e));
     }
+  }
+  async function close() {
+    const activeSr = srJob();
+    if (activeSr) {
+      await cancelActiveSuperRes();
+      return;
+    }
+    if (editOpen()) {
+      await flushEditSave();
+      exitEditModeImmediate();
+    }
+    await closeImmediate();
+  }
+  function openAiSettingsSafely() {
+    if (!props.onOpenAiSettings || srJob()) return;
+    void flushEditAndProceed(() => {
+      void (async () => {
+        if (desktop && viewerEnteredFullscreen) {
+          viewerEnteredFullscreen = false;
+          setIsFullscreen(false);
+          await getCurrentWindow().setFullscreen(false).catch(() => undefined);
+        }
+        props.onOpenAiSettings?.();
+      })();
+    });
   }
   async function manager() {
     if (props.onClose) await close();
@@ -1271,8 +1653,20 @@ export default function Viewer(props: {
   }
   async function escape() {
     cancelPulse();
+    if (eyedropperActive()) {
+      setEyedropperActive(false);
+      return;
+    }
+    if (straightenActive()) {
+      setStraightenActive(false);
+      return;
+    }
     if (cropMode()) {
       setCropMode(false);
+      return;
+    }
+    if (editOpen()) {
+      await finishEditPanel();
       return;
     }
     try {
@@ -1295,6 +1689,23 @@ export default function Viewer(props: {
     }
   }
   function keyboard(event: KeyboardEvent) {
+    const activeSr = srJob();
+    if (activeSr) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (
+        !event.repeat &&
+        !activeSr.cancelling &&
+        (event.key === 'Escape' ||
+          ((event.key === 'Enter' || event.key === ' ') &&
+            document.activeElement === srCancelBtnRef))
+      ) {
+        void cancelActiveSuperRes();
+      } else if (event.key === 'Tab') {
+        srCancelBtnRef?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (exportTargets() || originalExportPlan()) return;
     recoverFocus();
     if (!container.contains(document.activeElement)) return;
@@ -1305,8 +1716,83 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      if (asset() && asset()!.kind !== 'video' && !cropMode() && !busy())
-        setExportTargets([asset()!.id]);
+      if (asset() && asset()!.kind !== 'video' && !cropMode() && !busy()) {
+        void saveEditedWork();
+      }
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.shiftKey &&
+      event.key.toLowerCase() === 'c' &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      const cur = asset();
+      if (cur && cur.kind !== 'video') {
+        const active = activeRecipeSections(editRecipe()).filter((s) => s !== 'super_res');
+        if (!active.length) {
+          setNotice(
+            editRecipe().super_res.scale > 1
+              ? '当前仅启用了超分辨率放大，暂无其他可复制的调色参数'
+              : '当前照片尚无已调整的调色参数',
+          );
+          return;
+        }
+        writeRecipeClipboard({ recipe: editRecipe(), sections: active, sourceFilename: cur.filename });
+        setNotice(`已复制「${cur.filename}」的调色参数`);
+      }
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.shiftKey &&
+      event.key.toLowerCase() === 'v' &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      const clip = readRecipeClipboard();
+      if (!clip) {
+        setNotice('剪贴板中尚未复制调色参数');
+      } else {
+        const pasteSecs = clip.sections.filter((s) => s !== 'super_res');
+        if (!pasteSecs.length) {
+          setNotice('剪贴板中无其他可粘贴的调色参数');
+          return;
+        }
+        const merged = applySections(editRecipe(), clip.recipe, pasteSecs);
+        handleRecipeChange(merged, {
+          commit: true,
+          label: '粘贴调色参数',
+          detail: clip.sourceFilename || `${pasteSecs.length} 项`,
+          autoMeta: null,
+        });
+        setNotice('已粘贴调色参数');
+      }
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'u' &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      setAutoTriggerSeq((v) => v + 1);
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 's' &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      void flushEditSave(true).then((ok) => ok && setNotice('无损编辑配方已同步保存'));
       return;
     }
     if (editingOverlay()) {
@@ -1368,17 +1854,34 @@ export default function Viewer(props: {
     }
     if (
       (event.ctrlKey || event.metaKey) &&
+      ((event.shiftKey && event.key.toLowerCase() === 'z') ||
+        (!event.shiftKey && event.key.toLowerCase() === 'y')) &&
+      editOpen() &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      redoEditStep();
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
       !event.shiftKey &&
       event.key.toLowerCase() === 'z' &&
       !isTextEntry(event.target) &&
       !cropMode()
     ) {
       event.preventDefault();
-      void undoLatest();
+      if (editOpen()) {
+        undoEditStep();
+      } else {
+        void undoLatest();
+      }
       return;
     }
+    const isRangeInput =
+      event.target instanceof HTMLInputElement && event.target.type === 'range';
     if (
-      isTextEntry(event.target) ||
+      (isTextEntry(event.target) && !isRangeInput) ||
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
@@ -1387,15 +1890,79 @@ export default function Viewer(props: {
       return;
     activity();
     const key = event.key.toLowerCase();
+    if (
+      isRangeInput &&
+      ['arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'home', 'end', 'pageup', 'pagedown'].includes(
+        key,
+      )
+    )
+      return;
+    if ((event.key === '\\' || event.code === 'Backslash') && editOpen()) {
+      event.preventDefault();
+      setShowBefore(true);
+      return;
+    }
+    if (key === 'enter' && cropMode()) {
+      event.preventDefault();
+      setCropMode(false);
+      setStraightenActive(false);
+      return;
+    }
+    if (key === 'o' && !event.shiftKey && cropMode()) {
+      event.preventDefault();
+      setCropOverlay((prev) => nextCropOverlay(prev));
+      return;
+    }
+    if (key === 'x' && !event.shiftKey && cropMode()) {
+      event.preventDefault();
+      swapCropAspectOrientation();
+      return;
+    }
+    if (key === 'w' && !event.shiftKey && editOpen() && !event.repeat) {
+      event.preventDefault();
+      setEyedropperActive((prev) => !prev);
+      return;
+    }
+    if (key === 'y' && !event.shiftKey && editOpen() && !cropMode() && !event.repeat) {
+      event.preventDefault();
+      setSplitBeforeAfter((prev) => !prev);
+      return;
+    }
+    if (key === 't' && !event.shiftKey && !cropMode() && ids().length > 1 && !compareIds().length) {
+      event.preventDefault();
+      toggleStripVisible();
+      return;
+    }
     if (key === 'arrowright') {
       event.preventDefault();
       move(1);
     } else if (key === 'arrowleft') {
       event.preventDefault();
       move(-1);
-    } else if (key === 'i') setInfo((value) => !value);
-    else if (key === 'c' && !event.shiftKey) beginCrop();
-    else if (key === 'f' && event.shiftKey && !event.repeat) {
+    } else if (key === 'i' && !event.shiftKey) {
+      if (!info() && editOpen()) {
+        void flushEditAndProceed(() => {
+          exitEditModeImmediate();
+          setInfo(true);
+        });
+      } else {
+        setInfo((value) => !value);
+      }
+    } else if (key === 'e' && !event.shiftKey && !event.repeat) {
+      event.preventDefault();
+      toggleEditPanel();
+    } else if (key === 'r' && event.shiftKey && !cropMode() && !editOpen() && !event.repeat) {
+      event.preventDefault();
+      toggleRawMode(true);
+    } else if (key === 'r' && !event.shiftKey && !event.repeat) {
+      event.preventDefault();
+      if (cropMode()) {
+        setCropMode(false);
+        setStraightenActive(false);
+      } else {
+        beginCrop();
+      }
+    } else if (key === 'f' && event.shiftKey && !event.repeat) {
       event.preventDefault();
       toggleFocus();
     } else if (key === 'f' && !event.shiftKey) void fullscreen();
@@ -1414,9 +1981,6 @@ export default function Viewer(props: {
     } else if (key === 'j' && !event.shiftKey && !cropMode() && !event.repeat) {
       event.preventDefault();
       toggleClipping(true);
-    } else if (key === 'r' && !event.shiftKey && !cropMode() && !event.repeat) {
-      event.preventDefault();
-      toggleRawMode(true);
     } else if (
       key === 'm' &&
       !event.shiftKey &&
@@ -1437,6 +2001,7 @@ export default function Viewer(props: {
     ) {
       event.preventDefault();
       if (asset()?.kind === 'video' && toggleVideoPlay) toggleVideoPlay();
+      else if (editOpen()) setZoomToggle((value) => value + 1);
       else void escape();
     } else if (key === 'escape') {
       event.preventDefault();
@@ -1482,14 +2047,50 @@ export default function Viewer(props: {
   }
   async function changed(
     updated: Asset,
-    change: 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'refresh',
+    change: 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'edit' | 'refresh',
   ) {
     const revision =
-      change === 'crop' ? Date.now() : updated.preview_revision || revisions.get(updated.id);
-    updated = { ...updated, preview_revision: revision };
+      change === 'crop' || change === 'edit' || change === 'refresh'
+        ? Date.now()
+        : updated.preview_revision || revisions.get(updated.id);
+    const sourceRevision =
+      change === 'refresh'
+        ? Date.now()
+        : updated.source_revision || sourceRevisions.get(updated.id);
+    const prevKnown = items()[updated.id] ?? (asset()?.id === updated.id ? asset() : undefined);
+    const mergedVariants = (updated.variants ?? prevKnown?.variants)?.map((v) =>
+      v.id === updated.id
+        ? { ...v, has_edits: Boolean(updated.has_edits || updated.edit || updated.crop) }
+        : v,
+    );
+    updated = {
+      ...updated,
+      preview_revision: revision,
+      ...(sourceRevision !== undefined ? { source_revision: sourceRevision } : {}),
+      ...(mergedVariants ? { variants: mergedVariants } : {}),
+    };
     if (revision) revisions.set(updated.id, revision);
+    if (sourceRevision !== undefined) sourceRevisions.set(updated.id, sourceRevision);
     if (updated.id === id()) setAsset(updated);
     if (items()[updated.id]) remember([updated]);
+    // Keep the queue slot's cached `variants` in sync when editing a companion half (e.g. JPG while RAW is slot)
+    const mappedSlot = variantToSlot()[updated.id];
+    if (mappedSlot && mappedSlot !== updated.id && items()[mappedSlot] && mergedVariants) {
+      remember([{ ...items()[mappedSlot]!, variants: mergedVariants }]);
+    }
+    // Effective Pair Representative promotion: ONLY promote a paired RAW over an unedited companion JPEG
+    // (matching backend RAW-first priority in catalog/query.rs; never demote an edited RAW slot to JPG).
+    if ((change === 'edit' || change === 'crop') && updated.has_edits && updated.kind === 'raw') {
+      if (mappedSlot && mappedSlot !== updated.id && ids().includes(mappedSlot)) {
+        remember([updated]);
+        setIds((list) => list.map((each) => (each === mappedSlot ? updated.id : each)));
+        setVariantToSlot((prev) => {
+          const next = { ...prev };
+          delete next[updated.id];
+          return next;
+        });
+      }
+    }
     props.onAssetChanged?.(updated);
     // Inside the library window the owner already received the change directly.
     if (desktop && !props.onClose)
@@ -1518,7 +2119,7 @@ export default function Viewer(props: {
   async function trash(targets: string[]) {
     if (!targets.length || busy()) return;
     const before = ids();
-    const position = Math.max(0, before.indexOf(id() || ''));
+    const position = Math.max(0, before.indexOf(slotId() || ''));
     let result: Awaited<ReturnType<typeof trashPhotos>> | undefined;
     await action(`正在移到废纸篓：${targets.length} 张…`, async () => {
       result = await trashPhotos(targets);
@@ -1756,14 +2357,556 @@ export default function Viewer(props: {
     const ratio = resolveAspectRatio(preset, swapped, dims.width, dims.height);
     if (ratio) setCrop((prev) => fitCropToAspect(prev, ratio, dims.width, dims.height));
   }
-  function beginCrop() {
-    if (!asset() || asset()!.kind === 'video' || busy()) return;
-    setCrop({ ...(asset()!.crop || fullCrop) });
+  function exitEditModeImmediate() {
+    setEditOpen(false);
+    setCropMode(false);
+    setStraightenActive(false);
+    setEyedropperActive(false);
+    setShowBefore(false);
+    setThresholdMode('none');
+  }
+
+  function scheduleEditAutoSave(assetId: string, recipe: EditRecipe, immediate = false) {
+    pendingSaveSnapshot = { assetId, recipe };
+    clearTimeout(autoSaveTimer);
+    if (immediate) {
+      autoSaveTimer = undefined;
+      void flushEditSave();
+      return;
+    }
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = undefined;
+      void flushEditSave();
+    }, 450);
+  }
+
+  async function flushEditSave(forceCurrent = false): Promise<boolean> {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = undefined;
+    // Strictly serialize in-flight saves so concurrent flush calls (e.g. debounce + photo switch)
+    // can never overlap out of order.
+    while (activeSavePromise) {
+      await activeSavePromise;
+    }
+    const current = asset();
+    const target =
+      pendingSaveSnapshot ??
+      (forceCurrent && current && current.kind !== 'video'
+        ? { assetId: current.id, recipe: editRecipe() }
+        : null);
+    if (!target) {
+      setEditSaveError('');
+      return true;
+    }
+    pendingSaveSnapshot = null;
+
+    const loadedAsset = items()[target.assetId] ?? (current?.id === target.assetId ? current : undefined);
+    if (loadedAsset && recipesEqual(normalizeRecipe(loadedAsset.edit, loadedAsset.crop), target.recipe)) {
+      setEditSaveError('');
+      return true;
+    }
+
+    const run = (async (): Promise<boolean> => {
+      setEditSaving(true);
+      try {
+        const payload = serializeRecipeForApi(target.recipe);
+        const updated = await execute<Asset>('edit.set', {
+          id: target.assetId,
+          recipe: payload,
+        });
+        setEditSaveError('');
+        await changed(updated, 'edit');
+        return true;
+      } catch (e) {
+        if (!pendingSaveSnapshot) {
+          pendingSaveSnapshot = target;
+        }
+        const msg = errorMessage(e) || '保存编辑失败';
+        setEditSaveError(msg);
+        setError(msg);
+        return false;
+      } finally {
+        setEditSaving(false);
+        activeSavePromise = null;
+      }
+    })();
+    activeSavePromise = run;
+    const ok = await run;
+    if (ok && pendingSaveSnapshot) {
+      return flushEditSave();
+    }
+    return ok;
+  }
+
+  async function flushEditAndProceed(proceed: () => void | Promise<void>) {
+    if (editOpen()) {
+      const ok = await flushEditSave();
+      if (!ok) return;
+    }
+    await proceed();
+  }
+
+  async function finishEditPanel() {
+    if (srJob()) return;
+    const ok = await flushEditSave();
+    if (!ok) return;
+    exitEditModeImmediate();
+  }
+
+  function enterEditMode(opts?: { startCrop?: boolean }) {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy()) return;
+    if (mode() === 'cull') setMode('view');
+    setInfo(false);
+    // Respect user's paired RAW + JPG edit target preference while preserving queue slot position
+    const prefs = readEditSavePreferences();
+    if (
+      prefs.pairTarget === 'prefer_raw' &&
+      current.kind !== 'raw' &&
+      Array.isArray(current.variants) &&
+      current.variants.length === 2
+    ) {
+      const rawVariant = current.variants.find((v) => v.kind === 'raw' && v.id !== current.id);
+      if (rawVariant) {
+        const currentSlot = ids().includes(current.id)
+          ? current.id
+          : variantToSlot()[current.id] || current.id;
+        setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
+        explicitVariantChoice = null;
+        pendingStartCropForId = opts?.startCrop ? rawVariant.id : null;
+        setEditOpen(true);
+        if (opts?.startCrop) setCropMode(true);
+        setId(rawVariant.id);
+        setNotice(`已切换至 ${rawVariant.extension.toUpperCase()} 原片进行无损编辑`);
+        activity();
+        return;
+      }
+    }
+    const base = normalizeRecipe(current.edit, current.crop);
+    setEditRecipe(base);
+    setEditSessionBaseline(base);
+    setEditHistory(makeInitialHistory(base));
+    setEditHistoryIndex(0);
+    lastEditBurstAt = 0;
+    lastEditBurstKey = '';
+    setCrop({ ...(base.geometry.crop || fullCrop) });
+    setCropPreset((base.geometry.aspect_preset as AspectPreset) || 'free');
+    setCropSwapped(false);
+    setEditOpen(true);
+    if (opts?.startCrop) setCropMode(true);
+    activity();
+  }
+
+  function toggleEditPanel() {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy() || srJob()) return;
+    if (editOpen()) {
+      void finishEditPanel();
+      return;
+    }
+    enterEditMode();
+  }
+
+  function handleRecipeChange(
+    next: EditRecipe,
+    opts?: {
+      commit?: boolean;
+      label?: string;
+      detail?: string;
+      autoMeta?: AutoHistoryMeta | null;
+    },
+  ) {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
+    const prev = editRecipe();
+    const normalized = normalizeRecipe(next);
+    const hist = editHistory();
+    const idx = editHistoryIndex();
+    const prevEntry = hist[idx];
+    const resolvedAutoMeta: AutoHistoryMeta | undefined =
+      opts?.autoMeta === null
+        ? undefined
+        : opts?.autoMeta !== undefined
+          ? opts.autoMeta
+          : pruneAutoMetaForDiff(prevEntry?.autoMeta, prev, normalized);
+
+    if (!recipesEqual(prev, normalized) || opts?.autoMeta !== undefined) {
+      const diff = describeRecipeDiff(prev, normalized);
+      const key = opts?.label ? `custom:${opts.label}` : diff.key;
+      const label = opts?.label ?? diff.label;
+      const detail = opts?.detail ?? diff.detail;
+      const now = Date.now();
+      const canCoalesce =
+        !opts?.commit &&
+        idx > 0 &&
+        idx === hist.length - 1 &&
+        lastEditBurstKey === key &&
+        now - lastEditBurstAt <= 550;
+
+      if (canCoalesce) {
+        const updated = [...hist];
+        updated[idx] = {
+          ...updated[idx]!,
+          label,
+          detail,
+          timestamp: now,
+          recipe: normalized,
+          autoMeta: resolvedAutoMeta,
+        };
+        setEditHistory(updated);
+      } else {
+        const truncated = hist.slice(0, idx + 1);
+        const entry: EditHistoryEntry = {
+          id: ++editHistorySeq,
+          key,
+          label,
+          detail,
+          timestamp: now,
+          recipe: normalized,
+          autoMeta: resolvedAutoMeta,
+        };
+        const nextHist = [...truncated, entry].slice(-80);
+        setEditHistory(nextHist);
+        setEditHistoryIndex(nextHist.length - 1);
+      }
+      lastEditBurstAt = opts?.commit ? 0 : now;
+      lastEditBurstKey = opts?.commit ? '' : key;
+    }
+    setEditRecipe(normalized);
+    setCrop({ ...(normalized.geometry.crop || fullCrop) });
+    if (normalized.geometry.aspect_preset) {
+      setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
+    }
+    scheduleEditAutoSave(current.id, normalized, Boolean(opts?.commit));
+  }
+
+  function handleSnapshotRestored(updated: Asset, snapName: string) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = undefined;
+    pendingSaveSnapshot = null;
+    setEditSaveError('');
+    const normalized = normalizeRecipe(updated.edit, updated.crop);
+    const hist = editHistory();
+    const idx = editHistoryIndex();
+    const truncated = hist.slice(0, idx + 1);
+    const entry: EditHistoryEntry = {
+      id: ++editHistorySeq,
+      key: `custom:恢复快照`,
+      label: '恢复快照',
+      detail: snapName,
+      timestamp: Date.now(),
+      recipe: normalized,
+    };
+    const nextHist = [...truncated, entry].slice(-80);
+    setEditHistory(nextHist);
+    setEditHistoryIndex(nextHist.length - 1);
+    lastEditBurstAt = 0;
+    lastEditBurstKey = '';
+    setEditRecipe(normalized);
+    setCrop({ ...(normalized.geometry.crop || fullCrop) });
+    if (normalized.geometry.aspect_preset) {
+      setCropPreset(normalized.geometry.aspect_preset as AspectPreset);
+    }
+    void changed(updated, 'edit');
+  }
+
+  function jumpToEditHistory(targetIdx: number) {
+    const current = asset();
+    if (!current || current.kind === 'video' || srJob()) return;
+    const hist = editHistory();
+    if (targetIdx < 0 || targetIdx >= hist.length) return;
+    const target = hist[targetIdx]!;
+    const applyJump = () => {
+      clearSrPreviewBypass(current.id);
+      setEditHistoryIndex(targetIdx);
+      lastEditBurstAt = 0;
+      lastEditBurstKey = '';
+      setEditRecipe(target.recipe);
+      setCrop({ ...(target.recipe.geometry.crop || fullCrop) });
+      scheduleEditAutoSave(current.id, target.recipe, true);
+    };
+    const nextScale = target.recipe.super_res.scale;
+    if ((nextScale === 2 || nextScale === 4) && !current.source_key) {
+      void runSuperResPrepare(current, nextScale, 'transition', applyJump);
+      return;
+    }
+    applyJump();
+  }
+
+  function undoEditStep() {
+    if (srJob()) return;
+    if (!canEditUndo()) {
+      setNotice('已回到最早的编辑步骤');
+      return;
+    }
+    jumpToEditHistory(editHistoryIndex() - 1);
+  }
+
+  function redoEditStep() {
+    if (srJob() || !canEditRedo()) return;
+    jumpToEditHistory(editHistoryIndex() + 1);
+  }
+
+  async function discardEditSession() {
+    const current = asset();
+    if (!current || current.kind === 'video' || srJob()) return;
+    const baseline = editSessionBaseline();
+    if (recipesEqual(editRecipe(), baseline)) return;
+    const applyDiscard = () => {
+      clearSrPreviewBypass(current.id);
+      handleRecipeChange(baseline, { commit: true, label: '还原本次修改', autoMeta: null });
+      setNotice('已还原至进入本次编辑前的状态');
+    };
+    const baseScale = baseline.super_res.scale;
+    if ((baseScale === 2 || baseScale === 4) && !current.source_key) {
+      await runSuperResPrepare(current, baseScale, 'transition', applyDiscard);
+      return;
+    }
+    applyDiscard();
+  }
+
+  function clearSrPreviewBypass(assetId: string) {
+    setSrPreviewBypassedIds((prev) => {
+      if (!prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.delete(assetId);
+      return next;
+    });
+  }
+
+  function markSrPreviewBypass(assetId: string) {
+    setSrPreviewBypassedIds((prev) => {
+      if (prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.add(assetId);
+      return next;
+    });
+  }
+
+  async function cancelActiveSuperRes() {
+    const active = srJob();
+    if (!active || active.cancelling) return;
+    setSrJob((prev) => (prev && prev.jobId === active.jobId ? { ...prev, cancelling: true } : prev));
+    srAbortController?.abort();
+    try {
+      await cancelSuperRes(active.jobId);
+    } catch {
+      /* Cancellation best-effort; promise rejection clears overlay. */
+    }
+  }
+
+  async function runSuperResPrepare(
+    target: Asset,
+    targetScale: 2 | 4,
+    mode: 'commit' | 'cache_miss' | 'transition',
+    onTransitionReady?: () => void,
+  ) {
+    if (srJob() || viewerDisposed) return;
+    setError('');
+    setShowBefore(false);
+    setEyedropperActive(false);
+    setStraightenActive(false);
+
+    const jobId = `sr-${Date.now()}-${++srJobSeq}`;
+    const controller = new AbortController();
+    srAbortController = controller;
+    const dims = cropFrameDims();
+    const srcW = target.width || (dims.width > 1 ? dims.width : 0);
+    const srcH = target.height || (dims.height > 1 ? dims.height : 0);
+
+    setSrJob({
+      jobId,
+      assetId: target.id,
+      filename: target.filename,
+      scale: targetScale,
+      srcW,
+      srcH,
+      visible: false,
+      cancelling: false,
+      phase: 'decode',
+      completedTiles: 0,
+      totalTiles: 0,
+      percent: 0,
+      engine: '',
+      executionProvider: '',
+    });
+
+    clearTimeout(srMaskDelayTimer);
+    srMaskDelayTimer = setTimeout(() => {
+      srMaskDelayTimer = undefined;
+      setSrJob((prev) => (prev && prev.jobId === jobId ? { ...prev, visible: true } : prev));
+    }, 120);
+
+    try {
+      const res = await prepareSuperResBase(
+        { job_id: jobId, id: target.id, scale: targetScale },
+        (ev) => {
+          if (viewerDisposed) return;
+          setSrJob((prev) => {
+            if (!prev || prev.jobId !== jobId) return prev;
+            return {
+              ...prev,
+              visible: prev.visible || ev.phase !== 'done',
+              phase: ev.phase,
+              completedTiles: ev.completed_tiles,
+              totalTiles: ev.total_tiles,
+              percent: ev.percent,
+              engine: ev.engine || prev.engine,
+              executionProvider: ev.execution_provider || prev.executionProvider,
+            };
+          });
+        },
+        controller.signal,
+      );
+      clearTimeout(srMaskDelayTimer);
+      srMaskDelayTimer = undefined;
+      if (srAbortController === controller) srAbortController = undefined;
+      if (viewerDisposed || srJob()?.jobId !== jobId) return;
+      setSrJob(null);
+      if (asset()?.id !== target.id) return;
+
+      clearSrPreviewBypass(target.id);
+      if (mode === 'commit') {
+        handleRecipeChange(
+          {
+            ...editRecipe(),
+            super_res: { scale: targetScale },
+          },
+          {
+            commit: true,
+            label: `超分辨率 ${targetScale}×`,
+            detail: `${res.width}×${res.height}`,
+          },
+        );
+      } else if (mode === 'transition') {
+        onTransitionReady?.();
+        setSrReadyTick((n) => n + 1);
+      } else {
+        setSrReadyTick((n) => n + 1);
+      }
+
+      if (res.fallback_reason?.includes('ONNX 初始化失败')) {
+        setNotice(
+          `ONNX 初始化失败，已使用内置高清放大完成 ${targetScale}× 超分辨率（${res.width}×${res.height}）`,
+        );
+      } else if (!res.cached) {
+        setNotice(
+          `已完成 ${targetScale}× 超分辨率（${res.width}×${res.height}），调色与导出将直接复用缓存`,
+        );
+      }
+    } catch (e) {
+      clearTimeout(srMaskDelayTimer);
+      srMaskDelayTimer = undefined;
+      if (srAbortController === controller) srAbortController = undefined;
+      if (viewerDisposed) return;
+      if (srJob()?.jobId === jobId) setSrJob(null);
+      const msg = errorMessage(e);
+      const isCancelled = msg.includes('E_CANCELLED') || msg.includes('已取消');
+      if (mode === 'cache_miss' && asset()?.id === target.id) {
+        // Keep the user's saved editRecipe.super_res intact; only fall back preview rendering to 1×.
+        markSrPreviewBypass(target.id);
+        if (isCancelled) {
+          setNotice('缓存已清理，已取消重建并暂按原尺寸预览（已保留超分配方）');
+        } else {
+          setError(`超分辨率底图重建失败，已暂按原尺寸预览：${msg}`);
+        }
+        return;
+      }
+      if (isCancelled) {
+        setNotice(`已取消 ${targetScale}× 超分辨率处理`);
+      } else {
+        setError(msg);
+      }
+    }
+  }
+
+  async function requestSuperResScale(targetScale: SuperResScale) {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy() || srJob()) return;
+    if (editRecipe().super_res.scale === targetScale && !srPreviewBypassedIds().has(current.id))
+      return;
+    if (targetScale === 1) {
+      clearSrPreviewBypass(current.id);
+      handleRecipeChange(
+        {
+          ...editRecipe(),
+          super_res: { scale: 1 },
+        },
+        { commit: true, label: '关闭超分辨率', detail: '原尺寸' },
+      );
+      return;
+    }
+    await runSuperResPrepare(current, targetScale, 'commit');
+  }
+
+  async function handleSuperResCacheMiss(scale: 2 | 4) {
+    const current = asset();
+    if (!current || current.kind === 'video' || current.source_key || srJob()) return;
+    await runSuperResPrepare(current, scale, 'cache_miss');
+  }
+
+  async function saveEditedWork() {
+    const current = asset();
+    if (!current || current.kind === 'video' || busy()) return;
+    if (editOpen()) {
+      const ok = await flushEditSave();
+      if (!ok) return;
+    }
+    const prefs = readEditSavePreferences();
+    const resolved = resolveSaveDestination(current, prefs, desktop);
+    if (!prefs.askBeforeSave && !resolved.needsPrompt) {
+      const last = readLastExportState();
+      await exportWithPreset([current.id], last.recipe, resolved.directory, resolved.createParentDir);
+      return;
+    }
+    setExportSuggestion({
+      directory: resolved.directory || undefined,
+      createParentDir: resolved.createParentDir,
+    });
+    setExportTargets([current.id]);
+  }
+
+  async function resetAllEdits() {
+    const current = asset();
+    if (!current || current.kind === 'video') return;
     setCropPreset('free');
     setCropSwapped(false);
-    setCropMode(true);
-    setInfo(true);
-    activity();
+    handleRecipeChange(defaultRecipe(), { commit: true, label: '全部复位', autoMeta: null });
+    setNotice('已复位全部编辑参数');
+  }
+
+  function swapCropAspectOrientation() {
+    const preset = (editRecipe().geometry.aspect_preset || cropPreset() || 'free') as AspectPreset;
+    const nextSwapped = !cropSwapped();
+    setCropSwapped(nextSwapped);
+    if (preset === 'free' || preset === '1:1') return;
+    const dims = cropFrameDims();
+    const ratio = resolveAspectRatio(preset, nextSwapped, dims.width, dims.height);
+    if (ratio) {
+      const fitted = fitCropToAspect(crop(), ratio, dims.width, dims.height);
+      setCrop(fitted);
+      handleRecipeChange({
+        ...editRecipe(),
+        geometry: {
+          ...editRecipe().geometry,
+          crop: isFullCrop(fitted) ? null : fitted,
+        },
+      });
+    }
+  }
+
+  function beginCrop() {
+    if (!asset() || asset()!.kind === 'video' || busy()) return;
+    if (editOpen()) {
+      const rec = editRecipe();
+      setCrop({ ...(rec.geometry.crop || fullCrop) });
+      setCropPreset((rec.geometry.aspect_preset as AspectPreset) || 'free');
+      setCropSwapped(false);
+      setCropMode(true);
+      activity();
+      return;
+    }
+    enterEditMode({ startCrop: true });
   }
   async function saveCrop() {
     if (!asset() || !validCrop(crop())) return;
@@ -1834,21 +2977,40 @@ export default function Viewer(props: {
     if (!target) return;
     await requestViewerOriginalExport([target.id]);
   }
-  async function exportWithPreset(targets: string[], recipe: ExportRecipe, directory: string) {
-    await action(`正在按预设导出 ${targets.length} 张…`, async () => {
+  async function exportWithPreset(
+    targets: string[],
+    recipe: ExportRecipe,
+    directory: string,
+    createParentDir = false,
+  ) {
+    await action(`正在导出成片 ${targets.length} 张…`, async () => {
       const known = new Map<string, Asset>(Object.entries(items()));
       if (asset()) known.set(asset()!.id, asset()!);
       const result = await exportPhotos(
         targets,
         directory,
         known,
-        (done, count) => setBusy(`正在导出 ${done} / ${count}…`),
+        (done, count) => setBusy(`正在导出成片 ${done} / ${count}…`),
         recipe,
+        createParentDir,
       );
       setExportTargets(null);
+      setExportSuggestion({});
       const summary = exportSummary(result, directory, desktop);
-      if (summary.error) setError(summary.error);
-      else setNotice(summary.notice!);
+      if (summary.error) {
+        setError(summary.error);
+      } else {
+        const firstPath = result.paths[0];
+        setNotice(
+          summary.notice!,
+          desktop && firstPath
+            ? {
+                label: '打开文件夹',
+                onClick: () => void revealInFolder(firstPath).catch(() => undefined),
+              }
+            : undefined,
+        );
+      }
     });
   }
   async function syncViewerXmp(mode: 'write' | 'read') {
@@ -1921,6 +3083,33 @@ export default function Viewer(props: {
       aria-modal={props.onClose ? true : undefined}
       aria-label="沉浸影像查看器"
     >
+      <Show when={editOpen() && leftRailOpen() && asset() && asset()!.kind !== 'video'}>
+        <EditLeftRail
+          asset={asset()!}
+          recipe={editRecipe()}
+          viewport={photoViewport()}
+          history={editHistory()}
+          historyIndex={editHistoryIndex()}
+          onJumpHistory={jumpToEditHistory}
+          onFitZoom={() => viewportCtrl?.fit()}
+          onSetActualScale={(scale) => viewportCtrl?.setActualScale(scale)}
+          onNavigateCenter={(nx, ny) => viewportCtrl?.panToNormalizedCenter(nx, ny)}
+          onApplyRecipe={handleRecipeChange}
+          onSnapshotRestored={handleSnapshotRestored}
+          onEnsureSaved={async () => {
+            await flushEditSave();
+          }}
+          onNotify={(msg) => {
+            setError('');
+            setNotice(msg);
+          }}
+          onError={(msg) => {
+            setNotice('');
+            setError(msg);
+          }}
+          onCollapse={toggleLeftRail}
+        />
+      </Show>
       <div class="viewer-image-area">
         <header class="nl-viewer-bar immersive-toolbar viewer-chrome">
           <IconButton
@@ -1930,11 +3119,53 @@ export default function Viewer(props: {
             label="返回图片库"
             onClick={manager}
           />
+          <Show when={editOpen() && asset() && asset()!.kind !== 'video'}>
+            <IconButton
+              icon="layout-sidebar"
+              size="sm"
+              tipAlign="start"
+              label={leftRailOpen() ? '收起导航与历史栏' : '展开导航与历史栏'}
+              pressed={leftRailOpen()}
+              onClick={toggleLeftRail}
+            />
+          </Show>
           <div class="viewer-filename">
             <Show when={!info() || !asset()}>
               <strong title={asset()?.path || asset()?.filename}>
                 {asset()?.filename || folder()?.nameOf(id() || '') || '影像查看器'}
               </strong>
+              <Show when={!editOpen() && asset() && describePairBadge(asset()!).isPair}>
+                {(() => {
+                  const p = () => describePairBadge(asset()!);
+                  return (
+                    <span
+                      class="viewer-pair-pill"
+                      classList={{ 'has-pair-edits': p().anyEdited }}
+                      title={p().tooltip}
+                    >
+                      <span
+                        class="filetype-side"
+                        classList={{
+                          'is-edited': p().rawEdited,
+                          'is-muted': p().anyEdited && !p().rawEdited,
+                        }}
+                      >
+                        {p().rawExt}
+                      </span>
+                      <span class="filetype-sep">+</span>
+                      <span
+                        class="filetype-side"
+                        classList={{
+                          'is-edited': p().jpgEdited,
+                          'is-muted': !p().jpgEdited,
+                        }}
+                      >
+                        J
+                      </span>
+                    </span>
+                  );
+                })()}
+              </Show>
             </Show>
             <Show when={folder()}>
               <span class="viewer-folder">{folder()!.folderName}</span>
@@ -1987,18 +3218,27 @@ export default function Viewer(props: {
               pressed={overlayVisible()}
               onClick={() => setOverlayVisible((value) => !value)}
             />
+            <Show when={ids().length > 1 && !compareIds().length}>
+              <IconButton
+                size="sm"
+                icon="layout-bottombar"
+                label="底部胶片条（T）"
+                shortcut="T"
+                pressed={stripVisible()}
+                onClick={toggleStripVisible}
+              />
+            </Show>
             <button
-              class={`nl-icon-btn nl-icon-btn--sm focus-toggle ${focusVisible() ? 'active' : ''}`}
-              onClick={toggleFocus}
-              aria-disabled={!!focusUnavailableReason()}
+              type="button"
+              class="nl-icon-btn nl-icon-btn--sm focus-toggle"
+              classList={{ active: focusVisible() && !focusUnavailableReason() }}
               aria-label="显示对焦点（Shift+F）"
-              aria-pressed={focusVisible()}
               aria-keyshortcuts="Shift+F"
+              aria-pressed={focusVisible() && !focusUnavailableReason()}
+              aria-disabled={focusUnavailableReason() ? 'true' : 'false'}
               aria-describedby={focusHelpId}
-              title={
-                focusUnavailableReason() ||
-                '对焦点（Shift+F）· 实线选定，虚线活动'
-              }
+              title={focusUnavailableReason() || '显示对焦点（Shift+F）· 实线选定，虚线活动'}
+              onClick={toggleFocus}
             >
               <Icon name="focus-2" size={16} />
             </button>
@@ -2008,18 +3248,18 @@ export default function Viewer(props: {
             </span>
             <IconButton
               size="sm"
-              icon="crop"
+              icon="adjustments-horizontal"
               label={
                 asset()?.kind === 'video'
-                  ? '视频不支持裁剪'
-                  : cropMode()
-                    ? '退出裁剪'
-                    : '裁剪（C）'
+                  ? '视频暂不支持调色编辑'
+                  : editOpen()
+                    ? '收起编辑面板（E）'
+                    : '编辑（E）'
               }
-              shortcut={asset()?.kind === 'video' ? undefined : 'C'}
-              pressed={cropMode()}
-              disabled={!asset() || asset()?.kind === 'video' || !!busy() || mode() === 'cull'}
-              onClick={() => (cropMode() ? setCropMode(false) : beginCrop())}
+              shortcut={asset()?.kind === 'video' ? undefined : 'E'}
+              pressed={editOpen()}
+              disabled={!asset() || asset()?.kind === 'video' || !!busy()}
+              onClick={toggleEditPanel}
             />
             <IconButton
               size="sm"
@@ -2043,7 +3283,16 @@ export default function Viewer(props: {
               label="影像信息（I）"
               shortcut="I"
               pressed={info()}
-              onClick={() => setInfo((value) => !value)}
+              onClick={() => {
+                if (!info() && editOpen()) {
+                  void flushEditAndProceed(() => {
+                    exitEditModeImmediate();
+                    setInfo(true);
+                  });
+                } else {
+                  setInfo((value) => !value);
+                }
+              }}
             />
             <Show when={!props.onClose}>
               <IconButton
@@ -2085,10 +3334,35 @@ export default function Viewer(props: {
           </div>
         </Show>
         <Show when={notice()}>
-          <div class="viewer-alert success" role="status">
+          <div
+            class="viewer-alert success"
+            role="status"
+            onMouseEnter={() => {
+              noticePaused = true;
+              clearTimeout(noticeTimer);
+            }}
+            onMouseLeave={() => {
+              noticePaused = false;
+              scheduleNoticeDismiss();
+            }}
+          >
             <Icon name="check" />
             <span>{notice()}</span>
-            <button class="icon-button" aria-label="关闭完成提示" onClick={() => setNotice('')}>
+            <Show when={noticeAction()}>
+              {(act) => (
+                <button
+                  type="button"
+                  class="button small viewer-alert-action"
+                  onClick={() => {
+                    act().onClick();
+                    clearNotice();
+                  }}
+                >
+                  {act().label}
+                </button>
+              )}
+            </Show>
+            <button class="icon-button" aria-label="关闭完成提示" onClick={clearNotice}>
               <Icon name="close" size={15} />
             </button>
           </div>
@@ -2102,9 +3376,9 @@ export default function Viewer(props: {
                 total: ids().length,
                 folder: folder()?.folderName,
               }}
-              visible={overlayVisible()}
+              visible={overlayVisible() && !cropMode()}
               editing={editingOverlay()}
-              suppressHistogram={info() && !editingOverlay()}
+              suppressHistogram={(info() || editOpen()) && !editingOverlay()}
               deferHistogram={previewPending()}
               onEditing={(value) => {
                 setEditingOverlay(value);
@@ -2165,6 +3439,7 @@ export default function Viewer(props: {
                             <img
                               class="photo-placeholder previous-frame"
                               src={src()}
+                              crossOrigin={previewCrossOrigin(src())}
                               alt=""
                               aria-hidden="true"
                             />
@@ -2173,7 +3448,13 @@ export default function Viewer(props: {
                       }
                     >
                       {(src) => (
-                        <img class="photo-placeholder" src={src()} alt="" aria-hidden="true" />
+                        <img
+                          class="photo-placeholder"
+                          src={src()}
+                          crossOrigin={previewCrossOrigin(src())}
+                          alt=""
+                          aria-hidden="true"
+                        />
                       )}
                     </Show>
                     <span class="viewer-message over-placeholder">
@@ -2248,7 +3529,18 @@ export default function Viewer(props: {
                   asset={current()}
                   cropMode={cropMode()}
                   crop={crop()}
-                  setCrop={setCrop}
+                  setCrop={(nextCrop) => {
+                    setCrop(nextCrop);
+                    if (editOpen()) {
+                      handleRecipeChange({
+                        ...editRecipe(),
+                        geometry: {
+                          ...editRecipe().geometry,
+                          crop: isFullCrop(nextCrop) ? null : nextCrop,
+                        },
+                      });
+                    }
+                  }}
                   onPrevious={() => move(-1)}
                   onNext={() => move(1)}
                   hasPrevious={!busy() && !cropMode() && index() > 0}
@@ -2258,12 +3550,59 @@ export default function Viewer(props: {
                   zoomToggle={zoomToggle()}
                   fill={false}
                   preferRaw={preferRaw()}
+                  rawUnavailable={rawUnavailable(current())}
+                  rawFallback={isRawFallback(current().id)}
+                  onRawFallback={markRawFallback}
+                  superResScale={activeSuperResScale()}
+                  superResReadyTick={srReadyTick()}
+                  onSuperResCacheMiss={(scale) => void handleSuperResCacheMiss(scale)}
                   onTogglePreferRaw={
-                    rawUnavailable(current()) ? undefined : () => toggleRawMode(false)
+                    rawUnavailable(current()) ||
+                    isRawFallback(current().id) ||
+                    Boolean(current().source_key && !current().cache_pinned)
+                      ? undefined
+                      : () => toggleRawMode(false)
                   }
                   clippingEnabled={clippingEnabled()}
                   onToggleClipping={() => toggleClipping(false)}
                   cropAspect={cropAspect()}
+                  editActive={editOpen()}
+                  editRecipe={editRecipe()}
+                  cropOverlay={cropOverlay()}
+                  straightenActive={straightenActive()}
+                  eyedropperActive={eyedropperActive()}
+                  showBefore={showBefore()}
+                  splitBeforeAfter={splitBeforeAfter()}
+                  thresholdMode={thresholdMode()}
+                  onChangeAngle={(angle, nextCrop) => {
+                    setCrop(nextCrop);
+                    handleRecipeChange({
+                      ...editRecipe(),
+                      geometry: {
+                        ...editRecipe().geometry,
+                        angle,
+                        crop: isFullCrop(nextCrop) ? null : nextCrop,
+                      },
+                    });
+                  }}
+                  onFinishStraighten={() => setStraightenActive(false)}
+                  onSampleWb={(temp, tint) => {
+                    setEyedropperActive(false);
+                    handleRecipeChange({
+                      ...editRecipe(),
+                      wb: {
+                        mode: 'custom',
+                        temp,
+                        tint,
+                      },
+                    });
+                    setNotice(`已采样中性灰白平衡：${temp} K / 色调 ${tint >= 0 ? `+${tint}` : tint}`);
+                  }}
+                  onLiveHistogram={setLiveHistogram}
+                  onViewportChange={setPhotoViewport}
+                  onRegisterViewportController={(ctrl) => {
+                    viewportCtrl = ctrl;
+                  }}
                   onPreviewStateChange={(state) => {
                     if (current().id !== id() || state.key !== currentPreviewKey()) return;
                     setPreviewKey(state.key);
@@ -2327,16 +3666,22 @@ export default function Viewer(props: {
             />
           )}
         </Show>
-        <Show when={mode() === 'cull' && stripVisible() && !compareIds().length && ids().length > 1}>
-          <CullStrip
+        <Show when={stripVisible() && !compareIds().length && !cropMode() && ids().length > 1}>
+          <Filmstrip
             ids={ids()}
             items={items()}
-            current={id()}
+            current={slotId()}
+            mode={editOpen() ? 'edit' : mode() === 'cull' ? 'cull' : 'view'}
             seen={seen()}
+            dirtySlotId={editOpen() && editSaving() ? slotId() : null}
             onSelect={(next) => {
-              cancelPulse();
-              setId(next);
-              container.focus({ preventScroll: true });
+              if (next === slotId() || srJob()) return;
+              void flushEditAndProceed(() => {
+                cancelPulse();
+                explicitVariantChoice = null;
+                setId(next);
+                container.focus({ preventScroll: true });
+              });
             }}
           />
         </Show>
@@ -2360,12 +3705,91 @@ export default function Viewer(props: {
             setReview(false);
             container.focus({ preventScroll: true });
           }}
-          onExport={(targets) => setExportTargets(targets)}
+          onExport={(targets) => {
+            const firstPick = picks()[0] ?? asset();
+            if (firstPick) {
+              const resolved = resolveSaveDestination(firstPick, readEditSavePreferences(), desktop);
+              setExportSuggestion({
+                directory: resolved.directory || undefined,
+                createParentDir: resolved.createParentDir,
+              });
+            }
+            setExportTargets(targets);
+          }}
           onExportOriginal={(targets) => void requestViewerOriginalExport(targets)}
           onTrash={(targets) => {
             setReview(false);
             container.focus({ preventScroll: true });
             void trash(targets);
+          }}
+        />
+      </Show>
+      <Show when={editOpen() && asset() && asset()!.kind !== 'video'}>
+        <EditPanel
+          asset={asset()!}
+          recipe={editRecipe()}
+          histogram={liveHistogram()}
+          cropActive={cropMode()}
+          cropOverlay={cropOverlay()}
+          cropSwapped={cropSwapped()}
+          straightenActive={straightenActive()}
+          eyedropperActive={eyedropperActive()}
+          clippingWarning={clippingEnabled()}
+          splitBeforeAfter={splitBeforeAfter()}
+          saving={editSaving()}
+          saveError={editSaveError()}
+          onRetrySave={() => void flushEditSave(true)}
+          canUndo={canEditUndo()}
+          canRedo={canEditRedo()}
+          sessionDirty={editSessionDirty()}
+          historyEntry={currentEditHistoryEntry()}
+          autoTriggerSeq={autoTriggerSeq()}
+          variants={asset()!.variants}
+          onSwitchVariant={(variantId) => {
+            if (variantId === asset()!.id || srJob()) return;
+            const currentSlot = slotId();
+            void flushEditAndProceed(() => {
+              explicitVariantChoice = { slotId: currentSlot, variantId };
+              setVariantToSlot((prev) => ({ ...prev, [variantId]: currentSlot }));
+              setId(variantId);
+            });
+          }}
+          onChangeRecipe={handleRecipeChange}
+          onUndo={undoEditStep}
+          onRedo={redoEditStep}
+          onDiscardSession={() => void discardEditSession()}
+          onSaveWork={() => void saveEditedWork()}
+          onRequestSuperRes={(scale) => void requestSuperResScale(scale)}
+          superResBusy={!!srJob()}
+          onOpenAiSettings={props.onOpenAiSettings ? openAiSettingsSafely : undefined}
+          onEnsureSaved={async () => {
+            await flushEditSave();
+          }}
+          onFinish={() => void finishEditPanel()}
+          onToggleCrop={() => {
+            if (cropMode()) {
+              setCropMode(false);
+              setStraightenActive(false);
+            } else {
+              setCropMode(true);
+            }
+          }}
+          onCycleOverlay={() => setCropOverlay((prev) => nextCropOverlay(prev))}
+          onSwapAspect={swapCropAspectOrientation}
+          onToggleStraighten={() => setStraightenActive((v) => !v)}
+          onToggleEyedropper={() => setEyedropperActive((v) => !v)}
+          onToggleClipping={() => toggleClipping(false)}
+          onToggleSplit={() => setSplitBeforeAfter((v) => !v)}
+          onThresholdMode={setThresholdMode}
+          onResetAll={() => void resetAllEdits()}
+          onClose={() => void finishEditPanel()}
+          onNotify={(msg) => {
+            setError('');
+            setNotice(msg);
+          }}
+          onError={(msg) => {
+            setNotice('');
+            setError(msg);
           }}
         />
       </Show>
@@ -2389,7 +3813,7 @@ export default function Viewer(props: {
             if (current) void changed({ ...current, keywords }, 'keywords');
           }}
           onCrop={beginCrop}
-          onExport={exportImage}
+          onExport={() => void saveEditedWork()}
           onRefresh={desktop ? refreshOriginal : undefined}
           onClose={() => {
             setInfo(false);
@@ -2415,18 +3839,140 @@ export default function Viewer(props: {
         )}
       </Show>
       <Show when={exportTargets()}>
-        {(targets) => (
-          <ExportDialog
-            count={targets().length}
-            sample={asset()}
-            busy={!!busy()}
-            onClose={() => {
-              setExportTargets(null);
-              container.focus({ preventScroll: true });
-            }}
-            onConfirm={(recipe, dir) => void exportWithPreset(targets(), recipe, dir)}
-          />
-        )}
+        {(targets) => {
+          const singleRecipe = () =>
+            editOpen() ? editRecipe() : normalizeRecipe(asset()?.edit, asset()?.crop);
+          const singleSuperResScale = (): SuperResScale =>
+            targets().length === 1 ? singleRecipe().super_res.scale : 1;
+          const singleSuperResDims = () =>
+            targets().length === 1 ? computeSuperResExportDims(asset(), singleRecipe()) : undefined;
+          return (
+            <ExportDialog
+              count={targets().length}
+              sample={asset()}
+              suggestedDirectory={exportSuggestion().directory}
+              createParentDir={exportSuggestion().createParentDir}
+              showQuickSaveOption={targets().length === 1}
+              superResScale={singleSuperResScale()}
+              superResDims={singleSuperResDims()}
+              busy={!!busy()}
+              onClose={() => {
+                setExportTargets(null);
+                setExportSuggestion({});
+                container.focus({ preventScroll: true });
+              }}
+              onConfirm={(recipe, dir, createParentDir) =>
+                void exportWithPreset(targets(), recipe, dir, createParentDir)
+              }
+            />
+          );
+        }}
+      </Show>
+      <Show when={srJob()?.visible ? srJob() : null}>
+        {(job) => {
+          const engineLabel = () => {
+            const e = job().engine;
+            if (!e) return '正在准备超分辨率引擎';
+            if (e.startsWith('onnx:')) {
+              return job().executionProvider ? `ONNX AI · ${job().executionProvider}` : 'ONNX AI';
+            }
+            return '内置高清放大（Lanczos3）';
+          };
+          const phaseLabel = () => {
+            if (job().cancelling) return '正在取消…';
+            switch (job().phase) {
+              case 'decode':
+                return '正在解码原图…';
+              case 'upscale':
+                return job().totalTiles > 0
+                  ? `正在分块重建 (${job().completedTiles} / ${job().totalTiles})`
+                  : '正在分块重建…';
+              case 'cache':
+                return '正在写入缓存…';
+              case 'done':
+                return '即将完成…';
+              default:
+                return '正在处理…';
+            }
+          };
+          const isIndeterminate = () =>
+            job().phase === 'decode' || job().phase === 'cache' || job().totalTiles === 0;
+          const clampedPct = () => Math.max(0, Math.min(100, Math.round(job().percent)));
+          return (
+            <div
+              class="edit-sr-mask"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="edit-sr-mask-title"
+              aria-describedby="edit-sr-mask-desc"
+              data-testid="edit-sr-mask"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                if (e.target === e.currentTarget) e.preventDefault();
+              }}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onWheel={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+            >
+              <div class="edit-sr-card">
+                <div class="edit-sr-card-head">
+                  <span class="spinner small" aria-hidden="true" />
+                  <h3 id="edit-sr-mask-title" class="edit-sr-card-title">
+                    正在生成 {job().scale}× 超分辨率底图…
+                  </h3>
+                </div>
+                <div id="edit-sr-mask-desc" class="edit-sr-card-meta">
+                  <span>{engineLabel()}</span>
+                  <Show when={job().srcW > 0 && job().srcH > 0}>
+                    <span class="edit-sr-card-spec">
+                      {job().srcW} × {job().srcH} → {job().srcW * job().scale} ×{' '}
+                      {job().srcH * job().scale} px
+                    </span>
+                  </Show>
+                </div>
+                <div class="edit-sr-card-progress-row">
+                  <span>{phaseLabel()}</span>
+                  <Show when={!isIndeterminate()}>
+                    <span class="edit-sr-card-pct">{clampedPct()}%</span>
+                  </Show>
+                </div>
+                <div
+                  class="edit-sr-track"
+                  classList={{ 'is-indeterminate': isIndeterminate() }}
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={isIndeterminate() ? undefined : clampedPct()}
+                >
+                  <span
+                    class="edit-sr-fill"
+                    style={{ '--sr-progress': String(clampedPct() / 100) }}
+                  />
+                </div>
+                <div class="edit-sr-card-foot">
+                  <Button
+                    ref={(el) => {
+                      srCancelBtnRef = el;
+                    }}
+                    variant="secondary"
+                    size="sm"
+                    disabled={job().cancelling}
+                    onClick={() => void cancelActiveSuperRes()}
+                  >
+                    {job().cancelling ? '正在取消…' : '取消'}
+                    <kbd class="nl-kbd">Esc</kbd>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
       </Show>
     </div>
   );

@@ -42,6 +42,16 @@ fn directory(bytes: &mut Vec<u8>, mut entries: Vec<Entry>) -> u32 {
 }
 
 fn fixture(compression: u16, modern_tag: bool) -> Vec<u8> {
+    fixture_for_model(MODEL, 8, 6, compression, modern_tag)
+}
+
+fn fixture_for_model(
+    model: &str,
+    width: u32,
+    height: u32,
+    compression: u16,
+    modern_tag: bool,
+) -> Vec<u8> {
     // The nested Nikon TIFF's offsets are relative to its own header.
     let mut nested = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
     let tag = if modern_tag {
@@ -62,21 +72,23 @@ fn fixture(compression: u16, modern_tag: bool) -> Vec<u8> {
     let jpeg_offset = bytes.len() as u32;
     bytes.extend(&jpeg);
     let pixels = bytes.len() as u32;
-    bytes.extend([1000u16.to_le_bytes(); 48].concat());
+    let pixel_count = (width as usize) * (height as usize);
+    let byte_count = (pixel_count * 2) as u32;
+    bytes.extend(vec![1000u16.to_le_bytes(); pixel_count].concat());
     let root = directory(
         &mut bytes,
         vec![
             long(254, 0),
-            long(256, 8),
-            long(257, 6),
+            long(256, width),
+            long(257, height),
             short(258, 14),
             short(259, 1),
             ascii(271, "NIKON CORPORATION"),
-            ascii(272, MODEL),
+            ascii(272, model),
             long(273, pixels),
             short(274, 8),
-            long(278, 6),
-            long(279, 96),
+            long(278, height),
+            long(279, byte_count),
             long(513, jpeg_offset),
             long(514, jpeg.len() as u32),
             Entry(33422, 1, 4, vec![0, 1, 1, 2]),
@@ -162,4 +174,31 @@ fn he_and_he_star_are_rejected_during_inspection_with_embedded_fallback() {
             assert_eq!(fs::read(path).unwrap(), bytes);
         }
     }
+}
+
+#[test]
+fn nikon_z30_decodes_inspects_previews_and_exports_with_rawler_adapter() {
+    // Dimensions exceed z30.toml crop_area [16, 8, 16, 8] -> active 32x24 -> rotated (orientation 8) 24x32
+    let bytes = fixture_for_model(MODEL_Z30, 64, 40, 2, false);
+    let exif = metadata(&bytes);
+    assert!(supports(&exif));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("DSC_Z30.NEF");
+    fs::write(&path, &bytes).unwrap();
+
+    let raw = decode_path(&path, &exif, false).unwrap();
+    assert_eq!(raw.model, MODEL_Z30);
+    assert_eq!((raw.width, raw.height), (64, 40));
+
+    let inspection = imaging::inspect(&path).unwrap();
+    assert_eq!(inspection.metadata["Decoder"], DECODER);
+    assert!(!inspection.metadata.contains_key("Decode Status"));
+
+    let preview = imaging::preview_with_options(&path, None, PreviewTier::P2560, true).unwrap();
+    assert_eq!(preview.source, "raw_demosaic");
+    assert_eq!((preview.width, preview.height), (24, 32));
+
+    let out = temp.path().join("DSC_Z30_export.jpg");
+    imaging::export(&path, None, &out).unwrap();
+    assert!(out.is_file());
 }
