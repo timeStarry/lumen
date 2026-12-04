@@ -1487,7 +1487,7 @@ export default function Viewer(props: {
   function toggleClipping(fromKeyboard = false) {
     const next = !clippingEnabled();
     setClippingEnabled(next);
-    if (fromKeyboard) hud.show(next ? '高光/暗部溢出警告：开启' : '高光/暗部溢出警告：关闭', 'info');
+    if (fromKeyboard) hud.show(next ? '溢出警告：开启' : '溢出警告：关闭', 'info');
     activity();
   }
   function rawUnavailable(target: Asset | undefined) {
@@ -1501,16 +1501,22 @@ export default function Viewer(props: {
       return;
     }
     if (target.kind !== 'raw') {
-      if (fromKeyboard) hud.show('当前为光栅图像，已使用原图解码', 'photo');
+      if (fromKeyboard) hud.show('当前为普通原图，无需切换 RAW 显影', 'photo');
       return;
     }
-    if (rawUnavailable(target)) {
-      if (fromKeyboard) hud.show('此 RAW 暂不支持传感器显影，已使用相机预览', 'photo');
+    if (target.source_key && !target.cache_pinned) {
+      if (fromKeyboard) hud.show('远端原片未下载，当前使用机内快览', 'cloud');
+      return;
+    }
+    if (rawUnavailable(target) || isRawFallback(target.id)) {
+      if (fromKeyboard) hud.show('当前 RAW 暂不支持原始显影，已使用机内快览', 'alert-circle');
       return;
     }
     const next = !preferRaw();
     setPreferRaw(next);
-    if (fromKeyboard) hud.show(next ? 'RAW 传感器显影' : '相机内嵌预览', 'photo');
+    if (fromKeyboard) {
+      hud.show(next ? '已切换至 RAW 原片' : '已切换至机内快览', next ? 'aperture' : 'camera');
+    }
     activity();
   }
   function cullKeyboard(event: KeyboardEvent): boolean {
@@ -3539,7 +3545,11 @@ export default function Viewer(props: {
                   superResReadyTick={srReadyTick()}
                   onSuperResCacheMiss={(scale) => void handleSuperResCacheMiss(scale)}
                   onTogglePreferRaw={
-                    rawUnavailable(current()) ? undefined : () => toggleRawMode(false)
+                    rawUnavailable(current()) ||
+                    isRawFallback(current().id) ||
+                    Boolean(current().source_key && !current().cache_pinned)
+                      ? undefined
+                      : () => toggleRawMode(false)
                   }
                   clippingEnabled={clippingEnabled()}
                   onToggleClipping={() => toggleClipping(false)}

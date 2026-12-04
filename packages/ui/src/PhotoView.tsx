@@ -12,6 +12,7 @@ import {
 import { execute, schedulePreview, subscribeAiPacksChanged } from './api';
 import { isQueueAbort, untilAborted } from './concurrency';
 import { loadImage, previewCrossOrigin, previewUrl, type PreviewTier } from './preview-url';
+import ClippingIcon from './ClippingIcon';
 import ClippingOverlay from './ClippingOverlay';
 import { needsFullTier } from './compare-sync';
 import { cropFromPointsWithAspect } from './crop-aspect';
@@ -748,9 +749,8 @@ export default function PhotoView(props: {
           clearTimers();
           const message = errorMessage(error);
           // Safe graceful downgrade when an unsupported RAW codec (e.g. Nikon HE* / CR3) fails
-          // true-RAW demosaic in Darkroom: switch this asset silently to embedded preview edit.
+          // true-RAW demosaic: switch this asset silently to embedded preview.
           if (
-            props.editActive &&
             preferRaw &&
             props.onRawFallback &&
             (message.includes('E_UNSUPPORTED_CODEC') ||
@@ -1229,12 +1229,35 @@ export default function PhotoView(props: {
     };
     setPan(clampPan(nextPan, target));
   }
-  /** Fit ⇄ 100 %, centred on the cursor when there is one. */
+  /** Idempotent snap to 100 % native pixels (used by the 1:1 segmented button). */
+  function setActual(clientX?: number, clientY?: number) {
+    if (props.cropMode) return;
+    zoomAt(1 / fitScale(), clientX, clientY);
+  }
+  /** Fit ⇄ 100 %, centred on the cursor when there is one (Z shortcut & double-click). */
   function toggleActual(clientX?: number, clientY?: number) {
     if (props.cropMode) return;
     if (Math.abs(zoom() - 1) < 0.001) zoomAt(1 / fitScale(), clientX, clientY);
     else fit();
   }
+  const isFitZoom = createMemo(() => Math.abs(zoom() - 1) < 0.02);
+  const isActualZoom = createMemo(
+    () => !isFitZoom() && Math.abs(fitScale() * zoom() - 1) < 0.02,
+  );
+  const isSmallImage = createMemo(() => fitScale() >= 0.995);
+  const displayZoomPercent = createMemo(() => Math.round(fitScale() * zoom() * 100));
+  const isFullLayerReady = createMemo(() => fullLayer()?.key === requestKey());
+  const isRemoteUnpinnedRaw = createMemo(
+    () => props.asset.kind === 'raw' && Boolean(props.asset.source_key && !props.asset.cache_pinned),
+  );
+  const isRawUnavailableOrFallback = createMemo(
+    () => props.asset.kind === 'raw' && Boolean(props.rawUnavailable || props.rawFallback),
+  );
+  const hasRightStatusSlot = createMemo(
+    () =>
+      !props.cropMode &&
+      ((props.editActive && showingCurrentFrame()) || (!props.editActive && props.asset.kind === 'raw')),
+  );
   createEffect(() => {
     const stageW = Math.max(1, size().width);
     const stageH = Math.max(1, size().height);
@@ -1639,46 +1662,188 @@ export default function PhotoView(props: {
       </div>
       <div class="viewer-controls">
         <div class="zoom-controls">
-          <button onClick={fit} title="适合窗口 · 滚轮缩放，拖动平移">
-            适合窗口
-          </button>
-          <button
-            class={Math.abs(fitScale() * zoom() - 1) < 0.02 && zoom() > 1.02 ? 'active' : ''}
-            title="原生像素 1:1 查焦（Z）· 自动升级高清原生预览"
-            onClick={() => toggleActual()}
-            disabled={props.cropMode}
-          >
-            {fullLoading() ? '1:1…' : fullLayer()?.key === requestKey() ? '1:1 原生' : '1:1'}
-          </button>
-          <span class="divider" />
-          <button
-            class="icon-button"
-            onClick={() => zoomAt(zoom() / 1.25)}
-            disabled={props.cropMode}
-            aria-label="缩小"
-          >
-            <Icon name="minus" size={15} />
-          </button>
-          <span>{Math.round(fitScale() * zoom() * 100)}%</span>
-          <button
-            class="icon-button"
-            onClick={() => zoomAt(zoom() * 1.25)}
-            disabled={props.cropMode}
-            aria-label="放大"
-          >
-            <Icon name="plus" size={15} />
-          </button>
-          <Show when={props.onToggleClipping && !props.cropMode}>
-            <span class="divider" />
+          <div class="zoom-seg" role="group" aria-label="缩放预设">
             <button
-              class={props.clippingEnabled ? 'active' : ''}
-              aria-pressed={!!props.clippingEnabled}
-              aria-keyshortcuts="J"
-              onClick={props.onToggleClipping}
-              title="高光/暗部溢出警告（J）· 红色高光过曝，蓝色暗部死黑"
+              type="button"
+              class="zoom-seg-fit"
+              aria-pressed={isFitZoom()}
+              aria-label="适合窗口"
+              data-testid="zoom-fit-btn"
+              data-tooltip={
+                isFitZoom()
+                  ? isSmallImage()
+                    ? '适合窗口 · 当前（100%）\n原图已按 1:1 完整显示'
+                    : '适合窗口 · 当前\n滚轮缩放，放大后拖动平移'
+                  : '适合窗口\n完整显示画面（滚轮缩放，拖动平移）'
+              }
+              data-tip-side="top"
+              onClick={fit}
             >
-              溢出警告
+              适合
             </button>
+            <button
+              type="button"
+              class="zoom-seg-actual"
+              classList={{ 'is-loading': fullLoading() && !hasRightStatusSlot() }}
+              aria-pressed={isActualZoom()}
+              aria-busy={fullLoading() || undefined}
+              aria-keyshortcuts="Z"
+              aria-label={fullLoading() ? '原生像素 1:1，正在升级全尺寸' : '原生像素 1:1'}
+              data-testid="zoom-actual-btn"
+              data-tooltip={
+                fullLoading()
+                  ? '原生像素 1:1 · 升级全尺寸中…\n当前暂以 2560px 高清预览显示'
+                  : isActualZoom()
+                    ? isFullLayerReady()
+                      ? `原生像素 1:1 · 已就绪\n全尺寸原生像素（${sourceDims().width} × ${sourceDims().height}）`
+                      : `原生像素 1:1 · 当前\n${sourceDims().width} × ${sourceDims().height}`
+                    : isSmallImage() && isFitZoom()
+                      ? '原生像素 1:1\n当前画面已按 100% 原生像素显示'
+                      : '原生像素 1:1 查焦\n自动升级全尺寸高清预览'
+              }
+              data-kbd="Z"
+              data-tip-side="top"
+              onClick={() => setActual()}
+              disabled={props.cropMode}
+            >
+              1:1
+            </button>
+          </div>
+          <span class="divider" aria-hidden="true" />
+          <div class="zoom-stepper">
+            <button
+              type="button"
+              class="zoom-step-btn"
+              onClick={() => zoomAt(zoom() / 1.25)}
+              disabled={props.cropMode}
+              aria-label="缩小"
+              data-tooltip="缩小"
+              data-tip-side="top"
+            >
+              <Icon name="minus" size={14} />
+            </button>
+            <span
+              class="zoom-percent"
+              aria-label={`当前缩放比例 ${displayZoomPercent()}%`}
+            >
+              {displayZoomPercent()}%
+            </span>
+            <button
+              type="button"
+              class="zoom-step-btn"
+              onClick={() => zoomAt(zoom() * 1.25)}
+              disabled={props.cropMode}
+              aria-label="放大"
+              data-tooltip="放大"
+              data-tip-side="top"
+            >
+              <Icon name="plus" size={14} />
+            </button>
+          </div>
+          <Show
+            when={
+              !props.cropMode &&
+              (props.onToggleClipping || (!props.editActive && props.asset.kind === 'raw'))
+            }
+          >
+            <span class="divider" aria-hidden="true" />
+            <Show when={props.onToggleClipping}>
+              <button
+                type="button"
+                class="zoom-icon-toggle zoom-clip-toggle"
+                aria-pressed={!!props.clippingEnabled}
+                aria-keyshortcuts="J"
+                aria-label={
+                  props.clippingEnabled ? '关闭高光与暗部溢出警告' : '开启高光与暗部溢出警告'
+                }
+                data-testid="zoom-clip-toggle"
+                data-tooltip={
+                  props.clippingEnabled
+                    ? '溢出警告 · 已开启\n红色为高光过曝，蓝色为暗部死黑'
+                    : '溢出警告 · 已关闭\n开启后红显过曝高光，蓝显死黑暗部'
+                }
+                data-kbd="J"
+                data-tip-side="top"
+                data-tip-align={!hasRightStatusSlot() ? 'end' : undefined}
+                onClick={props.onToggleClipping}
+              >
+                <ClippingIcon />
+              </button>
+            </Show>
+            <Show when={!props.editActive && props.asset.kind === 'raw'}>
+              <Show
+                when={
+                  !isRemoteUnpinnedRaw() &&
+                  !isRawUnavailableOrFallback() &&
+                  props.onTogglePreferRaw
+                }
+                fallback={
+                  <>
+                    <Show when={props.onToggleClipping}>
+                      <span class="divider" aria-hidden="true" />
+                    </Show>
+                    <span
+                      class="zoom-base-indicator"
+                      classList={{ 'is-fallback': isRawUnavailableOrFallback() && !isRemoteUnpinnedRaw() }}
+                      tabIndex={0}
+                      role="status"
+                      data-testid="zoom-raw-status"
+                      aria-label={
+                        isRemoteUnpinnedRaw()
+                          ? '远端机内快览，未下载本地原片'
+                          : '机内快览，当前解码器暂不支持此 RAW 格式'
+                      }
+                      data-tooltip={
+                        isRemoteUnpinnedRaw()
+                          ? '远端机内快览 · 只读\n未下载本地原片，下载缓存后可切换 RAW 原片'
+                          : '机内快览 · RAW 解码暂不可用\n当前解码器暂不支持此格式原始显影'
+                      }
+                      data-tip-side="top"
+                      data-tip-align="end"
+                    >
+                      <Show
+                        when={!fullLoading()}
+                        fallback={<span class="spinner small" aria-hidden="true" />}
+                      >
+                        <Icon
+                          name={isRemoteUnpinnedRaw() ? 'cloud' : 'alert-circle'}
+                          size={14}
+                        />
+                      </Show>
+                    </span>
+                  </>
+                }
+              >
+                <button
+                  type="button"
+                  class="zoom-icon-toggle zoom-raw-toggle"
+                  aria-pressed={!!props.preferRaw}
+                  aria-keyshortcuts="Shift+R"
+                  aria-label={
+                    props.preferRaw
+                      ? '当前为 RAW 原片，点击切回机内快览'
+                      : '当前为机内快览，点击切换至 RAW 原片'
+                  }
+                  data-testid="zoom-raw-toggle"
+                  data-tooltip={
+                    props.preferRaw
+                      ? 'RAW 原片 · 点击切回机内快览\n传感器原始显影，还原完整宽容度'
+                      : '机内快览 · 点击切换 RAW 原片\n使用相机内嵌预览，切图零等待'
+                  }
+                  data-kbd="Shift+R"
+                  data-tip-side="top"
+                  data-tip-align="end"
+                  onClick={props.onTogglePreferRaw}
+                >
+                  <Show
+                    when={!fullLoading()}
+                    fallback={<span class="spinner small" aria-hidden="true" />}
+                  >
+                    <Icon name={props.preferRaw ? 'aperture' : 'camera'} size={14} />
+                  </Show>
+                </button>
+              </Show>
+            </Show>
           </Show>
           <Show when={props.editActive && !props.cropMode && showingCurrentFrame()}>
             {(() => {
@@ -1704,8 +1869,8 @@ export default function PhotoView(props: {
                   const tooltip = fullLoading()
                     ? `正在加载 ${sr}× 超分底图（${baseDims.width} × ${baseDims.height}）…\n可继续调色，加载完成后自动切换`
                     : gpuClamped
-                      ? `${sr}× 无损超分辨率 · 导出 ${baseDims.width} × ${baseDims.height}\n预览受显卡纹理上限（${glMax}px）限制，导出保留完整尺寸`
-                      : `${sr}× 无损超分辨率 · ${src.width} × ${src.height}\n已复用内部缓存，导出时按超分尺寸输出`;
+                      ? `${sr}× 无损超分 · 导出 ${baseDims.width} × ${baseDims.height}\n预览受显卡纹理上限（${glMax}px）限制，导出保留完整尺寸`
+                      : `${sr}× 无损超分 · ${src.width} × ${src.height}\n已复用本地缓存，导出按超分尺寸输出`;
                   return {
                     icon: 'sparkles' as const,
                     tooltip,
@@ -1718,14 +1883,14 @@ export default function PhotoView(props: {
                     if (isRemoteUnpinned) {
                       return {
                         icon: 'cloud' as const,
-                        tooltip: `远端内嵌预览 · ${baseDims.width} × ${baseDims.height}\n未下载本地原片，调色即时响应；导出时按需读取原片`,
+                        tooltip: `远端机内快览 · ${baseDims.width} × ${baseDims.height}\n未下载本地原片，调色即时响应；导出时按需读取原片`,
                         tone: 'neutral' as const,
                         loading: fullLoading(),
                       };
                     }
                     return {
                       icon: 'alert-circle' as const,
-                      tooltip: `相机内嵌预览 · ${baseDims.width} × ${baseDims.height}\n当前解码器暂不支持此 RAW 原片显影，仅基于内嵌预览调色`,
+                      tooltip: `机内快览 · RAW 解码暂不可用（${baseDims.width} × ${baseDims.height}）\n当前解码器暂不支持此格式显影，仅基于内嵌预览调色`,
                       tone: 'fallback' as const,
                       loading: fullLoading(),
                     };
@@ -1733,7 +1898,7 @@ export default function PhotoView(props: {
                   if (fullLoading()) {
                     return {
                       icon: 'aperture' as const,
-                      tooltip: `正在加载 RAW 全尺寸（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
+                      tooltip: `RAW 原片 · 升级全尺寸中（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
                       tone: 'neutral' as const,
                       loading: true,
                     };
@@ -1741,8 +1906,8 @@ export default function PhotoView(props: {
                   return {
                     icon: 'aperture' as const,
                     tooltip: isFullLoaded
-                      ? `RAW 原生显影 · ${src.width} × ${src.height}（全尺寸）\n暗房预览与导出画质一致`
-                      : `RAW 原生显影 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸，导出始终使用原片`,
+                      ? `RAW 原片 · ${src.width} × ${src.height}（全尺寸）\n暗房预览与导出画质一致`
+                      : `RAW 原片 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸，导出始终使用原片`,
                     tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                     loading: false,
                   };
@@ -1750,7 +1915,7 @@ export default function PhotoView(props: {
                 if (fullLoading()) {
                   return {
                     icon: 'photo' as const,
-                    tooltip: `正在加载全尺寸底图（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
+                    tooltip: `原图底图 · 升级全尺寸中（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
                     tone: 'neutral' as const,
                     loading: true,
                   };
@@ -1758,15 +1923,15 @@ export default function PhotoView(props: {
                 return {
                   icon: 'photo' as const,
                   tooltip: isFullLoaded
-                    ? `原图全尺寸 · ${src.width} × ${src.height}`
-                    : `2560px 预览 · 原图 ${src.width} × ${src.height}\n放大至 1:1 自动加载全尺寸`,
+                    ? `原图全尺寸 · ${src.width} × ${src.height}\n暗房预览与导出画质一致`
+                    : `原图底图 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸`,
                   tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                   loading: false,
                 };
               });
               return (
                 <>
-                  <span class="divider" />
+                  <span class="divider" aria-hidden="true" />
                   <span
                     class="zoom-base-indicator"
                     classList={{
@@ -1793,24 +1958,6 @@ export default function PhotoView(props: {
                 </>
               );
             })()}
-          </Show>
-          <Show
-            when={
-              props.asset.kind === 'raw' &&
-              props.onTogglePreferRaw &&
-              !props.cropMode &&
-              !props.editActive
-            }
-          >
-            <button
-              class={props.preferRaw ? 'active' : ''}
-              aria-pressed={!!props.preferRaw}
-              aria-keyshortcuts="Shift+R"
-              onClick={props.onTogglePreferRaw}
-              title="切换相机内嵌预览与 RAW 传感器显影（Shift+R）"
-            >
-              {props.preferRaw ? 'RAW 显影' : '相机预览'}
-            </button>
           </Show>
         </div>
       </div>

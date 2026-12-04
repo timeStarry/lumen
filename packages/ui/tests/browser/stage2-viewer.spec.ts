@@ -232,22 +232,25 @@ test('1:1 zoom (Z) upgrades to native full tier and R toggles RAW sensor decode'
   await page.goto('/?viewer=1');
 
   await expect(page.locator('img.main-photo')).toBeVisible();
-  const rawBtn = page.getByRole('button', { name: '相机预览' });
+  const fitBtn = page.getByTestId('zoom-fit-btn');
+  const actualBtn = page.getByTestId('zoom-actual-btn');
+  const rawBtn = page.getByTestId('zoom-raw-toggle');
+  await expect(fitBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(actualBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(rawBtn).toHaveAttribute('aria-pressed', 'false');
 
-  // Press Z to enter native 1:1 pixel zoom; PhotoView upgrades from p2560 to full tier.
+  // Press Z to enter native 1:1 pixel zoom; PhotoView upgrades from p2560 to full tier without text jitter.
   await page.keyboard.press('z');
-  await expect(page.locator('.zoom-controls')).toContainText('1:1 原生');
+  await expect(fitBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(actualBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(actualBtn).toHaveText('1:1');
   await expect
     .poll(() => imageRequests.some((req) => req.id === 'shot-1' && req.tier === 'full'))
     .toBe(true);
 
   // Press Shift+R (Plan A) to toggle manual RAW sensor decode; protocol path gains `/raw`.
   await page.keyboard.press('Shift+R');
-  await expect(page.getByRole('button', { name: 'RAW 显影' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
+  await expect(rawBtn).toHaveAttribute('aria-pressed', 'true');
   await expect
     .poll(() => imageRequests.some((req) => req.id === 'shot-1' && req.preferRaw === true))
     .toBe(true);
@@ -266,7 +269,7 @@ test('J shortcut toggles highlight/shadow clipping zebra overlay', async ({ page
   await page.goto('/?viewer=1');
   await expect(page.locator('img.main-photo')).toBeVisible();
 
-  const clipBtn = page.getByRole('button', { name: '溢出警告' });
+  const clipBtn = page.getByTestId('zoom-clip-toggle');
   await expect(clipBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('canvas.clipping-overlay')).toHaveCount(0);
 

@@ -375,6 +375,12 @@ describe('EditRecipe helpers', () => {
     ).toBe(false);
     expect(
       resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef', source_key: 'nas/DSC_0001.NEF', cache_pinned: false },
+        { editActive: false, cropMode: false, preferRaw: true },
+      ),
+    ).toBe(false);
+    expect(
+      resolveEffectivePreferRaw(
         { kind: 'raw', extension: 'nef', source_key: 'nas/DSC_0001.NEF', cache_pinned: true },
         { editActive: true, cropMode: false, preferRaw: false },
       ),

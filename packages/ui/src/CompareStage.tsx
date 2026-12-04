@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createSignal, on } from 'solid-js';
+import ClippingIcon from './ClippingIcon';
 import ComparePane from './ComparePane';
 import { IDENTITY_TRANSFORM, type CompareTransform } from './compare-sync';
 import Icon from './Icon';
@@ -39,7 +40,14 @@ export default function CompareStage(props: {
     setPerPane({});
   }
 
-  function zoomToActual() {
+  function setActualZoom() {
+    const z = computeFocusedActualZoom();
+    const next = { zoom: z, panX: 0, panY: 0 };
+    if (props.syncLocked) setShared(next);
+    else if (props.activeId) setPerPane((map) => ({ ...map, [props.activeId!]: next }));
+  }
+
+  function toggleActualZoom() {
     const z = computeFocusedActualZoom();
     const current = activeTransform();
     const next = current.zoom > 1.02 ? IDENTITY_TRANSFORM : { zoom: z, panX: 0, panY: 0 };
@@ -47,10 +55,16 @@ export default function CompareStage(props: {
     else if (props.activeId) setPerPane((map) => ({ ...map, [props.activeId!]: next }));
   }
 
+  const isFitZoom = () => activeTransform().zoom <= 1.02;
+  const isActualZoom = () => {
+    const z = computeFocusedActualZoom();
+    return !isFitZoom() && Math.abs(activeTransform().zoom - z) < 0.08;
+  };
+
   createEffect(
     on(
       () => props.zoomToggle,
-      () => zoomToActual(),
+      () => toggleActualZoom(),
       { defer: true },
     ),
   );
@@ -89,38 +103,92 @@ export default function CompareStage(props: {
         </For>
       </div>
       <div class="compare-bar viewer-chrome" role="toolbar" aria-label="对比控制栏">
-        <button class={props.count === 2 ? 'active' : ''} onClick={() => props.onCountChange(2)}>
-          2 张
-        </button>
-        <button class={props.count === 4 ? 'active' : ''} onClick={() => props.onCountChange(4)}>
-          4 张
-        </button>
-        <span class="divider" />
+        <div class="zoom-seg" role="group" aria-label="对比张数">
+          <button
+            type="button"
+            aria-pressed={props.count === 2}
+            onClick={() => props.onCountChange(2)}
+          >
+            2 张
+          </button>
+          <button
+            type="button"
+            aria-pressed={props.count === 4}
+            onClick={() => props.onCountChange(4)}
+          >
+            4 张
+          </button>
+        </div>
+        <span class="divider" aria-hidden="true" />
         <button
+          type="button"
+          class="compare-bar-btn"
           aria-pressed={props.syncLocked}
           onClick={props.onToggleSync}
-          title="锁定后滚轮缩放与拖拽平移同步作用于全部对比窗格"
+          data-tooltip={
+            props.syncLocked
+              ? '同步缩放 · 已锁定\n滚轮缩放与平移同步作用于全部窗格'
+              : '同步缩放 · 未锁定\n点击锁定后全部窗格联动缩放与平移'
+          }
+          data-tip-side="top"
         >
           <Icon name="link" size={14} />
           同步缩放
         </button>
-        <button onClick={resetAll}>适合窗口</button>
+        <div class="zoom-seg" role="group" aria-label="缩放预设">
+          <button
+            type="button"
+            class="zoom-seg-fit"
+            aria-pressed={isFitZoom()}
+            aria-label="适合窗口"
+            data-tooltip={'适合窗口\n重置全部对比窗格至完整画面'}
+            data-tip-side="top"
+            onClick={resetAll}
+          >
+            适合
+          </button>
+          <button
+            type="button"
+            class="zoom-seg-actual"
+            aria-pressed={isActualZoom()}
+            aria-keyshortcuts="Z"
+            aria-label="原生像素 1:1"
+            data-tooltip={'原生像素 1:1 查焦\n按当前焦点照片 100% 像素缩放'}
+            data-kbd="Z"
+            data-tip-side="top"
+            onClick={setActualZoom}
+          >
+            1:1
+          </button>
+        </div>
+        <span class="divider" aria-hidden="true" />
         <button
-          class={activeTransform().zoom > 1.02 ? 'active' : ''}
-          onClick={zoomToActual}
-          title="切换 1:1 原生查焦（Z）"
-        >
-          1:1
-        </button>
-        <span class="divider" />
-        <button
+          type="button"
+          class="zoom-icon-toggle zoom-clip-toggle"
           aria-pressed={props.clippingEnabled}
+          aria-keyshortcuts="J"
+          aria-label={props.clippingEnabled ? '关闭高光与暗部溢出警告' : '开启高光与暗部溢出警告'}
+          data-tooltip={
+            props.clippingEnabled
+              ? '溢出警告 · 已开启\n红色为高光过曝，蓝色为暗部死黑'
+              : '溢出警告 · 已关闭\n开启后红显过曝高光，蓝显死黑暗部'
+          }
+          data-kbd="J"
+          data-tip-side="top"
           onClick={props.onToggleClipping}
-          title="高光/暗部溢出警告（J）"
         >
-          溢出警告
+          <ClippingIcon />
         </button>
-        <button onClick={props.onExitCompare} title="返回单张选片（G）">
+        <button
+          type="button"
+          class="compare-bar-btn"
+          aria-keyshortcuts="G"
+          onClick={props.onExitCompare}
+          data-tooltip="返回单张选片"
+          data-kbd="G"
+          data-tip-side="top"
+          data-tip-align="end"
+        >
           单张视图
         </button>
       </div>
