@@ -144,32 +144,42 @@ export default function EditLeftRail(props: {
   const copiedSummary = createMemo(() => {
     const clip = clipboard();
     if (!clip) return [];
-    const active = activeRecipeSections(clip.recipe);
-    const list = active.length ? active : clip.sections;
-    return list.map((s) => EDIT_SECTION_LABELS[s] || s);
+    const secs = clip.sections.filter((s) => s !== 'super_res');
+    return secs.map((s) => EDIT_SECTION_LABELS[s] || s);
   });
 
-  const canCopy = createMemo(() => !isIdentityRecipe(props.recipe));
+  const copyableSections = createMemo(() =>
+    activeRecipeSections(props.recipe).filter((s) => s !== 'super_res'),
+  );
+  const canCopy = createMemo(() => copyableSections().length > 0);
 
   function copyCurrentRecipe() {
-    const active = activeRecipeSections(props.recipe).filter((s) => s !== 'super_res');
-    const sections = active.length ? active : [...DEFAULT_SYNC_SECTIONS];
+    const active = copyableSections();
+    if (!active.length) {
+      props.onNotify?.('当前仅启用了超分辨率放大，暂无其他可复制的调色参数');
+      return;
+    }
     const payload: RecipeClipboardPayload = {
       recipe: props.recipe,
-      sections,
+      sections: active,
       sourceFilename: props.asset.filename,
     };
     writeRecipeClipboard(payload);
     setClipboard(payload);
-    setPasteSections([...sections]);
+    setPasteSections([...active]);
     props.onNotify?.(`已复制「${props.asset.filename}」的调色参数`);
   }
 
   function pasteSavedRecipe() {
     const clip = clipboard();
     if (!clip) return;
-    const secs = clipboardSelective() ? pasteSections() : clip.sections;
-    if (!secs.length) return;
+    const secs = (clipboardSelective() ? pasteSections() : clip.sections).filter(
+      (s) => s !== 'super_res',
+    );
+    if (!secs.length) {
+      props.onNotify?.('未选择可粘贴的调色模块');
+      return;
+    }
     const merged = applySections(props.recipe, clip.recipe, secs);
     props.onApplyRecipe(merged, {
       commit: true,
@@ -553,7 +563,11 @@ export default function EditLeftRail(props: {
                     </button>
                     <Show when={clipboardSelective()}>
                       <div class="edit-clip-checks">
-                        <For each={Object.keys(EDIT_SECTION_LABELS) as EditSection[]}>
+                        <For
+                          each={(Object.keys(EDIT_SECTION_LABELS) as EditSection[]).filter(
+                            (sec) => sec !== 'super_res',
+                          )}
+                        >
                           {(sec) => (
                             <Checkbox
                               checked={pasteSections().includes(sec)}

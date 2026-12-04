@@ -1108,12 +1108,18 @@ pub fn preview_with_edit_ai(
     let Some(recipe) = edit.filter(|r| !r.is_identity()) else {
         return preview_with_options(path, None, tier, prefer_raw);
     };
-    if !recipe.has_non_crop_edits() {
-        return preview_with_options(path, recipe.geometry.crop, tier, prefer_raw);
-    }
     let ext = extension(path);
     if kind(&ext) == Some("video") {
         return video_preview(path, tier);
+    }
+    if !recipe.has_non_crop_edits() {
+        // Keep crop-only RAW edits WYSIWYG with Darkroom true-RAW preview (safe embedded fallback).
+        if kind(&ext) == Some("raw") && recipe.geometry.crop.is_some() {
+            let mut frame = render_frame(path, recipe.geometry.crop, Some(tier.pixels()), false, prefer_raw)?;
+            frame.image = downsample(frame.image, tier.pixels());
+            return encode_preview_tier_owned(frame, tier);
+        }
+        return preview_with_options(path, recipe.geometry.crop, tier, prefer_raw);
     }
 
     // If super-resolution is enabled on this recipe and a warm L1/L2 super-res base exists,
@@ -1141,19 +1147,31 @@ pub fn preview_with_edit_ai(
                         tier.pixels()
                     }
                 };
-                let working_rgb =
-                    if sr.image.width() > max_preview || sr.image.height() > max_preview {
-                        downsample(DynamicImage::ImageRgb8((*sr.image).clone()), max_preview)
-                            .to_rgb8()
-                    } else {
-                        (*sr.image).clone()
-                    };
+                let working_rgb = resize_rgb_if_needed(&sr.image, max_preview);
+                let decode_src = match sr.meta.decode_source.as_str() {
+                    "raw_demosaic" => "raw",
+                    "embedded_jpeg" => "embedded",
+                    _ => "raster",
+                };
+                let sr_ai_ctx = crate::denoise_ai::AiDenoiseContext {
+                    ai_packs: packs,
+                    source_fingerprint: format!("{source_fp}:sr{}", recipe.super_res.scale),
+                    tier_tag: match tier {
+                        PreviewTier::Full => "full",
+                        PreviewTier::P2560 => "p2560",
+                        PreviewTier::T1024 => "t1024",
+                        PreviewTier::T512 => "t512",
+                        PreviewTier::T256 => "t256",
+                    },
+                    decode_source: decode_src,
+                    allow_compute: true,
+                };
                 let edited = pipeline::apply_edit_recipe_with_ai(
                     &working_rgb,
                     recipe,
                     src_gamut,
                     src_gamut,
-                    None,
+                    Some(&sr_ai_ctx),
                 );
                 let frame = RenderedFrame {
                     image: DynamicImage::ImageRgb8(edited),
@@ -1309,8 +1327,25 @@ where
     if check_only {
         bail!("E_CACHE_MISS: 超分辨率底图尚未生成");
     }
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        bail!("E_CANCELLED: 已取消超分辨率重建");
+    }
+    on_progress(crate::super_res::SuperResProgress {
+        phase: "decode".to_owned(),
+        completed_tiles: 0,
+        total_tiles: 0,
+        percent: 2,
+        engine: ai_packs.active_engine_for(crate::ai_packs::AiPackCategory::SuperRes),
+        execution_provider: ai_packs
+            .resolved_runtime()
+            .map(|(_, _, ep)| ep)
+            .unwrap_or_else(|| "builtin".to_owned()),
+    });
 
     let frame = decode_full_source_for_super_res(path)?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        bail!("E_CANCELLED: 已取消超分辨率重建");
+    }
     let source_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let src_rgb = frame.image.to_rgb8();
@@ -1365,8 +1400,10 @@ pub fn preview_super_res_base_cached(
         let base = tier.pixels();
         max_edge_cap.map(|c| base.min(c.max(256))).unwrap_or(base)
     };
+    // Avoid cloning a 150 MP Arc<RgbImage> when downscaling to preview dimensions.
+    let preview_rgb = resize_rgb_if_needed(&outcome.image, target_cap);
     let frame = RenderedFrame {
-        image: DynamicImage::ImageRgb8((*outcome.image).clone()),
+        image: DynamicImage::ImageRgb8(preview_rgb),
         source: if outcome.meta.decode_source == "raw_demosaic" {
             "raw_demosaic"
         } else if outcome.meta.decode_source == "embedded_jpeg" {
@@ -1388,6 +1425,18 @@ pub fn preview_super_res_base_cached(
         icc,
     };
     encode_preview_custom_cap(frame, target_cap, tier.jpeg_quality())
+}
+
+fn resize_rgb_if_needed(src: &image::RgbImage, max_edge: u32) -> image::RgbImage {
+    let (w, h) = src.dimensions();
+    let longest = w.max(h);
+    if longest <= max_edge || max_edge == 0 {
+        return src.clone();
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let nw = ((f64::from(w) * scale).round() as u32).max(1);
+    let nh = ((f64::from(h) * scale).round() as u32).max(1);
+    image::imageops::resize(src, nw, nh, image::imageops::FilterType::CatmullRom)
 }
 
 /// Applies an `EditRecipe` onto an already-rendered JPEG preview (e.g., remote cached base preview).
@@ -2157,7 +2206,7 @@ pub fn stream_preview_from_bytes(
             (
                 fw,
                 fh,
-                finish_frame(img, "raw_demosaic", orient, crop, None)?,
+                finish_frame_with_full_dims(img, fw, fh, "raw_demosaic", orient, crop, None)?,
             )
         } else if let Ok(emb) =
             crate::embedded_preview::read_embedded_from(Cursor::new(bytes), bytes.len() as u64)
@@ -2190,7 +2239,7 @@ pub fn stream_preview_from_bytes(
             (
                 fw,
                 fh,
-                finish_frame(img, "raw_demosaic", orient, crop, None)?,
+                finish_frame_with_full_dims(img, fw, fh, "raw_demosaic", orient, crop, None)?,
             )
         }
     } else {

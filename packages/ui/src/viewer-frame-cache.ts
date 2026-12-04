@@ -71,6 +71,15 @@ export function rememberViewerFrame(key: string, data: Preview, image: HTMLImage
   }
 }
 
+export function dropViewerFrame(key: string): void {
+  frameCache.delete(key);
+}
+
+export function clearViewerFrameCache(): void {
+  frameCache.clear();
+  imagePool.clear();
+}
+
 function rememberPoolEntry(url: string, entry: PoolEntry): void {
   imagePool.delete(url);
   imagePool.set(url, entry);

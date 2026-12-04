@@ -194,10 +194,7 @@ fn write_disk_entry(cache_dir: &Path, key: &str, img: &RgbImage, meta: &SuperRes
     }
     let png_dest = cache_dir.join(format!("{key}.png"));
     let meta_dest = cache_dir.join(format!("{key}.json"));
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = uuid::Uuid::new_v4();
     let png_tmp = cache_dir.join(format!("{key}.{nonce}.tmp.png"));
     let meta_tmp = cache_dir.join(format!("{key}.{nonce}.tmp.json"));
 
@@ -216,12 +213,10 @@ fn write_disk_entry(cache_dir: &Path, key: &str, img: &RgbImage, meta: &SuperRes
     .is_ok();
 
     if write_ok {
-        let png_moved = fs::rename(&png_tmp, &png_dest).is_ok()
-            || (fs::remove_file(&png_dest).is_ok() && fs::rename(&png_tmp, &png_dest).is_ok());
-        let meta_moved = fs::rename(&meta_tmp, &meta_dest).is_ok()
-            || (fs::remove_file(&meta_dest).is_ok() && fs::rename(&meta_tmp, &meta_dest).is_ok());
+        let png_moved = replace_cache_file(&png_tmp, &png_dest);
+        let meta_moved = replace_cache_file(&meta_tmp, &meta_dest);
         if png_moved && meta_moved {
-            evict_disk_cache_lru(cache_dir, DISK_CACHE_LIMIT_BYTES);
+            evict_disk_cache_lru(cache_dir, DISK_CACHE_LIMIT_BYTES, &png_dest);
             return;
         }
     }
@@ -229,7 +224,21 @@ fn write_disk_entry(cache_dir: &Path, key: &str, img: &RgbImage, meta: &SuperRes
     let _ = fs::remove_file(&meta_tmp);
 }
 
-fn evict_disk_cache_lru(cache_dir: &Path, limit_bytes: u64) {
+fn replace_cache_file(tmp: &Path, dest: &Path) -> bool {
+    if fs::rename(tmp, dest).is_ok() {
+        return true;
+    }
+    // Same-key content is deterministic; on Windows where rename doesn't overwrite,
+    // if dest already exists and is non-empty, keep it idempotently rather than creating a miss window.
+    if fs::metadata(dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        let _ = fs::remove_file(tmp);
+        return true;
+    }
+    let _ = fs::remove_file(dest);
+    fs::rename(tmp, dest).is_ok()
+}
+
+fn evict_disk_cache_lru(cache_dir: &Path, limit_bytes: u64, keep_path: &Path) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
@@ -237,7 +246,8 @@ fn evict_disk_cache_lru(cache_dir: &Path, limit_bytes: u64) {
     let mut total: u64 = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(".png") || name.ends_with(".tmp.png") {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -257,6 +267,9 @@ fn evict_disk_cache_lru(cache_dir: &Path, limit_bytes: u64) {
     for (path, len, _) in files {
         if total <= limit_bytes {
             break;
+        }
+        if path == keep_path {
+            continue;
         }
         if fs::remove_file(&path).is_ok() {
             let sidecar = path.with_extension("json");
@@ -311,7 +324,7 @@ fn resolve_engine(ai_packs: &AiPackManager, scale: u8) -> Result<ResolvedSrEngin
 }
 
 /// Instant (<1ms) metadata-only cache probe — checks L1 memory or L2 `.json` + `.png` existence
-/// without decoding either the source RAW or the cached PNG.
+/// strictly for the currently configured primary engine (so installing ONNX never falsely hits stale builtin cache).
 pub fn probe_super_res_cache_meta(
     source_fingerprint: &str,
     scale: u8,
@@ -325,14 +338,31 @@ pub fn probe_super_res_cache_meta(
     if let Some(meta) = read_disk_meta(ai_packs.sr_cache_dir(), &primary_key) {
         return Some(meta);
     }
-    if resolved.key_identity != builtin::BUILTIN_ENGINE_ID {
-        let fb_key = compute_cache_key(source_fingerprint, builtin::BUILTIN_ENGINE_ID, scale);
-        if let Some((_, meta)) = mem_cache_get(&fb_key) {
-            return Some(meta);
-        }
-        if let Some(meta) = read_disk_meta(ai_packs.sr_cache_dir(), &fb_key) {
-            return Some(meta);
-        }
+    None
+}
+
+fn lookup_super_res_primary_only(
+    source_fingerprint: &str,
+    scale: u8,
+    ai_packs: &AiPackManager,
+) -> Option<SuperResBaseOutcome> {
+    let resolved = resolve_engine(ai_packs, scale).ok()?;
+    let key = compute_cache_key(source_fingerprint, &resolved.key_identity, scale);
+    if let Some((image, meta)) = mem_cache_get(&key) {
+        return Some(SuperResBaseOutcome {
+            image,
+            meta,
+            cache_hit: true,
+        });
+    }
+    if let Some((img, meta)) = read_disk_entry(ai_packs.sr_cache_dir(), &key) {
+        let arc = Arc::new(img);
+        mem_cache_put(key, Arc::clone(&arc), meta.clone());
+        return Some(SuperResBaseOutcome {
+            image: arc,
+            meta,
+            cache_hit: true,
+        });
     }
     None
 }
@@ -390,8 +420,15 @@ where
     let (src_w, src_h) = src.dimensions();
     let (dst_w, dst_h) = validate_output_bounds(src_w, src_h, u32::from(ctx.scale))?;
 
-    // Fast path: check L1 + L2 cache before touching ONNX Runtime or emitting progress events.
-    if let Some(hit) = lookup_super_res_base(&ctx.source_fingerprint, ctx.scale, ctx.ai_packs) {
+    // Fast path: when computing (`allow_compute = true`), only match the primary engine key so
+    // installing ONNX Runtime/models isn't masked by stale builtin cache; fallback hits happen only
+    // in non-computing preview lookups or after an actual ONNX init failure below.
+    let fast_hit = if ctx.allow_compute {
+        lookup_super_res_primary_only(&ctx.source_fingerprint, ctx.scale, ctx.ai_packs)
+    } else {
+        lookup_super_res_base(&ctx.source_fingerprint, ctx.scale, ctx.ai_packs)
+    };
+    if let Some(hit) = fast_hit {
         if hit.meta.source_width == src_w && hit.meta.source_height == src_h {
             return Ok(Some(hit));
         }
@@ -399,7 +436,7 @@ where
     if !ctx.allow_compute {
         return Ok(None);
     }
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         bail!("E_CANCELLED: 已取消超分辨率重建");
     }
 
@@ -527,7 +564,7 @@ where
         icc::convert_rgb_image(&mut dst_rgb, KnownGamut::Srgb, source_gamut);
     }
 
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         bail!("E_CANCELLED: 已取消超分辨率重建");
     }
 

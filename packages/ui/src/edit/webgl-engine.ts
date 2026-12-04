@@ -611,6 +611,16 @@ export class EditWebglEngine {
     const oldTex = this.beforeTexture;
     this.beforeTexture = nextTex.tex;
     if (oldTex) gl.deleteTexture(oldTex);
+    if (
+      this.lastRenderArgs &&
+      (this.lastRenderArgs.params.showOriginal || this.lastRenderArgs.params.splitPosition !== null)
+    ) {
+      this.render(
+        this.lastRenderArgs.params,
+        this.lastRenderArgs.width,
+        this.lastRenderArgs.height,
+      );
+    }
   }
 
   private createUploadedTexture(
@@ -668,8 +678,13 @@ export class EditWebglEngine {
     this.texWidth = uploaded.width;
     this.texHeight = uploaded.height;
     if (redrawImmediately && this.lastRenderArgs && this.program) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      this.drawWebgl(this.lastRenderArgs.params, gl.drawingBufferWidth, gl.drawingBufferHeight);
+      // Re-run full render() so backing canvas expands past 4096px when upgrading p2560 -> full/super-res
+      // while preserving zero-flicker atomic swap in the exact same JS turn.
+      this.render(
+        this.lastRenderArgs.params,
+        this.lastRenderArgs.width,
+        this.lastRenderArgs.height,
+      );
     }
     if (oldTex) gl.deleteTexture(oldTex);
   }

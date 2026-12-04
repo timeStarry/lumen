@@ -39,9 +39,9 @@ import {
   type CropOverlayKind,
 } from './edit/crop-geometry';
 import {
-  DEFAULT_SYNC_SECTIONS,
   activeRecipeSections,
   applySections,
+  computeSuperResExportDims,
   defaultRecipe,
   describeRecipeDiff,
   isFullCrop,
@@ -271,7 +271,10 @@ export default function Viewer(props: {
   }
   const [srJob, setSrJob] = createSignal<ActiveSuperResJob | null>(null);
   const [srReadyTick, setSrReadyTick] = createSignal(0);
+  const [srPreviewBypassedIds, setSrPreviewBypassedIds] = createSignal<Set<string>>(new Set());
   let srMaskDelayTimer: ReturnType<typeof setTimeout> | undefined;
+  let srAbortController: AbortController | undefined;
+  let viewerDisposed = false;
   let srJobSeq = 0;
   let srCancelBtnRef: HTMLButtonElement | undefined;
   const [autoTriggerSeq, setAutoTriggerSeq] = createSignal(0);
@@ -280,10 +283,12 @@ export default function Viewer(props: {
   let activeSavePromise: Promise<boolean> | null = null;
   let pendingStartCropForId: string | null = null;
   onCleanup(() => {
+    viewerDisposed = true;
     clearTimeout(autoSaveTimer);
     autoSaveTimer = undefined;
     clearTimeout(srMaskDelayTimer);
     srMaskDelayTimer = undefined;
+    srAbortController?.abort();
     const runningSr = srJob();
     if (runningSr) {
       void cancelSuperRes(runningSr.jobId).catch(() => undefined);
@@ -547,9 +552,12 @@ export default function Viewer(props: {
         })
       : false;
   });
-  const activeSuperResScale = createMemo<SuperResScale>(() =>
-    editOpen() ? editRecipe().super_res.scale : 1,
-  );
+  const activeSuperResScale = createMemo<SuperResScale>(() => {
+    const cur = asset();
+    if (!editOpen() || !cur || cur.source_key) return 1;
+    if (srPreviewBypassedIds().has(cur.id)) return 1;
+    return editRecipe().super_res.scale;
+  });
   const currentPreviewKey = createMemo(() => {
     const current = asset();
     const wantBase = cropMode() || editOpen();
@@ -668,6 +676,14 @@ export default function Viewer(props: {
     }
   }
   async function loadAsset(nextId: string) {
+    const runningSr = srJob();
+    if (runningSr && runningSr.assetId !== nextId) {
+      srAbortController?.abort();
+      clearTimeout(srMaskDelayTimer);
+      srMaskDelayTimer = undefined;
+      setSrJob(null);
+      void cancelSuperRes(runningSr.jobId).catch(() => undefined);
+    }
     const token = ++request;
     setPreviewFailed(false);
     setError('');
@@ -1159,6 +1175,25 @@ export default function Viewer(props: {
     };
     const handleBlur = () => setShowBefore(false);
     syncFullscreen();
+    let unlistenCloseRequested: (() => void) | undefined;
+    if (desktop && !props.onClose) {
+      void getCurrentWindow()
+        .onCloseRequested(async (event) => {
+          const running = srJob();
+          if (running) {
+            event.preventDefault();
+            srAbortController?.abort();
+            await cancelSuperRes(running.jobId).catch(() => undefined);
+            setSrJob(null);
+            await getCurrentWindow().destroy().catch(() => undefined);
+          }
+        })
+        .then((unlisten) => {
+          if (viewerDisposed) unlisten();
+          else unlistenCloseRequested = unlisten;
+        })
+        .catch(() => undefined);
+    }
     window.addEventListener('storage', syncStorage);
     window.addEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
     window.addEventListener('keydown', keyboard);
@@ -1167,6 +1202,7 @@ export default function Viewer(props: {
     window.addEventListener('resize', syncFullscreen);
     document.addEventListener('fullscreenchange', syncFullscreen);
     onCleanup(() => {
+      unlistenCloseRequested?.();
       queueDisposed = true;
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
@@ -1393,6 +1429,7 @@ export default function Viewer(props: {
       });
   }
   function toggleMode() {
+    if (srJob()) return;
     cancelPulse();
     if (editOpen()) {
       void flushEditAndProceed(() => {
@@ -1633,7 +1670,13 @@ export default function Viewer(props: {
     if (activeSr) {
       event.preventDefault();
       event.stopPropagation();
-      if (event.key === 'Escape' && !event.repeat && !activeSr.cancelling) {
+      if (
+        !event.repeat &&
+        !activeSr.cancelling &&
+        (event.key === 'Escape' ||
+          ((event.key === 'Enter' || event.key === ' ') &&
+            document.activeElement === srCancelBtnRef))
+      ) {
         void cancelActiveSuperRes();
       } else if (event.key === 'Tab') {
         srCancelBtnRef?.focus({ preventScroll: true });
@@ -1666,8 +1709,15 @@ export default function Viewer(props: {
       const cur = asset();
       if (cur && cur.kind !== 'video') {
         const active = activeRecipeSections(editRecipe()).filter((s) => s !== 'super_res');
-        const sections = active.length ? active : [...DEFAULT_SYNC_SECTIONS];
-        writeRecipeClipboard({ recipe: editRecipe(), sections, sourceFilename: cur.filename });
+        if (!active.length) {
+          setNotice(
+            editRecipe().super_res.scale > 1
+              ? '当前仅启用了超分辨率放大，暂无其他可复制的调色参数'
+              : '当前照片尚无已调整的调色参数',
+          );
+          return;
+        }
+        writeRecipeClipboard({ recipe: editRecipe(), sections: active, sourceFilename: cur.filename });
         setNotice(`已复制「${cur.filename}」的调色参数`);
       }
       return;
@@ -1684,11 +1734,16 @@ export default function Viewer(props: {
       if (!clip) {
         setNotice('剪贴板中尚未复制调色参数');
       } else {
-        const merged = applySections(editRecipe(), clip.recipe, clip.sections);
+        const pasteSecs = clip.sections.filter((s) => s !== 'super_res');
+        if (!pasteSecs.length) {
+          setNotice('剪贴板中无其他可粘贴的调色参数');
+          return;
+        }
+        const merged = applySections(editRecipe(), clip.recipe, pasteSecs);
         handleRecipeChange(merged, {
           commit: true,
           label: '粘贴调色参数',
-          detail: clip.sourceFilename || `${clip.sections.length} 项`,
+          detail: clip.sourceFilename || `${pasteSecs.length} 项`,
           autoMeta: null,
         });
         setNotice('已粘贴调色参数');
@@ -2363,6 +2418,7 @@ export default function Viewer(props: {
   }
 
   async function finishEditPanel() {
+    if (srJob()) return;
     const ok = await flushEditSave();
     if (!ok) return;
     exitEditModeImmediate();
@@ -2414,7 +2470,7 @@ export default function Viewer(props: {
 
   function toggleEditPanel() {
     const current = asset();
-    if (!current || current.kind === 'video' || busy()) return;
+    if (!current || current.kind === 'video' || busy() || srJob()) return;
     if (editOpen()) {
       void finishEditPanel();
       return;
@@ -2527,19 +2583,29 @@ export default function Viewer(props: {
 
   function jumpToEditHistory(targetIdx: number) {
     const current = asset();
-    if (!current || current.kind === 'video') return;
+    if (!current || current.kind === 'video' || srJob()) return;
     const hist = editHistory();
     if (targetIdx < 0 || targetIdx >= hist.length) return;
     const target = hist[targetIdx]!;
-    setEditHistoryIndex(targetIdx);
-    lastEditBurstAt = 0;
-    lastEditBurstKey = '';
-    setEditRecipe(target.recipe);
-    setCrop({ ...(target.recipe.geometry.crop || fullCrop) });
-    scheduleEditAutoSave(current.id, target.recipe, true);
+    const applyJump = () => {
+      clearSrPreviewBypass(current.id);
+      setEditHistoryIndex(targetIdx);
+      lastEditBurstAt = 0;
+      lastEditBurstKey = '';
+      setEditRecipe(target.recipe);
+      setCrop({ ...(target.recipe.geometry.crop || fullCrop) });
+      scheduleEditAutoSave(current.id, target.recipe, true);
+    };
+    const nextScale = target.recipe.super_res.scale;
+    if ((nextScale === 2 || nextScale === 4) && !current.source_key) {
+      void runSuperResPrepare(current, nextScale, 'transition', applyJump);
+      return;
+    }
+    applyJump();
   }
 
   function undoEditStep() {
+    if (srJob()) return;
     if (!canEditUndo()) {
       setNotice('已回到最早的编辑步骤');
       return;
@@ -2548,23 +2614,51 @@ export default function Viewer(props: {
   }
 
   function redoEditStep() {
-    if (!canEditRedo()) return;
+    if (srJob() || !canEditRedo()) return;
     jumpToEditHistory(editHistoryIndex() + 1);
   }
 
   async function discardEditSession() {
     const current = asset();
-    if (!current || current.kind === 'video') return;
+    if (!current || current.kind === 'video' || srJob()) return;
     const baseline = editSessionBaseline();
     if (recipesEqual(editRecipe(), baseline)) return;
-    handleRecipeChange(baseline, { commit: true, label: '还原本次修改', autoMeta: null });
-    setNotice('已还原至进入本次编辑前的状态');
+    const applyDiscard = () => {
+      clearSrPreviewBypass(current.id);
+      handleRecipeChange(baseline, { commit: true, label: '还原本次修改', autoMeta: null });
+      setNotice('已还原至进入本次编辑前的状态');
+    };
+    const baseScale = baseline.super_res.scale;
+    if ((baseScale === 2 || baseScale === 4) && !current.source_key) {
+      await runSuperResPrepare(current, baseScale, 'transition', applyDiscard);
+      return;
+    }
+    applyDiscard();
+  }
+
+  function clearSrPreviewBypass(assetId: string) {
+    setSrPreviewBypassedIds((prev) => {
+      if (!prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.delete(assetId);
+      return next;
+    });
+  }
+
+  function markSrPreviewBypass(assetId: string) {
+    setSrPreviewBypassedIds((prev) => {
+      if (prev.has(assetId)) return prev;
+      const next = new Set(prev);
+      next.add(assetId);
+      return next;
+    });
   }
 
   async function cancelActiveSuperRes() {
     const active = srJob();
     if (!active || active.cancelling) return;
     setSrJob((prev) => (prev && prev.jobId === active.jobId ? { ...prev, cancelling: true } : prev));
+    srAbortController?.abort();
     try {
       await cancelSuperRes(active.jobId);
     } catch {
@@ -2575,15 +2669,18 @@ export default function Viewer(props: {
   async function runSuperResPrepare(
     target: Asset,
     targetScale: 2 | 4,
-    mode: 'commit' | 'cache_miss',
+    mode: 'commit' | 'cache_miss' | 'transition',
+    onTransitionReady?: () => void,
   ) {
-    if (srJob()) return;
+    if (srJob() || viewerDisposed) return;
     setError('');
     setShowBefore(false);
     setEyedropperActive(false);
     setStraightenActive(false);
 
     const jobId = `sr-${Date.now()}-${++srJobSeq}`;
+    const controller = new AbortController();
+    srAbortController = controller;
     const dims = cropFrameDims();
     const srcW = target.width || (dims.width > 1 ? dims.width : 0);
     const srcH = target.height || (dims.height > 1 ? dims.height : 0);
@@ -2615,6 +2712,7 @@ export default function Viewer(props: {
       const res = await prepareSuperResBase(
         { job_id: jobId, id: target.id, scale: targetScale },
         (ev) => {
+          if (viewerDisposed) return;
           setSrJob((prev) => {
             if (!prev || prev.jobId !== jobId) return prev;
             return {
@@ -2629,13 +2727,16 @@ export default function Viewer(props: {
             };
           });
         },
+        controller.signal,
       );
       clearTimeout(srMaskDelayTimer);
       srMaskDelayTimer = undefined;
-      if (srJob()?.jobId !== jobId) return;
+      if (srAbortController === controller) srAbortController = undefined;
+      if (viewerDisposed || srJob()?.jobId !== jobId) return;
       setSrJob(null);
       if (asset()?.id !== target.id) return;
 
+      clearSrPreviewBypass(target.id);
       if (mode === 'commit') {
         handleRecipeChange(
           {
@@ -2648,13 +2749,16 @@ export default function Viewer(props: {
             detail: `${res.width}×${res.height}`,
           },
         );
+      } else if (mode === 'transition') {
+        onTransitionReady?.();
+        setSrReadyTick((n) => n + 1);
       } else {
         setSrReadyTick((n) => n + 1);
       }
 
       if (res.fallback_reason?.includes('ONNX 初始化失败')) {
         setNotice(
-          `ONNX 初始化失败，已使用内置高精度引擎完成 ${targetScale}× 超分辨率（${res.width}×${res.height}）`,
+          `ONNX 初始化失败，已使用内置高清放大完成 ${targetScale}× 超分辨率（${res.width}×${res.height}）`,
         );
       } else if (!res.cached) {
         setNotice(
@@ -2664,13 +2768,16 @@ export default function Viewer(props: {
     } catch (e) {
       clearTimeout(srMaskDelayTimer);
       srMaskDelayTimer = undefined;
+      if (srAbortController === controller) srAbortController = undefined;
+      if (viewerDisposed) return;
       if (srJob()?.jobId === jobId) setSrJob(null);
       const msg = errorMessage(e);
       const isCancelled = msg.includes('E_CANCELLED') || msg.includes('已取消');
       if (mode === 'cache_miss' && asset()?.id === target.id) {
-        setEditRecipe((prev) => ({ ...prev, super_res: { scale: 1 } }));
+        // Keep the user's saved editRecipe.super_res intact; only fall back preview rendering to 1×.
+        markSrPreviewBypass(target.id);
         if (isCancelled) {
-          setNotice('缓存已清理，已取消重建并暂按原尺寸预览');
+          setNotice('缓存已清理，已取消重建并暂按原尺寸预览（已保留超分配方）');
         } else {
           setError(`超分辨率底图重建失败，已暂按原尺寸预览：${msg}`);
         }
@@ -2687,8 +2794,10 @@ export default function Viewer(props: {
   async function requestSuperResScale(targetScale: SuperResScale) {
     const current = asset();
     if (!current || current.kind === 'video' || busy() || srJob()) return;
-    if (editRecipe().super_res.scale === targetScale) return;
+    if (editRecipe().super_res.scale === targetScale && !srPreviewBypassedIds().has(current.id))
+      return;
     if (targetScale === 1) {
+      clearSrPreviewBypass(current.id);
       handleRecipeChange(
         {
           ...editRecipe(),
@@ -2703,7 +2812,7 @@ export default function Viewer(props: {
 
   async function handleSuperResCacheMiss(scale: 2 | 4) {
     const current = asset();
-    if (!current || current.kind === 'video' || srJob()) return;
+    if (!current || current.kind === 'video' || current.source_key || srJob()) return;
     await runSuperResPrepare(current, scale, 'cache_miss');
   }
 
@@ -3530,7 +3639,7 @@ export default function Viewer(props: {
             seen={seen()}
             dirtySlotId={editOpen() && editSaving() ? slotId() : null}
             onSelect={(next) => {
-              if (next === slotId()) return;
+              if (next === slotId() || srJob()) return;
               void flushEditAndProceed(() => {
                 cancelPulse();
                 explicitVariantChoice = null;
@@ -3601,7 +3710,7 @@ export default function Viewer(props: {
           autoTriggerSeq={autoTriggerSeq()}
           variants={asset()!.variants}
           onSwitchVariant={(variantId) => {
-            if (variantId === asset()!.id) return;
+            if (variantId === asset()!.id || srJob()) return;
             const currentSlot = slotId();
             void flushEditAndProceed(() => {
               explicitVariantChoice = { slotId: currentSlot, variantId };
@@ -3695,17 +3804,12 @@ export default function Viewer(props: {
       </Show>
       <Show when={exportTargets()}>
         {(targets) => {
-          const singleSuperResScale = (): SuperResScale => {
-            if (targets().length !== 1) return 1;
-            if (editOpen()) return editRecipe().super_res.scale;
-            return normalizeRecipe(asset()?.edit, asset()?.crop).super_res.scale;
-          };
-          const singleSuperResDims = () => {
-            const s = singleSuperResScale();
-            const cur = asset();
-            if (s <= 1 || !cur?.width || !cur?.height) return undefined;
-            return { width: cur.width * s, height: cur.height * s };
-          };
+          const singleRecipe = () =>
+            editOpen() ? editRecipe() : normalizeRecipe(asset()?.edit, asset()?.crop);
+          const singleSuperResScale = (): SuperResScale =>
+            targets().length === 1 ? singleRecipe().super_res.scale : 1;
+          const singleSuperResDims = () =>
+            targets().length === 1 ? computeSuperResExportDims(asset(), singleRecipe()) : undefined;
           return (
             <ExportDialog
               count={targets().length}
@@ -3736,7 +3840,7 @@ export default function Viewer(props: {
             if (e.startsWith('onnx:')) {
               return job().executionProvider ? `ONNX AI · ${job().executionProvider}` : 'ONNX AI';
             }
-            return '内置高精度引擎';
+            return '内置高清放大（Lanczos3）';
           };
           const phaseLabel = () => {
             if (job().cancelling) return '正在取消…';
@@ -3820,7 +3924,7 @@ export default function Viewer(props: {
                     ref={(el) => {
                       srCancelBtnRef = el;
                     }}
-                    variant="ghost"
+                    variant="secondary"
                     size="sm"
                     disabled={job().cancelling}
                     onClick={() => void cancelActiveSuperRes()}

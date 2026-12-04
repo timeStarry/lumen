@@ -329,7 +329,7 @@
   width: 1px;
   background: var(--nl-line);
 }
-.zoom-controls > span:not(.divider) {
+.zoom-controls > span:not(.divider):not(.zoom-base-badge) {
   min-width: 44px;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -353,8 +353,12 @@
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   user-select: none;
+}
+.zoom-controls > .zoom-base-badge > span:not(.spinner) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .zoom-controls > .zoom-base-badge.is-super-res {
   padding: 0 var(--nl-s-2);

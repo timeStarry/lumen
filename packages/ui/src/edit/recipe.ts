@@ -483,6 +483,25 @@ export function isSuperResIdentity(sr?: SuperResEdit | null): boolean {
   return !sr || sr.scale === 1;
 }
 
+export function computeSuperResExportDims(
+  dims: { width?: number; height?: number } | undefined,
+  recipe: EditRecipe,
+): { width: number; height: number } | undefined {
+  const s = recipe.super_res.scale;
+  if (s <= 1 || !dims?.width || !dims?.height) return undefined;
+  const rot = recipe.geometry.rotate_90;
+  const swapped = rot === 90 || rot === 270;
+  const baseW = (swapped ? dims.height : dims.width) * s;
+  const baseH = (swapped ? dims.width : dims.height) * s;
+  const c = recipe.geometry.crop;
+  return c
+    ? {
+        width: Math.max(1, Math.round(baseW * c.width)),
+        height: Math.max(1, Math.round(baseH * c.height)),
+      }
+    : { width: baseW, height: baseH };
+}
+
 export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
   if (!recipe) return true;
   const r = normalizeRecipe(recipe);

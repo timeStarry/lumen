@@ -426,7 +426,11 @@ export async function prepareSuperResBase(
     check_only?: boolean;
   },
   onProgress?: (ev: SuperResProgressEvent) => void,
+  signal?: AbortSignal,
 ): Promise<PrepareSuperResBaseResult> {
+  if (signal?.aborted) {
+    throw new Error('E_CANCELLED: 已取消超分辨率重建');
+  }
   if (!desktop) {
     demoCancelledJobs.delete(request.job_id);
     const res = await execute<PrepareSuperResBaseResult>('asset.super_res.prepare', {
@@ -434,6 +438,9 @@ export async function prepareSuperResBase(
       scale: request.scale,
       check_only: !!request.check_only,
     });
+    if (signal?.aborted) {
+      throw new Error('E_CANCELLED: 已取消超分辨率重建');
+    }
     if (!res.cached && !request.check_only) {
       for (const [phase, done, total, percent] of [
         ['decode', 0, 4, 8] as const,
@@ -441,7 +448,7 @@ export async function prepareSuperResBase(
         ['upscale', 4, 4, 90] as const,
         ['cache', 4, 4, 96] as const,
       ]) {
-        if (demoCancelledJobs.has(request.job_id)) {
+        if (signal?.aborted || demoCancelledJobs.has(request.job_id)) {
           demoCancelledJobs.delete(request.job_id);
           throw new Error('E_CANCELLED: 已取消超分辨率重建');
         }
@@ -457,7 +464,7 @@ export async function prepareSuperResBase(
         });
         await new Promise((r) => setTimeout(r, 45));
       }
-      if (demoCancelledJobs.has(request.job_id)) {
+      if (signal?.aborted || demoCancelledJobs.has(request.job_id)) {
         demoCancelledJobs.delete(request.job_id);
         throw new Error('E_CANCELLED: 已取消超分辨率重建');
       }
@@ -480,6 +487,10 @@ export async function prepareSuperResBase(
       onProgress?.(event.payload);
     }
   });
+  if (signal?.aborted) {
+    unlisten();
+    throw new Error('E_CANCELLED: 已取消超分辨率重建');
+  }
   try {
     return await invoke<PrepareSuperResBaseResult>('prepare_super_res_base', { request });
   } finally {

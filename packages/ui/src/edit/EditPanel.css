@@ -364,10 +364,10 @@
 }
 
 .edit-sr-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--nl-s-1) var(--nl-s-2);
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--nl-s-2);
   font-size: var(--nl-t-11);
   line-height: 1.45;
   color: var(--nl-text-3);
@@ -380,9 +380,37 @@
 .edit-sr-engine-dot {
   width: 6px;
   height: 6px;
+  margin-top: var(--nl-s-1);
   border-radius: var(--nl-r-pill);
   background: var(--nl-text-3);
-  flex: none;
+}
+
+.edit-sr-meta-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--nl-s-1) var(--nl-s-2);
+  min-width: 0;
+}
+
+.edit-sr-meta-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--nl-info);
+  font-size: var(--nl-t-11);
+  line-height: 1.45;
+  cursor: pointer;
+  border-radius: var(--nl-r-xs);
+}
+
+.edit-sr-meta-link:hover {
+  text-decoration: underline;
+}
+
+.edit-sr-meta-link:focus-visible {
+  outline: 2px solid var(--nl-ring);
+  outline-offset: 2px;
 }
 
 .edit-sr-meta.is-ready .edit-sr-engine-dot {

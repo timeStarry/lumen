@@ -1663,13 +1663,13 @@ export default function EditPanel(props: {
                   value: '2',
                   label: '2×',
                   disabled: !!props.superResBusy || !sr2Status().allowed,
-                  title: sr2Status().reason || '启用 2× 无损超分辨率（缓存在受管目录，不另存文件）',
+                  title: sr2Status().reason || '启用 2× 无损超分辨率（自动缓存于应用内部目录，不生成副本文件）',
                 },
                 {
                   value: '4',
                   label: '4×',
                   disabled: !!props.superResBusy || !sr4Status().allowed,
-                  title: sr4Status().reason || '启用 4× 无损超分辨率（缓存在受管目录，不另存文件）',
+                  title: sr4Status().reason || '启用 4× 无损超分辨率（自动缓存于应用内部目录，不生成副本文件）',
                 },
               ]}
             />
@@ -1685,33 +1685,31 @@ export default function EditPanel(props: {
                 when={srSourceDims()}
                 fallback={<span>正在读取原始尺寸…</span>}
               >
-                {(dims) => {
-                  const s = srScale();
-                  const ow = dims().w * s;
-                  const oh = dims().h * s;
-                  const mp = ((ow * oh) / 1_000_000).toFixed(1);
-                  return (
-                    <Show
-                      when={s > 1}
-                      fallback={
-                        <>
-                          <span>
-                            原图 {dims().w} × {dims().h}
-                          </span>
-                          <span class="edit-sr-dims-mp">({mp} MP)</span>
-                        </>
-                      }
-                    >
-                      <span>
-                        {dims().w} × {dims().h} →
-                      </span>
-                      <span class="edit-sr-dims-target">
-                        {ow} × {oh}
-                      </span>
-                      <span class="edit-sr-dims-mp">({mp} MP)</span>
-                    </Show>
-                  );
-                }}
+                {(dims) => (
+                  <Show
+                    when={srScale() > 1}
+                    fallback={
+                      <>
+                        <span>
+                          原图 {dims().w} × {dims().h}
+                        </span>
+                        <span class="edit-sr-dims-mp">
+                          ({((dims().w * dims().h) / 1_000_000).toFixed(1)} MP)
+                        </span>
+                      </>
+                    }
+                  >
+                    <span>
+                      {dims().w} × {dims().h} →
+                    </span>
+                    <span class="edit-sr-dims-target">
+                      {dims().w * srScale()} × {dims().h * srScale()}
+                    </span>
+                    <span class="edit-sr-dims-mp">
+                      ({((dims().w * srScale() * dims().h * srScale()) / 1_000_000).toFixed(1)} MP)
+                    </span>
+                  </Show>
+                )}
               </Show>
             </div>
             <div
@@ -1722,16 +1720,18 @@ export default function EditPanel(props: {
               }}
             >
               <span class="edit-sr-engine-dot" aria-hidden="true" />
-              <span>{srEngineStatus().text}</span>
-              <Show when={srEngineStatus().linkLabel && props.onOpenAiSettings}>
-                <button
-                  type="button"
-                  class="edit-ai-denoise-link"
-                  onClick={() => props.onOpenAiSettings?.()}
-                >
-                  {srEngineStatus().linkLabel}
-                </button>
-              </Show>
+              <div class="edit-sr-meta-body">
+                <span>{srEngineStatus().text}</span>
+                <Show when={srEngineStatus().linkLabel && props.onOpenAiSettings}>
+                  <button
+                    type="button"
+                    class="edit-sr-meta-link"
+                    onClick={() => props.onOpenAiSettings?.()}
+                  >
+                    {srEngineStatus().linkLabel}
+                  </button>
+                </Show>
+              </div>
             </div>
             <Show when={srLimitNote()}>
               {(note) => <p class="edit-sr-limit-note">{note()}</p>}

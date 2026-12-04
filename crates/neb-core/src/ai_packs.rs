@@ -661,6 +661,10 @@ impl AiPackManager {
         }
 
         crate::ort_runtime::clear_runtime_caches();
+        // Invalidate stale builtin/ONNX caches for both Super-Res and AI Denoise so the new runtime takes effect immediately.
+        crate::super_res::clear_memory_cache();
+        let _ = fs::remove_dir_all(&self.sr_cache_dir);
+        let _ = fs::remove_dir_all(&self.cache_dir);
 
         let mut snap = self.snapshot_filtered(false, true)?;
         if snap.runtime.runtime_version.is_none() {
@@ -689,6 +693,9 @@ impl AiPackManager {
             }
         }
         crate::ort_runtime::clear_runtime_caches();
+        crate::super_res::clear_memory_cache();
+        let _ = fs::remove_dir_all(&self.sr_cache_dir);
+        let _ = fs::remove_dir_all(&self.cache_dir);
         Ok(self.snapshot_filtered(false, true)?.runtime)
     }
 

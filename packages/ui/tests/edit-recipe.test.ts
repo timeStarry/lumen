@@ -4,6 +4,7 @@ import {
   applySections,
   blendRecipes,
   buildCurveLut,
+  computeSuperResExportDims,
   defaultRecipe,
   describeRecipeDiff,
   extractSections,
@@ -365,6 +366,35 @@ describe('EditRecipe helpers', () => {
         { editActive: false, cropMode: false, preferRaw: true },
       ),
     ).toBe(true);
+
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef', source_key: 'nas/DSC_0001.NEF', cache_pinned: false },
+        { editActive: true, cropMode: false, preferRaw: false },
+      ),
+    ).toBe(false);
+    expect(
+      resolveEffectivePreferRaw(
+        { kind: 'raw', extension: 'nef', source_key: 'nas/DSC_0001.NEF', cache_pinned: true },
+        { editActive: true, cropMode: false, preferRaw: false },
+      ),
+    ).toBe(true);
+
+    // computeSuperResExportDims accounts for 90-degree rotation + crop
+    const rotCropSr = normalizeRecipe({
+      super_res: { scale: 2 },
+      geometry: {
+        crop: { x: 0.25, y: 0, width: 0.5, height: 0.5 },
+        angle: 0,
+        rotate_90: 90,
+        flip_h: false,
+        flip_v: false,
+      },
+    });
+    expect(computeSuperResExportDims({ width: 6000, height: 4000 }, rotCropSr)).toEqual({
+      width: 4000,
+      height: 6000,
+    });
 
     // imageRequestKey embeds superResScale only for uncropped edit base
     const k1 = imageRequestKey({ id: 'a1' }, true, true, 1);

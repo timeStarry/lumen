@@ -282,6 +282,8 @@ impl From<anyhow::Error> for CommandError {
             "E_EXISTS_OR_IO",
             "E_EXISTS",
             "E_DOWNLOAD_REQUIRED",
+            "E_CACHE_MISS",
+            "E_CACHE_BUSY",
             // Longer codes first: matching is by prefix.
             "E_RANGE_UNSATISFIABLE",
             "E_UNSUPPORTED_CODEC",

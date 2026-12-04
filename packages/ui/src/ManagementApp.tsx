@@ -43,7 +43,11 @@ import AppShell from './AppShell';
 import LibrariesOverview from './LibrariesOverview';
 import BatchDock from './BatchDock';
 import { readEditSavePreferences, resolveSaveDestination } from './edit-preferences';
-import { readRecipeClipboard } from './edit/recipe';
+import {
+  computeSuperResExportDims,
+  normalizeRecipe,
+  readRecipeClipboard,
+} from './edit/recipe';
 import TaskPill from './TaskPill';
 import { createTaskCenter } from './tasks';
 import { chunkIds, createSelection } from './selection';
@@ -4072,14 +4076,11 @@ export default function ManagementApp() {
           const resolved = sample
             ? resolveSaveDestination(sample, readEditSavePreferences(), desktop)
             : { directory: '', createParentDir: false };
-          const srScale =
-            ids().length === 1 &&
-            (sample?.edit?.super_res?.scale === 2 || sample?.edit?.super_res?.scale === 4)
-              ? sample.edit.super_res.scale
-              : 1;
+          const sampleRecipe = sample ? normalizeRecipe(sample.edit, sample.crop) : undefined;
+          const srScale = ids().length === 1 && sampleRecipe ? sampleRecipe.super_res.scale : 1;
           const srDims =
-            srScale > 1 && sample?.width && sample?.height
-              ? { width: sample.width * srScale, height: sample.height * srScale }
+            ids().length === 1 && sampleRecipe
+              ? computeSuperResExportDims(sample, sampleRecipe)
               : undefined;
           return (
             <ExportDialog

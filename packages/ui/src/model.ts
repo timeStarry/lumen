@@ -594,7 +594,9 @@ export function cropFromPoints(
   };
 }
 export function resolveEffectivePreferRaw(
-  asset: Partial<Pick<Asset, 'kind' | 'extension' | 'source_key' | 'availability'>> | undefined,
+  asset: Partial<
+    Pick<Asset, 'kind' | 'extension' | 'source_key' | 'availability' | 'cache_pinned'>
+  > | undefined,
   options: {
     editActive?: boolean;
     cropMode?: boolean;
@@ -607,6 +609,9 @@ export function resolveEffectivePreferRaw(
   if (options.rawUnavailable || options.rawFallback) return false;
   const ext = (asset.extension || '').toLowerCase();
   if (options.editActive) {
+    // Keep remote NAS/WebDAV/S3 RAWs on streamed/embedded previews unless pinned locally,
+    // so entering Edit mode never triggers E_DOWNLOAD_REQUIRED or forces a 50MB+ download.
+    if (asset.source_key && !asset.cache_pinned) return false;
     // True RAW sensor demosaic in Darkroom for WYSIWYG parity with export; skip known embedded-only CR3.
     return ext !== 'cr3';
   }

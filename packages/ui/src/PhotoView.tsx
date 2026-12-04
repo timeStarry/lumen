@@ -9,7 +9,7 @@ import {
   onMount,
   Show,
 } from 'solid-js';
-import { execute, schedulePreview } from './api';
+import { execute, schedulePreview, subscribeAiPacksChanged } from './api';
 import { isQueueAbort, untilAborted } from './concurrency';
 import { loadImage, previewCrossOrigin, previewUrl, type PreviewTier } from './preview-url';
 import ClippingOverlay from './ClippingOverlay';
@@ -41,6 +41,8 @@ import {
 } from './edit/webgl-engine';
 import {
   acquireViewerImage,
+  clearViewerFrameCache,
+  dropViewerFrame,
   getViewerFrame,
   rememberViewerFrame,
   viewerFrameKey,
@@ -592,30 +594,51 @@ export default function PhotoView(props: {
 
   const frameCacheKey = createMemo(() => viewerFrameKey(requestKey(), props.asset));
 
+  let prevSrReadyTick = props.superResReadyTick || 0;
+  let beforeOrigController: AbortController | undefined;
+  onCleanup(() => {
+    beforeOrigController?.abort();
+  });
+  onMount(() => {
+    const unsubAi = subscribeAiPacksChanged(() => {
+      clearViewerFrameCache();
+      setFullLayer(null);
+      setReloadTick((n) => n + 1);
+    });
+    onCleanup(unsubAi);
+  });
+
   createEffect(
     on(
       [requestKey, frameCacheKey, reloadTick, () => props.superResReadyTick || 0],
-      ([key, fKey]) => {
-      const assetSnap = props.asset;
+      ([key, fKey, _tick, srTick]) => {
+        const assetSnap = props.asset;
+        if (srTick !== prevSrReadyTick) {
+          prevSrReadyTick = srTick;
+          dropViewerFrame(fKey);
+        }
 
-      clearTimers();
-      previewController?.abort();
-      fullController?.abort();
-      setFullLoading(false);
+        clearTimers();
+        previewController?.abort();
+        fullController?.abort();
+        setFullLoading(false);
 
-      const warm = getViewerFrame(fKey, assetSnap.filename);
-      if (warm) {
-        batch(() => {
-          setDisplayed({
-            requestKey: key,
-            asset: assetSnap,
-            cropMode: wantUncroppedBase(),
-            data: warm.data,
-            image: warm.image,
-          });
-          setPendingLoading(false);
-          setPastHold(false);
-          setPastSpinnerDelay(false);
+        const warm = getViewerFrame(fKey, assetSnap.filename);
+        if (warm) {
+          if (wantUncroppedBase() && activeSuperResScale() === 1) {
+            setBeforeOrigLayer({ assetId: assetSnap.id, image: warm.image });
+          }
+          batch(() => {
+            setDisplayed({
+              requestKey: key,
+              asset: assetSnap,
+              cropMode: wantUncroppedBase(),
+              data: warm.data,
+              image: warm.image,
+            });
+            setPendingLoading(false);
+            setPastHold(false);
+            setPastSpinnerDelay(false);
           setPreviewError('');
         });
         props.onPreviewStateChange?.({
@@ -739,6 +762,12 @@ export default function PhotoView(props: {
             props.onSuperResCacheMiss &&
             message.includes('E_CACHE_MISS')
           ) {
+            setPendingLoading(false);
+            props.onPreviewStateChange?.({
+              key,
+              loading: false,
+              failed: false,
+            });
             props.onSuperResCacheMiss(srScale);
             return;
           }
@@ -826,16 +855,20 @@ export default function PhotoView(props: {
     () => !showingCurrentFrame() && !previewError() && !useTargetPlaceholder() && !!displayed(),
   );
 
-  const sourceDims = createMemo(() => {
+  // Uncropped, unrotated base image dimensions (used for full-tier upgrade & GPU clamp checks).
+  const baseSourceDims = createMemo(() => {
     const frame = displayed();
-    let base: { width: number; height: number };
     if (showingCurrentFrame() && frame) {
-      base = dimsFromPreview(frame.data, props.asset, wantUncroppedBase());
-    } else if (holdingDisplayedFrame() && frame) {
-      base = dimsFromPreview(frame.data, frame.asset, frame.cropMode);
-    } else {
-      base = estimatedDimsFromAsset(props.asset, wantUncroppedBase());
+      return dimsFromPreview(frame.data, props.asset, wantUncroppedBase());
     }
+    if (holdingDisplayedFrame() && frame) {
+      return dimsFromPreview(frame.data, frame.asset, frame.cropMode);
+    }
+    return estimatedDimsFromAsset(props.asset, wantUncroppedBase());
+  });
+
+  const sourceDims = createMemo(() => {
+    const base = baseSourceDims();
     if (props.editActive && props.editRecipe) {
       const rot = props.editRecipe.geometry.rotate_90;
       const swapped = rot === 90 || rot === 270;
@@ -873,13 +906,14 @@ export default function PhotoView(props: {
   // including inside Darkroom Edit mode (clamped safely to GPU MAX_TEXTURE_SIZE).
   createEffect(() => {
     const key = requestKey();
+    const baseDims = baseSourceDims();
     const src = sourceDims();
     const frame = displayed();
     const alreadyFull =
       !!frame &&
       frame.requestKey === key &&
-      frame.data.width >= src.width &&
-      frame.data.height >= src.height;
+      frame.data.width >= baseDims.width &&
+      frame.data.height >= baseDims.height;
     const wantFull =
       !props.cropMode &&
       (!wantUncroppedBase() || !!props.editActive) &&
@@ -947,7 +981,17 @@ export default function PhotoView(props: {
         if (!disposed && !controller.signal.aborted && requestKey() === key) {
           setFullLayer({ key, image });
         }
-      } catch {
+      } catch (err) {
+        if (
+          !disposed &&
+          !controller.signal.aborted &&
+          props.editActive &&
+          (srScale === 2 || srScale === 4) &&
+          props.onSuperResCacheMiss &&
+          errorMessage(err).includes('E_CACHE_MISS')
+        ) {
+          props.onSuperResCacheMiss(srScale);
+        }
         /* Keep sharp p2560 preview on screen if full tier is cancelled or unsupported. */
       } finally {
         if (fullController === controller) setFullLoading(false);
@@ -1025,6 +1069,48 @@ export default function PhotoView(props: {
         () => undefined,
       );
     }
+  });
+
+  // When entering Darkroom on a photo that already has super_res > 1 (or after cache eviction),
+  // silently load a 1× uncropped p2560 reference frame so `\` / `Y` compare always compares real 1× vs 2×/4×.
+  createEffect(() => {
+    const sr = activeSuperResScale();
+    const assetSnap = props.asset;
+    const preferRaw = effectivePreferRaw();
+    if (!props.editActive || sr <= 1 || beforeOrigLayer()?.assetId === assetSnap.id) {
+      beforeOrigController?.abort();
+      return;
+    }
+    beforeOrigController?.abort();
+    const controller = (beforeOrigController = new AbortController());
+    const id = assetSnap.id;
+    const revision = assetSnap.preview_revision || 0;
+    const lane = {
+      source: assetSnap.source_key ? ('remote' as const) : ('local' as const),
+      priority: 'viewer' as const,
+      signal: controller.signal,
+    };
+    void (async () => {
+      try {
+        await execute<Preview>(
+          'asset.preview',
+          {
+            id,
+            tier: 'p2560',
+            uncropped: true,
+            ...(preferRaw ? { prefer_raw: true } : {}),
+          },
+          lane,
+        );
+        const url = await previewUrl({ id, preview_revision: revision }, 'p2560', true, preferRaw, 1);
+        const image = await acquireViewerImage(url, assetSnap.filename, lane);
+        if (!disposed && !controller.signal.aborted && props.asset.id === id) {
+          setBeforeOrigLayer({ assetId: id, image });
+        }
+      } catch {
+        /* Optional 1× reference fetch is best-effort. */
+      }
+    })();
   });
 
   // Sync optional 1× original comparison texture for `\` and `Y` split compare when super-res is active.
@@ -1403,7 +1489,7 @@ export default function PhotoView(props: {
             </Show>
             <Show when={props.showBefore && useWebglCanvas()}>
               <div class="crop-angle-pill" data-testid="before-badge">
-                {activeSuperResScale() > 1
+                {activeSuperResScale() > 1 && beforeOrigLayer()?.assetId === props.asset.id
                   ? '原图预览（未超分 · 松开 \\ 返回）'
                   : '原图预览（松开 \\ 返回）'}
               </div>
@@ -1579,9 +1665,11 @@ export default function PhotoView(props: {
           <Show when={props.editActive && !props.cropMode && showingCurrentFrame()}>
             {(() => {
               const badge = createMemo(() => {
+                engineRev();
                 const sr = activeSuperResScale();
                 const isRaw = props.asset.kind === 'raw';
                 const frame = displayed();
+                const baseDims = baseSourceDims();
                 const src = sourceDims();
                 const decodedSrc = frame?.data.source;
                 const isFallbackEmbedded =
@@ -1589,18 +1677,18 @@ export default function PhotoView(props: {
                 const isFullLoaded =
                   fullLayer()?.key === requestKey() ||
                   (!!frame &&
-                    frame.data.width >= src.width &&
-                    frame.data.height >= src.height);
+                    frame.data.width >= baseDims.width &&
+                    frame.data.height >= baseDims.height);
                 const glMax = engine ? engine.getMaxTextureSize() : 8192;
-                const gpuClamped = sr > 1 && Math.max(src.width, src.height) > glMax;
+                const gpuClamped = sr > 1 && Math.max(baseDims.width, baseDims.height) > glMax;
                 if (sr > 1) {
                   const prefix = isRaw ? (isFallbackEmbedded ? '内嵌' : 'RAW') : '';
                   const label = fullLoading()
                     ? `${prefix ? `${prefix} · ` : ''}${sr}× 升阶…`
                     : `${prefix ? `${prefix} · ` : ''}${sr}× 超分`;
                   const tooltip = gpuClamped
-                    ? `已启用 ${sr}× 无损超分辨率（逻辑输出 ${src.width} × ${src.height}；暗房预览按显卡纹理上限 ${glMax}px 呈现，导出保留完整超分尺寸）`
-                    : `已启用 ${sr}× 无损超分辨率（输出 ${src.width} × ${src.height}，受管缓存自动复用，导出自动生效）`;
+                    ? `已启用 ${sr}× 无损超分辨率（逻辑输出 ${baseDims.width} × ${baseDims.height}；暗房预览按显卡纹理上限 ${glMax}px 呈现，导出保留完整超分尺寸）`
+                    : `已启用 ${sr}× 无损超分辨率（输出 ${src.width} × ${src.height}，自动复用内部缓存，导出自动生效）`;
                   return { label, tooltip, superRes: true, fallback: false, loading: fullLoading() };
                 }
                 if (isRaw) {

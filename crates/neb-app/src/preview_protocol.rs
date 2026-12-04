@@ -119,6 +119,12 @@ pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
     if !valid_revision(rev) {
         return Err("Revision must be digits");
     }
+    if (super_res_scale > 1 || max_edge.is_some()) && !uncropped {
+        return Err("Super-resolution preview modifiers require uncropped base");
+    }
+    if max_edge.is_some() && super_res_scale == 1 {
+        return Err("max_edge modifier requires super-resolution scale");
+    }
     Ok(PreviewRequest {
         id: id.to_owned(),
         tier,
@@ -500,6 +506,8 @@ mod tests {
             "/a/t512/2/1",
             "/a/t512/0",
             "/a/t512/0/1/extra",
+            "/a/p2560/0/1/sr2",
+            "/a/p2560/1/1/max4096",
             "/a b/t512/0/1",
             "/a%20b/t512/0/1",
             "/a/t512/0/x",
@@ -518,6 +526,7 @@ mod tests {
         for (code, status) in [
             ("E_NOT_FOUND", 404),
             ("E_DOWNLOAD_REQUIRED", 409),
+            ("E_CACHE_MISS", 409),
             ("E_UNSUPPORTED_CODEC", 415),
             ("E_CACHE_BUSY", 503),
             ("E_WORKER", 503),
@@ -586,6 +595,20 @@ mod tests {
         let missing = respond(&missing, None, &service);
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(missing.headers()[header::CONTENT_TYPE], "application/json");
+
+        // Uncached super-resolution base must fail fast with HTTP 409 + E_CACHE_MISS
+        let cold_sr = PreviewRequest {
+            id: asset["id"].as_str().unwrap().into(),
+            tier: PreviewTier::P2560,
+            uncropped: true,
+            prefer_raw: false,
+            super_res_scale: 2,
+            max_edge: None,
+        };
+        let sr_resp = respond(&cold_sr, None, &service);
+        assert_eq!(sr_resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(sr_resp.body()).unwrap();
+        assert_eq!(body["code"].as_str(), Some("E_CACHE_MISS"));
         assert_eq!(error_code(&missing), "E_NOT_FOUND");
     }
 
