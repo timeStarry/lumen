@@ -646,6 +646,63 @@ impl Service {
                 }
                 return Ok(cascaded);
             }
+            // Fast path for grid/filmstrip thumbnails after editing: reuse an already-cached
+            // uncropped p2560 base preview in memory/disk instead of re-reading and re-demosaicing
+            // the 25MB+ RAW file from disk/SMB on every slider auto-save.
+            if !uncropped && tier.is_grid() {
+                if let Some(recipe) = asset
+                    .effective_edit()
+                    .filter(|r| {
+                        r.has_non_crop_edits()
+                            && r.super_res.scale == 1
+                            && r.detail.denoise_mode != "ai"
+                    })
+                {
+                    if let Ok((_, uncropped_fp)) =
+                        self.core.preview_fingerprint_with_path(&asset.id, true)
+                    {
+                        let base_modes: &[bool] = if asset.kind == "raw" {
+                            &[true, false]
+                        } else {
+                            &[false]
+                        };
+                        'local_base: for &mode_raw in base_modes {
+                            let base_key = Self::format_local_preview_key(
+                                asset,
+                                &uncropped_fp,
+                                PreviewTier::P2560,
+                                mode_raw,
+                            );
+                            let base_hit = if memory_only {
+                                self.previews.get(&base_key)
+                            } else {
+                                self.stored_preview(&base_key, true)?
+                            };
+                            if let Some(base_img) = base_hit {
+                                if let Ok((jpeg, w, h)) = neb_core::apply_edit_to_preview_jpeg(
+                                    &base_img.jpeg,
+                                    &recipe,
+                                    PreviewTier::P2560.jpeg_quality(),
+                                ) {
+                                    let mut edited = (*base_img).clone();
+                                    edited.jpeg = jpeg;
+                                    edited.width = w;
+                                    edited.height = h;
+                                    if let Ok(down) = neb_core::downsample_preview(&edited, tier) {
+                                        let arc = Arc::new(down);
+                                        self.previews.put(key.clone(), Arc::clone(&arc));
+                                        if !memory_only {
+                                            self.persist_local_preview(key, &arc);
+                                        }
+                                        return Ok(arc);
+                                    }
+                                }
+                                break 'local_base;
+                            }
+                        }
+                    }
+                }
+            }
             let image = self.core.preview_image_for_resolved(
                 asset,
                 &resolved_path,
@@ -684,6 +741,59 @@ impl Service {
             }
             self.previews.put(key, Arc::clone(&cascaded));
             return Ok(cascaded);
+        }
+
+        // Fast path for remote edited previews: reuse any locally cached uncropped base preview
+        // (e.g. p2560 already fetched when opening/editing the photo) and apply the EditRecipe
+        // locally in ~5ms instead of re-downloading the photo from NAS/WebDAV/S3 on every edit.
+        if !uncropped && !prefer_raw {
+            if let Some(recipe) = asset
+                .effective_edit()
+                .filter(neb_core::EditRecipe::has_non_crop_edits)
+            {
+                let candidate_tiers = match tier {
+                    PreviewTier::Full => &[PreviewTier::Full, PreviewTier::P2560][..],
+                    PreviewTier::P2560 => &[PreviewTier::P2560, PreviewTier::Full][..],
+                    PreviewTier::T1024 => &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::Full][..],
+                    PreviewTier::T512 => &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::T512][..],
+                    PreviewTier::T256 => {
+                        &[PreviewTier::P2560, PreviewTier::T1024, PreviewTier::T512, PreviewTier::T256][..]
+                    }
+                };
+                for &cand in candidate_tiers {
+                    let base_key = self.preview_key_with_mode(asset, cand, true, false)?;
+                    let cached_base = if memory_only {
+                        self.previews.get(&base_key)
+                    } else {
+                        self.stored_preview(&base_key, false)?
+                    };
+                    if let Some(base_img) = cached_base {
+                        if let Ok((jpeg, w, h)) = neb_core::apply_edit_to_preview_jpeg(
+                            &base_img.jpeg,
+                            &recipe,
+                            tier.jpeg_quality(),
+                        ) {
+                            let mut edited = (*base_img).clone();
+                            edited.jpeg = jpeg;
+                            edited.width = w;
+                            edited.height = h;
+                            let final_img = if tier != cand
+                                && edited.width.max(edited.height) > tier.pixels()
+                            {
+                                neb_core::downsample_preview(&edited, tier).unwrap_or(edited)
+                            } else {
+                                edited
+                            };
+                            let arc = Arc::new(final_img);
+                            if !memory_only {
+                                let _ = self.cache.preview_put(&key, &arc.to_envelope());
+                            }
+                            self.previews.put(key, Arc::clone(&arc));
+                            return Ok(arc);
+                        }
+                    }
+                }
+            }
         }
 
         let priority = if tier.is_grid() {
@@ -783,6 +893,18 @@ impl Service {
                 .effective_edit()
                 .filter(neb_core::EditRecipe::has_non_crop_edits)
             {
+                // Persist the uncropped base preview locally before baking edits so subsequent
+                // slider tweaks or re-renders reuse it in ~5ms with zero network round-trips.
+                if let Ok(fresh_base) = self.core.asset(&asset.id) {
+                    if let Ok(base_key) =
+                        self.preview_key_with_mode(&fresh_base, tier, true, prefer_raw)
+                    {
+                        if !memory_only {
+                            let _ = self.cache.preview_put(&base_key, &image.to_envelope());
+                        }
+                        self.previews.put(base_key, Arc::clone(&image));
+                    }
+                }
                 if let Ok((jpeg, w, h)) =
                     neb_core::apply_edit_to_preview_jpeg(&image.jpeg, &recipe, tier.jpeg_quality())
                 {

@@ -20,14 +20,14 @@ export function gridTier(thumbSize: number, devicePixelRatio: number): PreviewTi
  * Browser demo: a cached `blob:` URL, produced asynchronously.
  */
 export function previewUrl(
-  asset: Pick<Asset, 'id' | 'preview_revision'>,
+  asset: Pick<Asset, 'id' | 'preview_revision' | 'source_revision'>,
   tier: PreviewTier,
   uncropped = false,
   preferRaw = false,
   superResScale: 1 | 2 | 4 = 1,
   maxEdge?: number,
 ): string | Promise<string> {
-  const revision = asset.preview_revision || 0;
+  const revision = uncropped ? asset.source_revision || 0 : asset.preview_revision || 0;
   if (!isTauri())
     return demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw, superResScale);
   const rawSeg = preferRaw ? '/raw' : '';

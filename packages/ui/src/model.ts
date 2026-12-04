@@ -156,8 +156,10 @@ export interface Asset {
   source_key?: string | null;
   cache_pinned?: boolean;
   cache_update_available?: boolean;
-  /** Client-side refresh token; never persisted to the catalog. */
+  /** Client-side refresh token for rendered previews (bumped on edit/crop/refresh); never persisted. */
   preview_revision?: number;
+  /** Client-side refresh token for raw uncropped source pixels (bumped ONLY on asset.refresh). */
+  source_revision?: number;
   variants?: PairVariant[];
 }
 export type Flag = 'none' | 'pick' | 'reject';
@@ -620,7 +622,7 @@ export function resolveEffectivePreferRaw(
 }
 
 export function imageRequestKey(
-  asset: Pick<Asset, 'id' | 'crop' | 'edit' | 'preview_revision'>,
+  asset: Pick<Asset, 'id' | 'crop' | 'edit' | 'preview_revision' | 'source_revision'>,
   uncropped = false,
   preferRaw = false,
   superResScale: 1 | 2 | 4 = 1,
@@ -631,7 +633,8 @@ export function imageRequestKey(
     crop: uncropped ? null : asset.crop || null,
     ...(uncropped || !asset.edit ? {} : { edit: asset.edit }),
     uncropped,
-    revision: asset.preview_revision || 0,
+    // Uncropped Darkroom base pixels never change on edit/crop auto-saves — only on source refresh.
+    revision: uncropped ? asset.source_revision || 0 : asset.preview_revision || 0,
     ...(preferRaw ? { preferRaw: true } : {}),
     ...(sr > 1 ? { sr } : {}),
   });

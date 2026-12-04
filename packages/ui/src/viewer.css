@@ -329,50 +329,62 @@
   width: 1px;
   background: var(--nl-line);
 }
-.zoom-controls > span:not(.divider):not(.zoom-base-badge) {
+.zoom-controls > span:not(.divider):not(.zoom-base-indicator) {
   min-width: 44px;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
-.zoom-controls > .zoom-base-badge {
+.zoom-controls > .zoom-base-indicator {
   display: inline-flex;
   align-items: center;
-  gap: var(--nl-s-1);
-  min-width: 0;
-  max-width: 148px;
-  height: 22px;
-  padding: 0 var(--nl-s-1);
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  min-width: 26px;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: var(--nl-r-xs);
   color: var(--nl-v-text-2);
-  font-family: var(--nl-mono);
-  font-size: var(--nl-t-11);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
+  cursor: default;
   user-select: none;
+  transition:
+    background-color var(--nl-d-fast) var(--nl-ease),
+    color var(--nl-d-fast) var(--nl-ease);
 }
-.zoom-controls > .zoom-base-badge > span:not(.spinner) {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.zoom-controls > .zoom-base-indicator:hover,
+.zoom-controls > .zoom-base-indicator:focus-visible {
+  background: var(--nl-v-hover);
+  color: var(--nl-v-text);
 }
-.zoom-controls > .zoom-base-badge.is-super-res {
-  padding: 0 var(--nl-s-2);
+.zoom-controls > .zoom-base-indicator:focus-visible {
+  outline: 2px solid var(--nl-v-ring);
+  outline-offset: -2px;
+}
+.zoom-controls > .zoom-base-indicator.is-full {
+  color: var(--nl-v-text);
+}
+.zoom-controls > .zoom-base-indicator.is-proxy {
+  color: var(--nl-v-text-3);
+}
+.zoom-controls > .zoom-base-indicator.is-super-res {
   border-color: var(--nl-v-line);
   background: var(--nl-tint-recipe);
   color: var(--nl-v-recipe);
-  font-weight: 500;
 }
-.zoom-controls > .zoom-base-badge.is-fallback {
+.zoom-controls > .zoom-base-indicator.is-super-res:hover,
+.zoom-controls > .zoom-base-indicator.is-super-res:focus-visible {
+  color: var(--nl-v-recipe);
+}
+.zoom-controls > .zoom-base-indicator.is-fallback {
   color: var(--nl-warn);
 }
-.zoom-controls > .zoom-base-badge .spinner.small {
-  width: 10px;
-  height: 10px;
+.zoom-controls > .zoom-base-indicator.is-fallback:hover,
+.zoom-controls > .zoom-base-indicator.is-fallback:focus-visible {
+  color: var(--nl-warn);
+}
+.zoom-controls > .zoom-base-indicator .spinner.small {
+  width: 12px;
+  height: 12px;
   border-width: 1.5px;
 }
 .viewer-raw-decode-pill {

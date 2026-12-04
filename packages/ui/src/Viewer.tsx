@@ -474,6 +474,7 @@ export default function Viewer(props: {
   let request = 0;
   let focusRequest = 0;
   const revisions = new Map<string, number>();
+  const sourceRevisions = new Map<string, number>();
   const focusCache = new Map<string, Promise<FocusInfo>>();
   // Between cold unindexed photos asset() may still be empty: fill the stage with a decoded thumb.
   const stagePlaceholder = () => {
@@ -707,7 +708,12 @@ export default function Viewer(props: {
         ? { ...known, rating: pending.rating, flag: pending.flag }
         : known;
       const rev = revisions.get(nextId) ?? immediate.preview_revision;
-      setAsset({ ...immediate, ...(rev !== undefined ? { preview_revision: rev } : {}) });
+      const srcRev = sourceRevisions.get(nextId) ?? immediate.source_revision;
+      setAsset({
+        ...immediate,
+        ...(rev !== undefined ? { preview_revision: rev } : {}),
+        ...(srcRev !== undefined ? { source_revision: srcRev } : {}),
+      });
       setCrop({ ...(immediate.crop || fullCrop) });
       const immediateNorm = normalizeRecipe(immediate.edit, immediate.crop);
       setEditRecipe(immediateNorm);
@@ -767,6 +773,7 @@ export default function Viewer(props: {
           }
         }
         const rev = revisions.get(next.id) ?? next.preview_revision;
+        const srcRev = sourceRevisions.get(next.id) ?? next.source_revision;
         setAsset((previous) => {
           const keepEnrichedMeta =
             previous?.id === next.id &&
@@ -778,6 +785,7 @@ export default function Viewer(props: {
             height: next.height || (previous?.id === next.id ? previous.height : undefined),
             metadata: keepEnrichedMeta ? previous!.metadata : next.metadata,
             ...(rev !== undefined ? { preview_revision: rev } : {}),
+            ...(srcRev !== undefined ? { source_revision: srcRev } : {}),
           };
         });
         setCrop({ ...(next.crop || fullCrop) });
@@ -2027,9 +2035,13 @@ export default function Viewer(props: {
     change: 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'edit' | 'refresh',
   ) {
     const revision =
-      change === 'crop' || change === 'edit'
+      change === 'crop' || change === 'edit' || change === 'refresh'
         ? Date.now()
         : updated.preview_revision || revisions.get(updated.id);
+    const sourceRevision =
+      change === 'refresh'
+        ? Date.now()
+        : updated.source_revision || sourceRevisions.get(updated.id);
     const prevKnown = items()[updated.id] ?? (asset()?.id === updated.id ? asset() : undefined);
     const mergedVariants = (updated.variants ?? prevKnown?.variants)?.map((v) =>
       v.id === updated.id
@@ -2039,9 +2051,11 @@ export default function Viewer(props: {
     updated = {
       ...updated,
       preview_revision: revision,
+      ...(sourceRevision !== undefined ? { source_revision: sourceRevision } : {}),
       ...(mergedVariants ? { variants: mergedVariants } : {}),
     };
     if (revision) revisions.set(updated.id, revision);
+    if (sourceRevision !== undefined) sourceRevisions.set(updated.id, sourceRevision);
     if (updated.id === id()) setAsset(updated);
     if (items()[updated.id]) remember([updated]);
     // Keep the queue slot's cached `variants` in sync when editing a companion half (e.g. JPG while RAW is slot)

@@ -396,8 +396,18 @@ describe('EditRecipe helpers', () => {
       height: 6000,
     });
 
-    // imageRequestKey embeds superResScale only for uncropped edit base
-    const k1 = imageRequestKey({ id: 'a1' }, true, true, 1);
+    // imageRequestKey embeds superResScale only for uncropped edit base, and ignores edit preview_revision
+    // bumps while uncropped so slider auto-saves never reload the Darkroom base frame.
+    const k1 = imageRequestKey({ id: 'a1', preview_revision: 1 }, true, true, 1);
+    const k1AfterAutoSave = imageRequestKey({ id: 'a1', preview_revision: 999 }, true, true, 1);
+    const k1AfterSourceRefresh = imageRequestKey(
+      { id: 'a1', preview_revision: 999, source_revision: 42 },
+      true,
+      true,
+      1,
+    );
+    expect(k1AfterAutoSave).toBe(k1);
+    expect(k1AfterSourceRefresh).not.toBe(k1);
     const k2 = imageRequestKey({ id: 'a1' }, true, true, 2);
     const kCropped = imageRequestKey({ id: 'a1' }, false, false, 2);
     expect(k1).not.toBe(k2);

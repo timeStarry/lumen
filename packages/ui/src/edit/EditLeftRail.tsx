@@ -191,16 +191,19 @@ export default function EditLeftRail(props: {
   }
 
   const assetId = createMemo(() => props.asset.id);
-  const thumbKey = createMemo(() => `${props.asset.id}:${props.asset.preview_revision ?? 0}`);
+  const thumbKey = createMemo(() => `${props.asset.id}:${props.asset.source_revision ?? 0}`);
 
   createEffect(
     on(thumbKey, () => {
       const id = props.asset.id;
       const rev = props.asset.preview_revision;
+      const srcRev = props.asset.source_revision;
       const cached = decodedThumbnail({ id, preview_revision: rev });
       if (cached) setThumbSrc(cached);
       let alive = true;
-      void Promise.resolve(previewUrl({ id, preview_revision: rev }, 't512')).then(
+      void Promise.resolve(
+        previewUrl({ id, preview_revision: rev, source_revision: srcRev }, 't512', true),
+      ).then(
         (url) => {
           if (alive) setThumbSrc(url);
         },

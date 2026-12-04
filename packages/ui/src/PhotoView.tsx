@@ -696,7 +696,11 @@ export default function PhotoView(props: {
             lane,
           );
           const url = await previewUrl(
-            { id, preview_revision: revision },
+            {
+              id,
+              preview_revision: revision,
+              source_revision: assetSnap.source_revision || 0,
+            },
             data.tier || 'p2560',
             uncropped,
             !!preferRaw,
@@ -963,7 +967,11 @@ export default function PhotoView(props: {
           lane,
         );
         const url = await previewUrl(
-          { id: props.asset.id, preview_revision: revision },
+          {
+            id: props.asset.id,
+            preview_revision: revision,
+            source_revision: props.asset.source_revision || 0,
+          },
           'full',
           uncropped,
           preferRaw,
@@ -1102,7 +1110,17 @@ export default function PhotoView(props: {
           },
           lane,
         );
-        const url = await previewUrl({ id, preview_revision: revision }, 'p2560', true, preferRaw, 1);
+        const url = await previewUrl(
+          {
+            id,
+            preview_revision: revision,
+            source_revision: assetSnap.source_revision || 0,
+          },
+          'p2560',
+          true,
+          preferRaw,
+          1,
+        );
         const image = await acquireViewerImage(url, assetSnap.filename, lane);
         if (!disposed && !controller.signal.aborted && props.asset.id === id) {
           setBeforeOrigLayer({ assetId: id, image });
@@ -1668,6 +1686,7 @@ export default function PhotoView(props: {
                 engineRev();
                 const sr = activeSuperResScale();
                 const isRaw = props.asset.kind === 'raw';
+                const isRemoteUnpinned = Boolean(props.asset.source_key && !props.asset.cache_pinned);
                 const frame = displayed();
                 const baseDims = baseSourceDims();
                 const src = sourceDims();
@@ -1682,60 +1701,66 @@ export default function PhotoView(props: {
                 const glMax = engine ? engine.getMaxTextureSize() : 8192;
                 const gpuClamped = sr > 1 && Math.max(baseDims.width, baseDims.height) > glMax;
                 if (sr > 1) {
-                  const prefix = isRaw ? (isFallbackEmbedded ? '内嵌' : 'RAW') : '';
-                  const label = fullLoading()
-                    ? `${prefix ? `${prefix} · ` : ''}${sr}× 升阶…`
-                    : `${prefix ? `${prefix} · ` : ''}${sr}× 超分`;
-                  const tooltip = gpuClamped
-                    ? `已启用 ${sr}× 无损超分辨率（逻辑输出 ${baseDims.width} × ${baseDims.height}；暗房预览按显卡纹理上限 ${glMax}px 呈现，导出保留完整超分尺寸）`
-                    : `已启用 ${sr}× 无损超分辨率（输出 ${src.width} × ${src.height}，自动复用内部缓存，导出自动生效）`;
-                  return { label, tooltip, superRes: true, fallback: false, loading: fullLoading() };
+                  const tooltip = fullLoading()
+                    ? `正在后台升阶 ${sr}× 超分辨率底图（${baseDims.width} × ${baseDims.height}）…`
+                    : gpuClamped
+                      ? `${sr}× 无损超分辨率（输出 ${baseDims.width} × ${baseDims.height}；暗房预览按显卡纹理上限 ${glMax}px 呈现，导出保留完整尺寸）`
+                      : `${sr}× 无损超分辨率（输出 ${src.width} × ${src.height}，导出自动生效）`;
+                  return {
+                    icon: 'sparkles' as const,
+                    tooltip,
+                    tone: 'super-res' as const,
+                    loading: fullLoading(),
+                  };
                 }
                 if (isRaw) {
                   if (isFallbackEmbedded) {
+                    if (isRemoteUnpinned) {
+                      return {
+                        icon: 'cloud' as const,
+                        tooltip: `远端 RAW 内嵌预览（${baseDims.width} × ${baseDims.height}）· 极速编辑，导出时按需读取原片`,
+                        tone: 'neutral' as const,
+                        loading: fullLoading(),
+                      };
+                    }
                     return {
-                      label: isFullLoaded ? '内嵌预览 · 全尺寸' : '内嵌预览 · 2560px',
-                      tooltip: '此 RAW 暂不支持传感器显影，当前基于相机内嵌预览编辑',
-                      superRes: false,
-                      fallback: true,
+                      icon: 'alert-circle' as const,
+                      tooltip: `相机内嵌预览（${baseDims.width} × ${baseDims.height}）· 此 RAW 暂不支持传感器原始显影`,
+                      tone: 'fallback' as const,
                       loading: fullLoading(),
                     };
                   }
                   if (fullLoading()) {
                     return {
-                      label: 'RAW · 升阶全尺寸…',
+                      icon: 'aperture' as const,
                       tooltip: `正在后台加载真 RAW 全尺寸底图（${src.width} × ${src.height}），不阻塞当前调色`,
-                      superRes: false,
-                      fallback: false,
+                      tone: 'neutral' as const,
                       loading: true,
                     };
                   }
                   return {
-                    label: isFullLoaded ? 'RAW · 全尺寸' : 'RAW · 2560px',
+                    icon: 'aperture' as const,
                     tooltip: isFullLoaded
-                      ? `真 RAW 传感器显影 · 1:1 全尺寸（${src.width} × ${src.height}），与导出管线完全一致`
-                      : `真 RAW 传感器显影 · 2560px 编辑代理，放大至 1:1 自动切换全尺寸，导出始终使用完整原片`,
-                    superRes: false,
-                    fallback: false,
+                      ? `真 RAW 传感器显影 · 全尺寸（${src.width} × ${src.height}），与导出一致`
+                      : `真 RAW 传感器显影 · 2560px 暗房代理（放大至 1:1 自动加载全尺寸）`,
+                    tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                     loading: false,
                   };
                 }
                 if (fullLoading()) {
                   return {
-                    label: '升阶全尺寸…',
+                    icon: 'photo' as const,
                     tooltip: `正在后台加载全尺寸底图（${src.width} × ${src.height}）`,
-                    superRes: false,
-                    fallback: false,
+                    tone: 'neutral' as const,
                     loading: true,
                   };
                 }
                 return {
-                  label: isFullLoaded ? '全尺寸' : '2560px 代理',
+                  icon: 'photo' as const,
                   tooltip: isFullLoaded
                     ? `原图全尺寸底图（${src.width} × ${src.height}）`
-                    : `2560px 编辑代理，放大至 1:1 自动加载全尺寸原图（${src.width} × ${src.height}）`,
-                  superRes: false,
-                  fallback: false,
+                    : `2560px 编辑代理（放大至 1:1 自动加载全尺寸 ${src.width} × ${src.height}）`,
+                  tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                   loading: false,
                 };
               });
@@ -1743,18 +1768,27 @@ export default function PhotoView(props: {
                 <>
                   <span class="divider" />
                   <span
-                    class="zoom-base-badge"
+                    class="zoom-base-indicator"
                     classList={{
-                      'is-super-res': badge().superRes,
-                      'is-fallback': badge().fallback,
+                      'is-super-res': badge().tone === 'super-res',
+                      'is-fallback': badge().tone === 'fallback',
+                      'is-full': badge().tone === 'full',
+                      'is-proxy': badge().tone === 'proxy',
                     }}
-                    title={badge().tooltip}
+                    tabIndex={0}
+                    role="status"
+                    aria-label={badge().tooltip}
+                    data-tooltip={badge().tooltip}
+                    data-tip-side="top"
+                    data-tip-align="end"
                     data-testid="edit-base-badge"
                   >
-                    <Show when={badge().loading}>
-                      <span class="spinner small" aria-hidden="true" />
+                    <Show
+                      when={!badge().loading}
+                      fallback={<span class="spinner small" aria-hidden="true" />}
+                    >
+                      <Icon name={badge().icon} size={14} />
                     </Show>
-                    <span>{badge().label}</span>
                   </span>
                 </>
               );

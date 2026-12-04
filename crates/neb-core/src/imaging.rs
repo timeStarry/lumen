@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use exif::{In, Tag};
 use image::{
     codecs::jpeg::JpegEncoder, metadata::Orientation, DynamicImage, ImageDecoder, ImageEncoder,
-    ImageReader, Rgb, RgbImage,
+    ImageReader, RgbImage,
 };
 use serde_json::{json, Value};
 
@@ -746,9 +746,26 @@ fn render_sensor(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, u8
     Ok((develop_raw(&raw, max_side)?, orientation, full_w, full_h))
 }
 
+fn srgb_encode_lut() -> &'static [u8; 4097] {
+    static LUT: std::sync::OnceLock<[u8; 4097]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0_u8; 4097];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let linear = (i as f32) / 4096.0;
+            let encoded = if linear <= 0.0031308 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (encoded * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        table
+    })
+}
+
 /// Deliberately simple, deterministic RAW development: channel-specific black /
-/// white correction, camera white balance, bilinear neighborhood demosaic, camera
-/// matrix to linear sRGB and the sRGB transfer curve. No embedded JPEG is used.
+/// white correction, camera white balance, row-parallel bilinear neighborhood demosaic,
+/// camera matrix to linear sRGB and a 12-bit sRGB transfer LUT. No embedded JPEG is used.
 fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<DynamicImage> {
     let (full_width, full_height) = raw_dimensions(raw)?;
     check_dimensions(full_width, full_height)?;
@@ -778,6 +795,18 @@ fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<Dynam
         data_len >= sample_count,
         "E_DECODE: RAW sensor data is truncated"
     );
+    let monochrome = raw.is_monochrome();
+    // Validate CFA plane indices up front so the parallel pixel loop stays branch-minimal.
+    if raw.cpp != 3 && !monochrome {
+        for cy in 0..raw.cfa.height {
+            for cx in 0..raw.cfa.width {
+                ensure!(
+                    raw.cfa.color_at(cy, cx) < 4,
+                    "E_UNSUPPORTED_CODEC: RAW color plane is unsupported"
+                );
+            }
+        }
+    }
     let mut wb = raw.wb_coeffs;
     if wb[..3].iter().any(|v| !v.is_finite() || *v <= 0.0) {
         wb = raw.neutralwb();
@@ -808,83 +837,112 @@ fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<Dynam
         }
     }
     let valid_matrix = camera_srgb.iter().flatten().all(|v| v.is_finite());
-    let sample = |row: usize, col: usize, channel: usize| -> f32 {
-        let index =
-            (row * raw.width + col) * raw.cpp + if raw.cpp == 3 { channel.min(2) } else { 0 };
-        let value = match &raw.data {
-            rawloader::RawImageData::Integer(v) => f32::from(v[index]),
-            rawloader::RawImageData::Float(v) => v[index],
-        };
-        let black = f32::from(raw.blacklevels[channel]);
-        let range = f32::from(raw.whitelevels[channel]).max(black + 1.0) - black;
-        ((value - black) / range).max(0.0) * wb[channel]
-    };
-    let monochrome = raw.is_monochrome();
+    let mut inv_range_wb = [0.0_f32; 4];
+    let mut black_f = [0.0_f32; 4];
+    for c in 0..4 {
+        let black = f32::from(raw.blacklevels[c]);
+        let range = f32::from(raw.whitelevels[c]).max(black + 1.0) - black;
+        black_f[c] = black;
+        inv_range_wb[c] = wb[c] / range;
+    }
     let radius = if raw.cfa.width > 2 || raw.cfa.height > 2 {
         3
     } else {
         1
     };
     let [top, _, _, left] = raw.crops;
-    let mut output = RgbImage::new(width, height);
-    for (x, y, pixel) in output.enumerate_pixels_mut() {
-        // Demosaic only requested preview sample locations. A thumbnail of a
-        // 100 MP RAW must not allocate or process a second full RGB frame.
-        let row = ((u64::from(y) * u64::from(full_height)) / u64::from(height)) as usize + top;
-        let col = ((u64::from(x) * u64::from(full_width)) / u64::from(width)) as usize + left;
-        let camera = if raw.cpp == 3 {
-            [
-                sample(row, col, 0),
-                sample(row, col, 1),
-                sample(row, col, 2),
-                0.0,
-            ]
-        } else if monochrome {
-            [sample(row, col, 0); 4]
-        } else {
-            let mut sum = [0.0_f32; 4];
-            let mut count = [0.0_f32; 4];
-            for sy in row.saturating_sub(radius)..=(row + radius).min(raw.height - 1) {
-                for sx in col.saturating_sub(radius)..=(col + radius).min(raw.width - 1) {
-                    let channel = raw.cfa.color_at(sy, sx);
-                    ensure!(
-                        channel < 4,
-                        "E_UNSUPPORTED_CODEC: RAW color plane is unsupported"
-                    );
-                    sum[channel] += sample(sy, sx, channel);
-                    count[channel] += 1.0;
-                }
-            }
-            for channel in 0..4 {
-                if count[channel] > 0.0 {
-                    sum[channel] /= count[channel];
-                }
-            }
-            let own = raw.cfa.color_at(row, col);
-            sum[own] = sample(row, col, own);
-            sum
+    let lut = srgb_encode_lut();
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let row_bytes = w_usize * 3;
+    let mut buf = vec![0_u8; row_bytes * h_usize];
+
+    let process_rows = |start_y: usize, slice: &mut [u8]| {
+        let sample = |row: usize, col: usize, channel: usize| -> f32 {
+            let index =
+                (row * raw.width + col) * raw.cpp + if raw.cpp == 3 { channel.min(2) } else { 0 };
+            let value = match &raw.data {
+                rawloader::RawImageData::Integer(v) => f32::from(v[index]),
+                rawloader::RawImageData::Float(v) => v[index],
+            };
+            (value - black_f[channel]).max(0.0) * inv_range_wb[channel]
         };
-        let mut rgb = [0_u8; 3];
-        for channel in 0..3 {
-            let linear = if monochrome {
-                camera[0]
-            } else if valid_matrix {
-                (0..4)
-                    .map(|c| camera_srgb[channel][c] * camera[c])
-                    .sum::<f32>()
-            } else {
-                camera[channel]
-            };
-            let linear = linear.clamp(0.0, 1.0);
-            let encoded = if linear <= 0.0031308 {
-                12.92 * linear
-            } else {
-                1.055 * linear.powf(1.0 / 2.4) - 0.055
-            };
-            rgb[channel] = (encoded * 255.0).round().clamp(0.0, 255.0) as u8;
+        for (local_y, out_row) in slice.chunks_exact_mut(row_bytes).enumerate() {
+            let y = (start_y + local_y) as u32;
+            let row = ((u64::from(y) * u64::from(full_height)) / u64::from(height)) as usize + top;
+            let sy_min = row.saturating_sub(radius);
+            let sy_max = (row + radius).min(raw.height - 1);
+            for x in 0..width {
+                let col =
+                    ((u64::from(x) * u64::from(full_width)) / u64::from(width)) as usize + left;
+                let camera = if raw.cpp == 3 {
+                    [
+                        sample(row, col, 0),
+                        sample(row, col, 1),
+                        sample(row, col, 2),
+                        0.0,
+                    ]
+                } else if monochrome {
+                    [sample(row, col, 0); 4]
+                } else {
+                    let mut sum = [0.0_f32; 4];
+                    let mut count = [0.0_f32; 4];
+                    let sx_min = col.saturating_sub(radius);
+                    let sx_max = (col + radius).min(raw.width - 1);
+                    for sy in sy_min..=sy_max {
+                        for sx in sx_min..=sx_max {
+                            let channel = raw.cfa.color_at(sy, sx);
+                            sum[channel] += sample(sy, sx, channel);
+                            count[channel] += 1.0;
+                        }
+                    }
+                    for channel in 0..4 {
+                        if count[channel] > 0.0 {
+                            sum[channel] /= count[channel];
+                        }
+                    }
+                    let own = raw.cfa.color_at(row, col);
+                    sum[own] = sample(row, col, own);
+                    sum
+                };
+                let dst = (x as usize) * 3;
+                for channel in 0..3 {
+                    let linear = if monochrome {
+                        camera[0]
+                    } else if valid_matrix {
+                        camera_srgb[channel][0] * camera[0]
+                            + camera_srgb[channel][1] * camera[1]
+                            + camera_srgb[channel][2] * camera[2]
+                            + camera_srgb[channel][3] * camera[3]
+                    } else {
+                        camera[channel]
+                    };
+                    let idx = (linear.clamp(0.0, 1.0) * 4096.0 + 0.5) as usize;
+                    out_row[dst + channel] = lut[idx.min(4096)];
+                }
+            }
         }
-        *pixel = Rgb(rgb);
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+    if threads > 1 && h_usize >= 64 {
+        let rows_per_chunk = h_usize.div_ceil(threads);
+        let chunk_bytes = rows_per_chunk * row_bytes;
+        std::thread::scope(|s| {
+            for (chunk_idx, chunk) in buf.chunks_mut(chunk_bytes).enumerate() {
+                let start_y = chunk_idx * rows_per_chunk;
+                s.spawn(move || process_rows(start_y, chunk));
+            }
+        });
+    } else {
+        process_rows(0, &mut buf);
     }
+
+    let output = RgbImage::from_raw(width, height, buf)
+        .ok_or_else(|| anyhow!("E_DECODE: RAW output buffer size mismatch"))?;
     let mut image = DynamicImage::ImageRgb8(output);
     image.apply_orientation(
         Orientation::from_exif(raw.orientation.to_u16() as u8).unwrap_or(Orientation::NoTransforms),
