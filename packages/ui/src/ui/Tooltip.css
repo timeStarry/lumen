@@ -18,14 +18,14 @@
   align-items: center;
   gap: 6px;
   max-width: min(320px, calc(100vw - 16px));
-  padding: 5px var(--nl-s-2);
+  padding: 6px var(--nl-s-3);
   border: 1px solid var(--nl-line-strong);
   border-radius: var(--nl-r-sm);
   background: var(--nl-raised);
   color: var(--nl-text);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
-  font: 400 var(--nl-t-12) / 1.35 var(--nl-font);
-  white-space: nowrap;
+  font: 400 var(--nl-t-12) / 1.45 var(--nl-font);
+  white-space: pre-line;
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
@@ -60,8 +60,7 @@
 }
 
 .nl-floating-tooltip__label {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .nl-floating-tooltip__kbd {

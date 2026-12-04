@@ -1702,10 +1702,10 @@ export default function PhotoView(props: {
                 const gpuClamped = sr > 1 && Math.max(baseDims.width, baseDims.height) > glMax;
                 if (sr > 1) {
                   const tooltip = fullLoading()
-                    ? `正在后台升阶 ${sr}× 超分辨率底图（${baseDims.width} × ${baseDims.height}）…`
+                    ? `正在加载 ${sr}× 超分底图（${baseDims.width} × ${baseDims.height}）…\n可继续调色，加载完成后自动切换`
                     : gpuClamped
-                      ? `${sr}× 无损超分辨率（输出 ${baseDims.width} × ${baseDims.height}；暗房预览按显卡纹理上限 ${glMax}px 呈现，导出保留完整尺寸）`
-                      : `${sr}× 无损超分辨率（输出 ${src.width} × ${src.height}，导出自动生效）`;
+                      ? `${sr}× 无损超分辨率 · 导出 ${baseDims.width} × ${baseDims.height}\n预览受显卡纹理上限（${glMax}px）限制，导出保留完整尺寸`
+                      : `${sr}× 无损超分辨率 · ${src.width} × ${src.height}\n已复用内部缓存，导出时按超分尺寸输出`;
                   return {
                     icon: 'sparkles' as const,
                     tooltip,
@@ -1718,14 +1718,14 @@ export default function PhotoView(props: {
                     if (isRemoteUnpinned) {
                       return {
                         icon: 'cloud' as const,
-                        tooltip: `远端 RAW 内嵌预览（${baseDims.width} × ${baseDims.height}）· 极速编辑，导出时按需读取原片`,
+                        tooltip: `远端内嵌预览 · ${baseDims.width} × ${baseDims.height}\n未下载本地原片，调色即时响应；导出时按需读取原片`,
                         tone: 'neutral' as const,
                         loading: fullLoading(),
                       };
                     }
                     return {
                       icon: 'alert-circle' as const,
-                      tooltip: `相机内嵌预览（${baseDims.width} × ${baseDims.height}）· 此 RAW 暂不支持传感器原始显影`,
+                      tooltip: `相机内嵌预览 · ${baseDims.width} × ${baseDims.height}\n当前解码器暂不支持此 RAW 原片显影，仅基于内嵌预览调色`,
                       tone: 'fallback' as const,
                       loading: fullLoading(),
                     };
@@ -1733,7 +1733,7 @@ export default function PhotoView(props: {
                   if (fullLoading()) {
                     return {
                       icon: 'aperture' as const,
-                      tooltip: `正在后台加载真 RAW 全尺寸底图（${src.width} × ${src.height}），不阻塞当前调色`,
+                      tooltip: `正在加载 RAW 全尺寸（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
                       tone: 'neutral' as const,
                       loading: true,
                     };
@@ -1741,8 +1741,8 @@ export default function PhotoView(props: {
                   return {
                     icon: 'aperture' as const,
                     tooltip: isFullLoaded
-                      ? `真 RAW 传感器显影 · 全尺寸（${src.width} × ${src.height}），与导出一致`
-                      : `真 RAW 传感器显影 · 2560px 暗房代理（放大至 1:1 自动加载全尺寸）`,
+                      ? `RAW 原生显影 · ${src.width} × ${src.height}（全尺寸）\n暗房预览与导出画质一致`
+                      : `RAW 原生显影 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸，导出始终使用原片`,
                     tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                     loading: false,
                   };
@@ -1750,7 +1750,7 @@ export default function PhotoView(props: {
                 if (fullLoading()) {
                   return {
                     icon: 'photo' as const,
-                    tooltip: `正在后台加载全尺寸底图（${src.width} × ${src.height}）`,
+                    tooltip: `正在加载全尺寸底图（${src.width} × ${src.height}）…\n可继续调色，加载完成后自动切换`,
                     tone: 'neutral' as const,
                     loading: true,
                   };
@@ -1758,8 +1758,8 @@ export default function PhotoView(props: {
                 return {
                   icon: 'photo' as const,
                   tooltip: isFullLoaded
-                    ? `原图全尺寸底图（${src.width} × ${src.height}）`
-                    : `2560px 编辑代理（放大至 1:1 自动加载全尺寸 ${src.width} × ${src.height}）`,
+                    ? `原图全尺寸 · ${src.width} × ${src.height}`
+                    : `2560px 预览 · 原图 ${src.width} × ${src.height}\n放大至 1:1 自动加载全尺寸`,
                   tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                   loading: false,
                 };
