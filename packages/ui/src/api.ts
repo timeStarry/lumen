@@ -347,7 +347,7 @@ function buildDemoCliStatus(): CliStatus {
     binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
     bin_dir: 'C:\\Users\\demo\\AppData\\Local\\Lumen',
     on_path: demoCliOnPath,
-    version: 'lumen-cli 0.3.0',
+    version: 'lumen-cli 0.3.1',
     command_name: 'lumen-cli',
     data_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop',
     skill_markdown: DEMO_SKILL_MD,
@@ -382,7 +382,7 @@ export function probeCli(): Promise<CliProbeResult> {
       ok: true,
       binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
       latency_ms: 14,
-      version: 'lumen-cli 0.3.0',
+      version: 'lumen-cli 0.3.1',
       summary: 'CLI 通道正常（响应 14 ms）',
     });
   }
