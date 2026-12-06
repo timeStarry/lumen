@@ -879,6 +879,10 @@ impl MaskLayer {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            self.id.chars().count() <= 64,
+            "E_INVALID: mask id must be at most 64 characters"
+        );
+        ensure!(
             self.name.chars().count() <= 64,
             "E_INVALID: mask name must be at most 64 characters"
         );
@@ -1293,7 +1297,23 @@ impl EditRecipe {
         self.curve.canonicalize();
         self.color.canonicalize();
         self.hsl.canonicalize();
+        let mut used_mask_ids = std::collections::HashSet::with_capacity(self.masks.len());
+        for mask in &mut self.masks {
+            mask.id = mask.id.trim().to_owned();
+            if !mask.id.is_empty() {
+                used_mask_ids.insert(mask.id.clone());
+            }
+        }
+        let mut next_auto = 1_usize;
         for (idx, mask) in self.masks.iter_mut().enumerate() {
+            if mask.id.is_empty() {
+                while used_mask_ids.contains(&format!("m{next_auto}")) {
+                    next_auto += 1;
+                }
+                mask.id = format!("m{next_auto}");
+                used_mask_ids.insert(mask.id.clone());
+                next_auto += 1;
+            }
             mask.canonicalize(idx);
         }
         self.detail.canonicalize();

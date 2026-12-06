@@ -210,6 +210,9 @@ vec3 applyHslMixer(vec3 c) {
   if (abs(d.x) < 0.0001 && abs(d.y) < 0.0001 && abs(d.z) < 0.0001) return c;
 
   vec3 lab = linToOklab(c);
+  if (abs(d.z) >= 0.0001) {
+    lab.x = clamp(lab.x * pow(2.0, d.z * 0.28 * chromaGate), 0.0, 1.0);
+  }
   if (abs(d.x) >= 0.0001) {
     float theta = d.x * 0.5235988 * chromaGate;
     float ct = cos(theta);
@@ -217,14 +220,28 @@ vec3 applyHslMixer(vec3 c) {
     lab.yz = vec2(lab.y * ct - lab.z * st, lab.y * st + lab.z * ct);
   }
   if (abs(d.y) >= 0.0001) {
-    float satScale = clamp(1.0 + d.y * chromaGate, 0.0, 2.2);
+    float satScale = clamp(1.0 + d.y * chromaGate, 0.0, 2.0);
     lab.yz *= satScale;
   }
-  vec3 nr = oklabToLin(lab);
-  if (abs(d.z) >= 0.0001) {
-    nr *= pow(2.0, d.z * 0.75 * chromaGate);
+  // Gamut-preserving OKLab -> linear RGB (mirrors Rust pipeline.rs apply_hsl_mixer)
+  float l_ = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z;
+  float m_ = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z;
+  float s_ = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z;
+  float l3 = l_ * l_ * l_;
+  float m3 = m_ * m_ * m_;
+  float s3 = s_ * s_ * s_;
+  vec3 nr = vec3(
+    4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3,
+   -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
+   -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
+  );
+  float mn = min(nr.r, min(nr.g, nr.b));
+  if (mn < 0.0) {
+    float y = max(lab.x * lab.x * lab.x, 0.0);
+    float t = clamp(y / max(y - mn, 0.000001), 0.0, 1.0);
+    nr = mix(vec3(y), nr, t);
   }
-  return nr;
+  return max(nr, vec3(0.0));
 }
 
 float evalMaskShape(int sIdx, vec2 nPos, float orientAspect, vec3 c) {

@@ -1,4 +1,4 @@
-import { For, Show, createMemo } from 'solid-js';
+import { For, Show, createMemo, onCleanup } from 'solid-js';
 import type { Crop } from '../model';
 import type { MaskLayer, MaskShape } from './recipe';
 import './MaskCanvas.css';
@@ -6,16 +6,27 @@ import './MaskCanvas.css';
 interface MaskCanvasProps {
   mask: MaskLayer;
   crop: Crop | null | undefined;
+  /** Displayed image aspect ratio (width / height after rotation and crop). */
   imageAspect: number;
   onChangeMask: (next: MaskLayer, commit: boolean) => void;
 }
 
 export default function MaskCanvas(props: MaskCanvasProps) {
   let rootRef!: HTMLDivElement;
+  let activeDragCleanup: (() => void) | null = null;
+  onCleanup(() => {
+    activeDragCleanup?.();
+    activeDragCleanup = null;
+  });
 
   const activeCrop = createMemo<Crop>(() =>
     props.crop ?? { x: 0, y: 0, width: 1, height: 1 },
   );
+  const displayAspect = createMemo(() => Math.max(0.05, props.imageAspect || 1));
+  const orientAspect = createMemo(() => {
+    const c = activeCrop();
+    return Math.max(0.05, displayAspect() * (c.height / Math.max(1e-4, c.width)));
+  });
 
   // Oriented full-frame normalized coords -> displayed viewport [0..1]
   const toView = (nx: number, ny: number): [number, number] => {
@@ -44,6 +55,7 @@ export default function MaskCanvas(props: MaskCanvasProps) {
     if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
+    activeDragCleanup?.();
     const rect = rootRef.getBoundingClientRect();
     const c = activeCrop();
     const startX = event.clientX;
@@ -55,18 +67,25 @@ export default function MaskCanvas(props: MaskCanvasProps) {
       const dyNorm = ((e.clientY - startY) / Math.max(1, rect.height)) * c.height;
       return { vx, vy, dxNorm, dyNorm };
     };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onFinish);
+      window.removeEventListener('pointercancel', onFinish);
+      if (activeDragCleanup === cleanup) activeDragCleanup = null;
+    };
     const onMove = (e: PointerEvent) => {
       const { vx, vy, dxNorm, dyNorm } = compute(e);
       onDrag(vx, vy, dxNorm, dyNorm, false);
     };
-    const onUp = (e: PointerEvent) => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+    const onFinish = (e: PointerEvent) => {
+      cleanup();
       const { vx, vy, dxNorm, dyNorm } = compute(e);
       onDrag(vx, vy, dxNorm, dyNorm, true);
     };
+    activeDragCleanup = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', onFinish);
+    window.addEventListener('pointercancel', onFinish);
   }
 
   const spatialShapes = createMemo(() =>
@@ -74,6 +93,9 @@ export default function MaskCanvas(props: MaskCanvasProps) {
       .map((shape, index) => ({ shape, index }))
       .filter(({ shape }) => shape.kind === 'linear' || shape.kind === 'radial'),
   );
+
+  // Metric-scaled SVG width so SVG rotate(angle) matches Rust/GLSL aspect-corrected coordinates with zero shear.
+  const svgW = createMemo(() => 1000 * displayAspect());
 
   return (
     <Show when={spatialShapes().length > 0}>
@@ -83,7 +105,12 @@ export default function MaskCanvas(props: MaskCanvasProps) {
         data-testid="mask-canvas-overlay"
         aria-label="局部蒙版画布控制点"
       >
-        <svg class="mask-canvas-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+        <svg
+          class="mask-canvas-svg"
+          viewBox={`0 0 ${svgW()} 1000`}
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
           <For each={spatialShapes()}>
             {({ shape }) => {
               if (shape.kind === 'linear') {
@@ -92,9 +119,9 @@ export default function MaskCanvas(props: MaskCanvasProps) {
                 return (
                   <g class="mask-svg-linear">
                     <line
-                      x1={vx0 * 1000}
+                      x1={vx0 * svgW()}
                       y1={vy0 * 1000}
-                      x2={vx1 * 1000}
+                      x2={vx1 * svgW()}
                       y2={vy1 * 1000}
                       class="mask-guide-line"
                     />
@@ -104,16 +131,16 @@ export default function MaskCanvas(props: MaskCanvasProps) {
               if (shape.kind === 'radial') {
                 const c = activeCrop();
                 const [vcx, vcy] = toView(shape.cx, shape.cy);
-                const vrx = (shape.rx / Math.max(1e-4, c.width)) * 1000;
+                const vrx = (shape.rx / Math.max(1e-4, c.width)) * svgW();
                 const vry = (shape.ry / Math.max(1e-4, c.height)) * 1000;
                 const innerScale = Math.max(0.05, 1 - shape.feather / 100);
                 return (
                   <g
                     class="mask-svg-radial"
-                    transform={`rotate(${shape.rotation} ${vcx * 1000} ${vcy * 1000})`}
+                    transform={`rotate(${shape.rotation} ${vcx * svgW()} ${vcy * 1000})`}
                   >
                     <ellipse
-                      cx={vcx * 1000}
+                      cx={vcx * svgW()}
                       cy={vcy * 1000}
                       rx={vrx}
                       ry={vry}
@@ -121,7 +148,7 @@ export default function MaskCanvas(props: MaskCanvasProps) {
                     />
                     <Show when={shape.feather > 2}>
                       <ellipse
-                        cx={vcx * 1000}
+                        cx={vcx * svgW()}
                         cy={vcy * 1000}
                         rx={vrx * innerScale}
                         ry={vry * innerScale}
@@ -215,8 +242,20 @@ export default function MaskCanvas(props: MaskCanvasProps) {
             }
             if (shape.kind === 'radial') {
               const center = () => toView(shape.cx, shape.cy);
-              const edgeX = () => toView(shape.cx + shape.rx, shape.cy);
-              const edgeY = () => toView(shape.cx, shape.cy + shape.ry);
+              const rad = () => (shape.rotation * Math.PI) / 180;
+              const edgeX = () => {
+                const a = orientAspect();
+                const rxM = shape.rx * a;
+                const nx = shape.cx + (rxM * Math.cos(rad())) / a;
+                const ny = shape.cy + rxM * Math.sin(rad());
+                return toView(nx, ny);
+              };
+              const edgeY = () => {
+                const a = orientAspect();
+                const nx = shape.cx - (shape.ry * Math.sin(rad())) / a;
+                const ny = shape.cy + shape.ry * Math.cos(rad());
+                return toView(nx, ny);
+              };
               return (
                 <>
                   <button
@@ -251,12 +290,15 @@ export default function MaskCanvas(props: MaskCanvasProps) {
                     data-testid={`mask-radial-rx-${index}`}
                     onPointerDown={(e) => {
                       const baseRx = shape.rx;
-                      startPointerDrag(e, (_vx, _vy, dx, _dy, commit) => {
+                      const r = rad();
+                      const a = orientAspect();
+                      startPointerDrag(e, (_vx, _vy, dx, dy, commit) => {
+                        const projM = dx * a * Math.cos(r) + dy * Math.sin(r);
                         patchShape(
                           index,
                           (s) =>
                             s.kind === 'radial'
-                              ? { ...s, rx: clampNorm(Math.abs(baseRx + dx), 0.01, 2) }
+                              ? { ...s, rx: clampNorm(Math.abs(baseRx + projM / a), 0.01, 2) }
                               : s,
                           commit,
                         );
@@ -271,12 +313,15 @@ export default function MaskCanvas(props: MaskCanvasProps) {
                     data-testid={`mask-radial-ry-${index}`}
                     onPointerDown={(e) => {
                       const baseRy = shape.ry;
-                      startPointerDrag(e, (_vx, _vy, _dx, dy, commit) => {
+                      const r = rad();
+                      const a = orientAspect();
+                      startPointerDrag(e, (_vx, _vy, dx, dy, commit) => {
+                        const projM = -dx * a * Math.sin(r) + dy * Math.cos(r);
                         patchShape(
                           index,
                           (s) =>
                             s.kind === 'radial'
-                              ? { ...s, ry: clampNorm(Math.abs(baseRy + dy), 0.01, 2) }
+                              ? { ...s, ry: clampNorm(Math.abs(baseRy + projM), 0.01, 2) }
                               : s,
                           commit,
                         );

@@ -2902,6 +2902,8 @@ export default function Viewer(props: {
     if (!current || current.kind === 'video') return;
     setCropPreset('free');
     setCropSwapped(false);
+    setSelectedMaskId(null);
+    setMaskOverlayVisible(false);
     handleRecipeChange(defaultRecipe(), { commit: true, label: '全部复位', autoMeta: null });
     setNotice('已复位全部编辑参数');
   }

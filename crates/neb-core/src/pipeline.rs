@@ -665,7 +665,12 @@ fn apply_hsl_mixer(buf: &mut [f32], width: usize, hsl: &HslEdit) {
                 continue;
             }
 
-            let [l_ok, mut a_ok, mut b_ok] = linear_rgb_to_oklab(px[0], px[1], px[2]);
+            let [mut l_ok, mut a_ok, mut b_ok] = linear_rgb_to_oklab(px[0], px[1], px[2]);
+            if dl.abs() >= 1e-4 {
+                // Perceptual OKLab L boost/cut (~±0.9 EV) keeps saturated primaries monotonically
+                // brightening with zero gamut-clip luminance drop.
+                l_ok = (l_ok * 2.0_f32.powf(dl * 0.28 * chroma_gate)).clamp(0.0, 1.0);
+            }
             if dh.abs() >= 1e-4 {
                 let theta = dh * std::f32::consts::FRAC_PI_6 * chroma_gate; // ±30 deg in OKLab
                 let (st, ct) = theta.sin_cos();
@@ -675,20 +680,32 @@ fn apply_hsl_mixer(buf: &mut [f32], width: usize, hsl: &HslEdit) {
                 b_ok = nb;
             }
             if ds.abs() >= 1e-4 {
-                let sat_scale = (1.0 + ds * chroma_gate).clamp(0.0, 2.2);
+                let sat_scale = (1.0 + ds * chroma_gate).clamp(0.0, 2.0);
                 a_ok *= sat_scale;
                 b_ok *= sat_scale;
             }
-            let [mut nr, mut ng, mut nb] = oklab_to_linear_rgb(l_ok, a_ok, b_ok);
-            if dl.abs() >= 1e-4 {
-                let luma_gain = 2.0_f32.powf(dl * 0.75 * chroma_gate);
-                nr *= luma_gain;
-                ng *= luma_gain;
-                nb *= luma_gain;
+            // Gamut-preserving OKLab -> linear RGB: if chroma boost pushes any channel negative,
+            // project along the constant-L ray toward gray y = L^3 so perceptual luminance never drops.
+            let l_ = l_ok + 0.396_337_78 * a_ok + 0.215_803_76 * b_ok;
+            let m_ = l_ok - 0.105_561_35 * a_ok - 0.063_854_17 * b_ok;
+            let s_ = l_ok - 0.089_484_18 * a_ok - 1.291_485_5 * b_ok;
+            let l3 = l_ * l_ * l_;
+            let m3 = m_ * m_ * m_;
+            let s3 = s_ * s_ * s_;
+            let mut nr = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_93 * s3;
+            let mut ng = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_4 * s3;
+            let mut nb = -0.004_196_09 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+            let mn = nr.min(ng).min(nb);
+            if mn < 0.0 {
+                let y = (l_ok * l_ok * l_ok).max(0.0);
+                let t = (y / (y - mn).max(1e-6)).clamp(0.0, 1.0);
+                nr = y + (nr - y) * t;
+                ng = y + (ng - y) * t;
+                nb = y + (nb - y) * t;
             }
-            px[0] = nr;
-            px[1] = ng;
-            px[2] = nb;
+            px[0] = nr.max(0.0);
+            px[1] = ng.max(0.0);
+            px[2] = nb.max(0.0);
         }
     });
 }

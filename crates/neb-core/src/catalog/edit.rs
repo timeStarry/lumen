@@ -518,10 +518,18 @@ impl Core {
     }
 
     fn edit_batch_apply(&self, params: Value) -> Result<Value> {
+        fn deserialize_some_value<'de, D>(
+            deserializer: D,
+        ) -> std::result::Result<Option<Value>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Value::deserialize(deserializer).map(Some)
+        }
         #[derive(Deserialize)]
         struct BatchApplyItemArg {
             id: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_some_value")]
             recipe: Option<Value>,
             #[serde(default)]
             patch: Option<Value>,
@@ -534,7 +542,7 @@ impl Core {
             ids: Vec<String>,
             #[serde(default)]
             items: Vec<BatchApplyItemArg>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_some_value")]
             recipe: Option<Value>,
             #[serde(default)]
             patch: Option<Value>,
@@ -545,6 +553,7 @@ impl Core {
             #[serde(default)]
             source: Option<String>,
         }
+        #[derive(Clone)]
         enum ResolvedTargetSpec {
             Reset,
             Recipe(Box<EditRecipe>),
@@ -632,8 +641,8 @@ impl Core {
                 (1..=1000).contains(&args.ids.len()),
                 "E_INVALID: A batch must contain 1 to 1000 assets"
             );
-            // Validate shared recipe/patch once up front.
-            let _ = parse_spec(args.recipe.as_ref(), args.patch.as_ref())?;
+            // Validate shared recipe/patch once up front and clone for each target asset.
+            let shared_spec = parse_spec(args.recipe.as_ref(), args.patch.as_ref())?;
             let mut unique_ids = Vec::with_capacity(args.ids.len());
             for raw_id in &args.ids {
                 if !unique_ids.contains(raw_id) {
@@ -641,10 +650,9 @@ impl Core {
                 }
             }
             for asset_id in unique_ids {
-                let spec = parse_spec(args.recipe.as_ref(), args.patch.as_ref())?;
                 entries.push(ResolvedBatchEntry {
                     asset_id,
-                    spec,
+                    spec: shared_spec.clone(),
                     sections: args.sections.clone(),
                 });
             }

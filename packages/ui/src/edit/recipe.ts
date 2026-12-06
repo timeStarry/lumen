@@ -1209,7 +1209,9 @@ export function pruneAutoMetaForDiff(
 ): AutoHistoryMeta | undefined {
   if (!prevMeta) return undefined;
   if (isIdentityRecipe(nextRecipe)) return undefined;
-  const touched = diffChangedSections(prevRecipe, nextRecipe).filter((sec) => sec !== 'curve');
+  const touched = diffChangedSections(prevRecipe, nextRecipe).filter(
+    (sec) => sec !== 'curve' && sec !== 'hsl' && sec !== 'masks',
+  );
   if (touched.length === 0) return prevMeta;
   const touchedSet = new Set<EditSection>(touched);
 

@@ -648,14 +648,20 @@ impl Service {
                     focus_center,
                 )
             } else {
-                let prefers_embedded = source_mode.prefers_embedded(profile);
+                let want_raw = !source_mode.prefers_embedded(profile) && asset.kind == "raw";
                 let tier = if profile == neb_core::AiProxyProfile::AiDetail {
                     PreviewTier::Full
                 } else {
                     PreviewTier::P2560
                 };
-                let base_img =
-                    self.render_preview_with_mode(&asset, tier, true, !prefers_embedded)?;
+                let base_img = if want_raw {
+                    match self.render_preview_with_mode(&asset, tier, true, true) {
+                        Ok(img) => img,
+                        Err(_) => self.render_preview_with_mode(&asset, tier, true, false)?,
+                    }
+                } else {
+                    self.render_preview_with_mode(&asset, tier, true, false)?
+                };
                 let source_kind = base_img.source.clone();
                 neb_core::render_ai_proxy_from_jpeg(
                     &base_img.jpeg,

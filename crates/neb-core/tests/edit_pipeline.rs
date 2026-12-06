@@ -178,11 +178,24 @@ fn hsl_color_mixer_targets_specific_hues_and_preserves_neutral_snow() {
         None,
     );
 
-    // Red band got significantly brighter
+    // Red band got significantly brighter in true linear Rec.709 luminance (monotonic even with +S +L on saturated red!)
+    let srgb_to_lin = |c: u8| -> f64 {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lin_luma = |rgb: [u8; 3]| -> f64 {
+        0.2126 * srgb_to_lin(rgb[0]) + 0.7152 * srgb_to_lin(rgb[1]) + 0.0722 * srgb_to_lin(rgb[2])
+    };
     let red_out = out.get_pixel(15, 15);
+    let orig_y = lin_luma([180, 45, 45]);
+    let out_y = lin_luma(red_out.0);
     assert!(
-        red_out[0] > 210,
-        "expected brighter red berry, got {:?}",
+        red_out[0] > 210 && out_y > orig_y * 1.25,
+        "expected monotonically brighter red berry in linear luminance (orig_y={orig_y:.4}, out_y={out_y:.4}), got {:?}",
         red_out
     );
 
@@ -349,6 +362,43 @@ fn heterogeneous_batch_apply_commits_per_asset_recipes_under_single_atomic_batch
     assert!(core.asset(&id1).unwrap().edit.is_none());
     assert!(core.asset(&id2).unwrap().edit.is_none());
     assert!(core.asset(&id3).unwrap().edit.is_none());
+
+    // Explicit `"recipe": null` reset works in both `ids` and heterogeneous `items` modes
+    core.dispatch(
+        "edit.set",
+        json!({"id": id1, "patch": {"tone": {"exposure": 0.7}}}),
+    )
+    .unwrap();
+    core.dispatch(
+        "edit.set",
+        json!({"id": id2, "patch": {"tone": {"exposure": -0.5}}}),
+    )
+    .unwrap();
+    let reset_items = core
+        .dispatch(
+            "edit.batch_apply",
+            json!({
+                "items": [
+                    { "id": id1, "recipe": null },
+                    { "id": id2, "patch": { "tone": { "exposure": 0.25 } } }
+                ],
+                "label": "混合重置与调整",
+                "source": "ai"
+            }),
+        )
+        .unwrap();
+    assert_eq!(reset_items["updated"], 2);
+    assert!(core.asset(&id1).unwrap().edit.is_none());
+    assert_eq!(core.asset(&id2).unwrap().edit.unwrap().tone.exposure, 0.25);
+
+    let reset_ids = core
+        .dispatch(
+            "edit.batch_apply",
+            json!({"ids": [id2], "recipe": null, "label": "整组清空"}),
+        )
+        .unwrap();
+    assert_eq!(reset_ids["updated"], 1);
+    assert!(core.asset(&id2).unwrap().edit.is_none());
 }
 
 #[test]

@@ -1738,7 +1738,14 @@ export default function EditPanel(props: {
           open={masksOpen()}
           dirty={masksDirty()}
           summary={masksSummary()}
-          onToggle={() => setMasksOpen((v) => !v)}
+          onToggle={() => {
+            const nextOpen = !masksOpen();
+            setMasksOpen(nextOpen);
+            if (nextOpen && props.recipe.masks.length > 0) {
+              const valid = props.recipe.masks.some((m) => m.id === props.selectedMaskId);
+              if (!valid) props.onSelectMask?.(props.recipe.masks[0]!.id);
+            }
+          }}
           onReset={() => {
             updateRecipe((d) => {
               d.masks = [];
@@ -1852,7 +1859,13 @@ export default function EditPanel(props: {
                   <div class="edit-mask-toolbar">
                     <Toggle
                       pressed={Boolean(props.maskOverlayVisible)}
-                      onChange={() => props.onToggleMaskOverlay?.()}
+                      onChange={() => {
+                        const target = curMask();
+                        if (props.selectedMaskId !== target.id) {
+                          props.onSelectMask?.(target.id);
+                        }
+                        props.onToggleMaskOverlay?.();
+                      }}
                     >
                       <span>蒙版叠加（O）</span>
                     </Toggle>
