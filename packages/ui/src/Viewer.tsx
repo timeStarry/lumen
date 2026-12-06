@@ -320,6 +320,16 @@ export default function Viewer(props: {
   const [showBefore, setShowBefore] = createSignal(false);
   const [splitBeforeAfter, setSplitBeforeAfter] = createSignal(false);
   const [thresholdMode, setThresholdMode] = createSignal<ThresholdMode>('none');
+  const [selectedMaskId, setSelectedMaskId] = createSignal<string | null>(null);
+  const [maskOverlayVisible, setMaskOverlayVisible] = createSignal(false);
+  const [maskPanelTriggerSeq, setMaskPanelTriggerSeq] = createSignal(0);
+  const activeSelectedMask = createMemo(() => {
+    const masks = editRecipe().masks;
+    if (!masks.length) return null;
+    const id = selectedMaskId();
+    if (!id) return null;
+    return masks.find((m) => m.id === id) ?? null;
+  });
   const [cropMode, setCropMode] = createSignal(false);
   const [crop, setCrop] = createSignal<Crop>({ ...(initialKnown?.crop || fullCrop) });
   const [controls, setControls] = createSignal(true);
@@ -697,6 +707,8 @@ export default function Viewer(props: {
     setEyedropperActive(false);
     setShowBefore(false);
     setThresholdMode('none');
+    setSelectedMaskId(null);
+    setMaskOverlayVisible(false);
     setLiveHistogram(null);
     setCropPreset('free');
     setCropSwapped(false);
@@ -1913,6 +1925,23 @@ export default function Viewer(props: {
       setCropOverlay((prev) => nextCropOverlay(prev));
       return;
     }
+    if (key === 'o' && !event.shiftKey && editOpen() && !cropMode() && activeSelectedMask() && !event.repeat) {
+      event.preventDefault();
+      setMaskOverlayVisible((prev) => !prev);
+      return;
+    }
+    if (
+      key === 'm' &&
+      !event.shiftKey &&
+      editOpen() &&
+      !cropMode() &&
+      asset()?.kind !== 'video' &&
+      !event.repeat
+    ) {
+      event.preventDefault();
+      setMaskPanelTriggerSeq((n) => n + 1);
+      return;
+    }
     if (key === 'x' && !event.shiftKey && cropMode()) {
       event.preventDefault();
       swapCropAspectOrientation();
@@ -2364,6 +2393,8 @@ export default function Viewer(props: {
     setEyedropperActive(false);
     setShowBefore(false);
     setThresholdMode('none');
+    setSelectedMaskId(null);
+    setMaskOverlayVisible(false);
   }
 
   function scheduleEditAutoSave(assetId: string, recipe: EditRecipe, immediate = false) {
@@ -2871,6 +2902,8 @@ export default function Viewer(props: {
     if (!current || current.kind === 'video') return;
     setCropPreset('free');
     setCropSwapped(false);
+    setSelectedMaskId(null);
+    setMaskOverlayVisible(false);
     handleRecipeChange(defaultRecipe(), { commit: true, label: '全部复位', autoMeta: null });
     setNotice('已复位全部编辑参数');
   }
@@ -3574,6 +3607,20 @@ export default function Viewer(props: {
                   showBefore={showBefore()}
                   splitBeforeAfter={splitBeforeAfter()}
                   thresholdMode={thresholdMode()}
+                  selectedMask={editOpen() ? activeSelectedMask() : null}
+                  maskOverlayId={
+                    editOpen() && maskOverlayVisible() ? (activeSelectedMask()?.id ?? null) : null
+                  }
+                  onChangeMaskLayer={(nextMask, commit) => {
+                    const cur = editRecipe();
+                    handleRecipeChange(
+                      {
+                        ...cur,
+                        masks: cur.masks.map((m) => (m.id === nextMask.id ? nextMask : m)),
+                      },
+                      { commit },
+                    );
+                  }}
                   onChangeAngle={(angle, nextCrop) => {
                     setCrop(nextCrop);
                     handleRecipeChange({
@@ -3781,6 +3828,14 @@ export default function Viewer(props: {
           onToggleClipping={() => toggleClipping(false)}
           onToggleSplit={() => setSplitBeforeAfter((v) => !v)}
           onThresholdMode={setThresholdMode}
+          selectedMaskId={selectedMaskId()}
+          maskOverlayVisible={maskOverlayVisible()}
+          maskPanelTriggerSeq={maskPanelTriggerSeq()}
+          onSelectMask={(id) => {
+            setSelectedMaskId(id);
+            if (!id) setMaskOverlayVisible(false);
+          }}
+          onToggleMaskOverlay={() => setMaskOverlayVisible((v) => !v)}
           onResetAll={() => void resetAllEdits()}
           onClose={() => void finishEditPanel()}
           onNotify={(msg) => {

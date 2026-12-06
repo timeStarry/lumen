@@ -1,5 +1,14 @@
 import type { Crop } from '../model';
-import { buildCurveLut, isCurveIdentity, type EditRecipe } from './recipe';
+import {
+  HSL_COLORS,
+  MAX_MASKS,
+  MAX_SHAPES_PER_MASK,
+  buildCurveLut,
+  isCurveIdentity,
+  isHslIdentity,
+  isMaskAdjustmentsIdentity,
+  type EditRecipe,
+} from './recipe';
 
 export type ThresholdMode = 'none' | 'whites' | 'blacks';
 
@@ -19,6 +28,8 @@ export interface RenderParams {
   clippingWarning: boolean;
   /** `Alt`-drag threshold mask for Whites / Blacks sliders. */
   thresholdMode: ThresholdMode;
+  /** Optional mask ID to render a translucent ruby coverage overlay on canvas. */
+  maskOverlayId?: string | null;
 }
 
 export interface LiveHistogram {
@@ -84,6 +95,17 @@ uniform float uSharpness;
 uniform float uSharpMask;
 uniform sampler2D uCurveLut;
 uniform int uHasCurve;
+uniform int uHasHsl;
+uniform vec3 uHsl[8];
+uniform int uMaskCount;
+uniform int uMaskOverlayIdx;
+uniform vec4 uMaskAdjA[8];     // exposure, contrast, highlights, shadows
+uniform vec4 uMaskAdjB[8];     // whites, blacks, temp, tint
+uniform vec4 uMaskAdjC[8];     // saturation, clarity, opacity, invert
+uniform int uMaskShapeCount;
+uniform ivec4 uMaskShapeMeta[32]; // maskIdx, kind(0=lin,1=rad,2=luma,3=color), op(0=add,1=sub,2=int), invert
+uniform vec4 uMaskShapeA[32];
+uniform vec4 uMaskShapeB[32];
 
 in vec2 vUv;
 out vec4 fragColor;
@@ -135,6 +157,150 @@ vec3 oklabToLin(vec3 lab) {
    -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
    -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
   ), vec3(0.0));
+}
+
+// Perceptual gamma-2.2 hue [0..360), HSV saturation [0..1], and max component [0..1]
+// (mirrors Rust linear_rgb_to_perceptual_hs in pipeline.rs).
+vec3 linToPerceptualHs(vec3 c) {
+  vec3 p = clamp(pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)), vec3(0.0), vec3(1.0));
+  float cmax = max(p.r, max(p.g, p.b));
+  float cmin = min(p.r, min(p.g, p.b));
+  float delta = cmax - cmin;
+  if (delta < 0.00001 || cmax < 0.00001) {
+    return vec3(0.0, 0.0, cmax);
+  }
+  float sat = delta / cmax;
+  float hRaw;
+  if (abs(cmax - p.r) < 0.00001) {
+    hRaw = mod((p.g - p.b) / delta, 6.0);
+  } else if (abs(cmax - p.g) < 0.00001) {
+    hRaw = (p.b - p.r) / delta + 2.0;
+  } else {
+    hRaw = (p.r - p.g) / delta + 4.0;
+  }
+  return vec3(mod(hRaw * 60.0 + 360.0, 360.0), sat, cmax);
+}
+
+vec3 applyHslMixer(vec3 c) {
+  vec3 hs = linToPerceptualHs(c);
+  float hueDeg = hs.x;
+  float sat = hs.y;
+  float cmax = hs.z;
+  float chromaGate = smoothstep(0.02, 0.10, sat) * smoothstep(0.005, 0.03, cmax);
+  if (chromaGate < 0.0001) return c;
+
+  vec3 d = vec3(0.0);
+  if (hueDeg < 30.0) {
+    d = mix(uHsl[0], uHsl[1], smoothstep(0.0, 30.0, hueDeg));
+  } else if (hueDeg < 60.0) {
+    d = mix(uHsl[1], uHsl[2], smoothstep(30.0, 60.0, hueDeg));
+  } else if (hueDeg < 120.0) {
+    d = mix(uHsl[2], uHsl[3], smoothstep(60.0, 120.0, hueDeg));
+  } else if (hueDeg < 180.0) {
+    d = mix(uHsl[3], uHsl[4], smoothstep(120.0, 180.0, hueDeg));
+  } else if (hueDeg < 240.0) {
+    d = mix(uHsl[4], uHsl[5], smoothstep(180.0, 240.0, hueDeg));
+  } else if (hueDeg < 280.0) {
+    d = mix(uHsl[5], uHsl[6], smoothstep(240.0, 280.0, hueDeg));
+  } else if (hueDeg < 320.0) {
+    d = mix(uHsl[6], uHsl[7], smoothstep(280.0, 320.0, hueDeg));
+  } else {
+    d = mix(uHsl[7], uHsl[0], smoothstep(320.0, 360.0, hueDeg));
+  }
+  if (abs(d.x) < 0.0001 && abs(d.y) < 0.0001 && abs(d.z) < 0.0001) return c;
+
+  vec3 lab = linToOklab(c);
+  if (abs(d.z) >= 0.0001) {
+    lab.x = clamp(lab.x * pow(2.0, d.z * 0.28 * chromaGate), 0.0, 1.0);
+  }
+  if (abs(d.x) >= 0.0001) {
+    float theta = d.x * 0.5235988 * chromaGate;
+    float ct = cos(theta);
+    float st = sin(theta);
+    lab.yz = vec2(lab.y * ct - lab.z * st, lab.y * st + lab.z * ct);
+  }
+  if (abs(d.y) >= 0.0001) {
+    float satScale = clamp(1.0 + d.y * chromaGate, 0.0, 2.0);
+    lab.yz *= satScale;
+  }
+  // Gamut-preserving OKLab -> linear RGB (mirrors Rust pipeline.rs apply_hsl_mixer)
+  float l_ = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z;
+  float m_ = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z;
+  float s_ = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z;
+  float l3 = l_ * l_ * l_;
+  float m3 = m_ * m_ * m_;
+  float s3 = s_ * s_ * s_;
+  vec3 nr = vec3(
+    4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3,
+   -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
+   -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
+  );
+  float mn = min(nr.r, min(nr.g, nr.b));
+  if (mn < 0.0) {
+    float y = max(lab.x * lab.x * lab.x, 0.0);
+    float t = clamp(y / max(y - mn, 0.000001), 0.0, 1.0);
+    nr = mix(vec3(y), nr, t);
+  }
+  return max(nr, vec3(0.0));
+}
+
+float evalMaskShape(int sIdx, vec2 nPos, float orientAspect, vec3 c) {
+  ivec4 meta = uMaskShapeMeta[sIdx];
+  int kind = meta.y;
+  int inv = meta.w;
+  vec4 a = uMaskShapeA[sIdx];
+  vec4 b = uMaskShapeB[sIdx];
+  float w = 0.0;
+  if (kind == 0) {
+    // Linear gradient in aspect-corrected oriented frame coordinates
+    vec2 p0 = vec2(a.x * orientAspect, a.y);
+    vec2 p1 = vec2(a.z * orientAspect, a.w);
+    vec2 v = p1 - p0;
+    float len2 = max(dot(v, v), 0.000001);
+    vec2 p = vec2(nPos.x * orientAspect, nPos.y);
+    float t = dot(p - p0, v) / len2;
+    w = 1.0 - smoothstep(0.0, 1.0, t);
+  } else if (kind == 1) {
+    // Radial gradient ellipse
+    vec2 dxy = vec2((nPos.x - a.x) * orientAspect, nPos.y - a.y);
+    float cr = cos(b.x);
+    float sr = sin(b.x);
+    vec2 u = vec2(dxy.x * cr - dxy.y * sr, dxy.x * sr + dxy.y * cr);
+    float rxM = max(a.z * orientAspect, 0.0001);
+    float ryM = max(a.w, 0.0001);
+    float dist = length(vec2(u.x / rxM, u.y / ryM));
+    float inner = clamp(1.0 - b.y, 0.0, 1.0);
+    w = inner >= 0.999 ? (dist <= 1.0 ? 1.0 : 0.0) : (1.0 - smoothstep(inner, 1.0, dist));
+  } else if (kind == 2) {
+    // Luma range
+    float p = pow(clamp(luma709(c), 0.0, 1.0), 0.45);
+    float lo = a.x <= 0.001 ? 1.0 : smoothstep(max(0.0, a.x - a.z), a.x + 0.0001, p);
+    float hi = a.y >= 0.999 ? 1.0 : (1.0 - smoothstep(a.y - 0.0001, min(1.0, a.y + a.z), p));
+    w = lo * hi;
+  } else if (kind == 3) {
+    // Color range
+    vec3 hs = linToPerceptualHs(c);
+    float diff = abs(hs.x - a.x);
+    float dHue = min(diff, 360.0 - diff);
+    float innerW = a.y * (1.0 - a.w);
+    float outerW = a.y * (1.0 + a.w * 0.5) + 1.0;
+    float wHue = 1.0 - smoothstep(innerW, outerW, dHue);
+    float wSat = smoothstep(max(0.0, a.z - 0.06), a.z + 0.04, hs.y);
+    w = wHue * wSat;
+  }
+  return inv == 1 ? (1.0 - w) : w;
+}
+
+vec3 localWbGains(float temp, float tint) {
+  if (abs(temp) < 0.0001 && abs(tint) < 0.0001) return vec3(1.0);
+  float warm = temp * 0.65;
+  float tn = tint * 0.65;
+  vec3 g = vec3(
+    pow(2.0, warm * 0.52 + tn * 0.22),
+    pow(2.0, -tn * 0.34),
+    pow(2.0, -warm * 0.58 + tn * 0.22)
+  );
+  return g / max(luma709(g), 0.0001);
 }
 
 vec2 mapToSourceUv(vec2 uv) {
@@ -294,7 +460,12 @@ void main() {
     c = pow(max(vec3(rr, gg, bb), vec3(0.0)), vec3(2.2));
   }
 
-  // OKLab Vibrance (skin-protected) + Saturation
+  // 6a. 8-Band HSL Color Mixer
+  if (uHasHsl == 1) {
+    c = applyHslMixer(c);
+  }
+
+  // 6b. OKLab Vibrance (skin-protected) + Saturation
   if (abs(uVibrance) > 0.001 || abs(uSaturation) > 0.001) {
     vec3 lab = linToOklab(c);
     float chroma = length(lab.yz);
@@ -307,6 +478,118 @@ void main() {
       : uVibrance * (1.0 - 0.35 * skinW);
     float scale = clamp((1.0 + uSaturation) * (1.0 + vibTerm * 0.72), 0.0, 2.8);
     c = oklabToLin(vec3(lab.x, lab.y * scale, lab.z * scale));
+  }
+
+  // 6c. Parametric Local Masks (Linear / Radial / Luma Range / Color Range + local grade)
+  float overlayMaskAlpha = 0.0;
+  if (uMaskCount > 0) {
+    bool swappedRot = (uRotate90 == 90 || uRotate90 == 270);
+    float orientAspect = swappedRot ? (uTexSize.y / max(uTexSize.x, 1.0)) : (uTexSize.x / max(uTexSize.y, 1.0));
+    vec2 nPos = (uCropPreview == 1) ? vUv : (uCrop.xy + vUv * uCrop.zw);
+
+    // Precompute resolution-independent 5-tap wide perceptual luma once if any mask uses highlights/shadows/clarity.
+    bool needsLocalBlur = false;
+    for (int mi = 0; mi < 8; mi++) {
+      if (mi >= uMaskCount) break;
+      if (abs(uMaskAdjA[mi].z) > 0.001 || abs(uMaskAdjA[mi].w) > 0.001 || abs(uMaskAdjC[mi].y) > 0.001) {
+        needsLocalBlur = true;
+      }
+    }
+    float pBlurBase = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
+    if (needsLocalBlur) {
+      float longEdge = max(uTexSize.x, uTexSize.y);
+      vec2 wide = (longEdge * 0.0047) * texel;
+      float curLuma = max(luma709(c), 0.0001);
+      float gainRatio = clamp(curLuma / max(origLuma, 0.0001), 0.05, 16.0);
+      float m0 = pBlurBase;
+      float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
+      float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
+      float m3 = pow(clamp(luma709(sampleLinear(suv + vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
+      float m4 = pow(clamp(luma709(sampleLinear(suv - vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
+      pBlurBase = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
+    }
+
+    for (int mi = 0; mi < 8; mi++) {
+      if (mi >= uMaskCount) break;
+      float acc = 0.0;
+      bool firstShape = true;
+      for (int si = 0; si < 32; si++) {
+        if (si >= uMaskShapeCount) break;
+        if (uMaskShapeMeta[si].x != mi) continue;
+        float w = evalMaskShape(si, nPos, orientAspect, c);
+        int op = uMaskShapeMeta[si].z;
+        if (firstShape) {
+          acc = (op == 1) ? (1.0 - w) : w;
+          firstShape = false;
+        } else if (op == 1) {
+          acc *= (1.0 - w);
+        } else if (op == 2) {
+          acc *= w;
+        } else {
+          acc = max(acc, w);
+        }
+      }
+      if (uMaskAdjC[mi].w > 0.5) acc = 1.0 - acc;
+      float alpha = clamp(acc * uMaskAdjC[mi].z, 0.0, 1.0);
+      if (mi == uMaskOverlayIdx) {
+        overlayMaskAlpha = alpha;
+      }
+      if (alpha < 0.0001) continue;
+
+      vec4 adjA = uMaskAdjA[mi];
+      vec4 adjB = uMaskAdjB[mi];
+      vec4 adjC = uMaskAdjC[mi];
+      bool hasAdj =
+        abs(adjA.x) > 0.0001 || abs(adjA.y) > 0.0001 || abs(adjA.z) > 0.0001 || abs(adjA.w) > 0.0001 ||
+        abs(adjB.x) > 0.0001 || abs(adjB.y) > 0.0001 || abs(adjB.z) > 0.0001 || abs(adjB.w) > 0.0001 ||
+        abs(adjC.x) > 0.0001 || abs(adjC.y) > 0.0001;
+      if (!hasAdj) continue;
+
+      float expGain = pow(2.0, adjA.x);
+      vec3 adj = c * localWbGains(adjB.z, adjB.w) * expGain;
+
+      if (abs(adjA.z) > 0.0001 || abs(adjA.w) > 0.0001) {
+        float m = clamp(pBlurBase * pow(expGain, 0.45), 0.0, 2.0);
+        float shW = pow(1.0 - smoothstep(0.04, 0.58, m), 1.5);
+        float hlW = pow(smoothstep(0.38, 0.96, m), 1.4);
+        adj *= pow(2.0, adjA.w * 1.45 * shW + adjA.z * 1.35 * hlW);
+      }
+
+      if (abs(adjB.x) > 0.0001 || abs(adjB.y) > 0.0001 || abs(adjA.y) > 0.0001 || abs(adjC.y) > 0.0001) {
+        float yLin = max(luma709(adj), 0.000001);
+        float p = pow(yLin, 0.45);
+        if (abs(adjB.y) > 0.0001) {
+          float wbW = pow(1.0 - smoothstep(0.0, 0.45, p), 1.4);
+          p = max(0.0, p + adjB.y * 0.14 * wbW);
+        }
+        if (abs(adjB.x) > 0.0001) {
+          float ww = pow(smoothstep(0.42, 1.0, p), 1.2);
+          p = max(0.0, p + adjB.x * 0.18 * ww);
+        }
+        if (abs(adjA.y) > 0.0001) {
+          float pivot = 0.46;
+          float slope = 1.0 + adjA.y * 0.65;
+          float delta = p - pivot;
+          float sW = 1.0 - pow(min(abs(delta) * 1.35, 0.85), 2.0);
+          p = max(0.0, pivot + delta * (1.0 + (slope - 1.0) * sW));
+        }
+        if (abs(adjC.y) > 0.0001) {
+          float pRef = clamp(pBlurBase * pow(expGain, 0.45), 0.0, 1.0);
+          float midW = clamp(4.0 * p * max(1.0 - p, 0.0), 0.0, 1.0);
+          p = max(0.0, p + (p - pRef) * adjC.y * 0.65 * midW);
+        }
+        float yNew = pow(p, 1.0 / 0.45);
+        adj *= clamp(yNew / yLin, 0.0, 12.0);
+      }
+
+      if (abs(adjC.x) > 0.0001) {
+        vec3 lab = linToOklab(adj);
+        float satScale = clamp(1.0 + adjC.x, 0.0, 2.5);
+        adj = oklabToLin(vec3(lab.x, lab.y * satScale, lab.z * satScale));
+      }
+
+      c = mix(c, adj, alpha);
+    }
   }
 
   // Edge-masked 9-tap Unsharp Mask sharpness (matches Rust pipeline.rs kernel without DC brightness drift)
@@ -329,6 +612,11 @@ void main() {
   }
 
   vec3 srgb = linToSrgb(softRolloff(c));
+
+  // Translucent ruby mask coverage overlay when hovering/editing a mask layer
+  if (uMaskOverlayIdx >= 0 && overlayMaskAlpha > 0.005) {
+    srgb = mix(srgb, vec3(0.90, 0.28, 0.30), overlayMaskAlpha * 0.48);
+  }
 
   // Alt-drag Whites / Blacks threshold mask
   if (uThreshold == 1) {
@@ -547,6 +835,9 @@ export class EditWebglEngine {
         'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks',
         'uVibrance', 'uSaturation', 'uChromaNr', 'uLumaNr', 'uSharpness', 'uSharpMask',
         'uCurveLut', 'uHasCurve',
+        'uHasHsl', 'uHsl',
+        'uMaskCount', 'uMaskOverlayIdx', 'uMaskAdjA', 'uMaskAdjB', 'uMaskAdjC',
+        'uMaskShapeCount', 'uMaskShapeMeta', 'uMaskShapeA', 'uMaskShapeB',
       ];
       for (const n of names) {
         this.uniforms[n] = gl.getUniformLocation(prog, n);
@@ -932,6 +1223,111 @@ export class EditWebglEngine {
       }
       gl.uniform1i(this.uniforms.uCurveLut, 1);
       gl.activeTexture(gl.TEXTURE0);
+    }
+
+    // 8-band HSL Color Mixer uniforms
+    const hasHsl = !isHslIdentity(r.hsl);
+    gl.uniform1i(this.uniforms.uHasHsl, hasHsl ? 1 : 0);
+    if (hasHsl) {
+      const hslArr = new Float32Array(8 * 3);
+      for (let i = 0; i < 8; i++) {
+        const ch = r.hsl[HSL_COLORS[i].key];
+        hslArr[i * 3] = ch.h / 100;
+        hslArr[i * 3 + 1] = ch.s / 100;
+        hslArr[i * 3 + 2] = ch.l / 100;
+      }
+      gl.uniform3fv(this.uniforms.uHsl, hslArr);
+    }
+
+    // Parametric Local Masks uniforms (upload active layers + optional overlay target layer)
+    const overlayId = params.maskOverlayId ?? null;
+    const renderLayers = (r.masks ?? [])
+      .filter((m) => {
+        if (!m.shapes.length) return false;
+        if (overlayId && m.id === overlayId) return true;
+        return m.enabled && m.opacity > 1e-4 && !isMaskAdjustmentsIdentity(m.adjustments);
+      })
+      .slice(0, MAX_MASKS);
+
+    gl.uniform1i(this.uniforms.uMaskCount, renderLayers.length);
+    let overlayIdx = -1;
+    if (renderLayers.length > 0) {
+      const adjA = new Float32Array(MAX_MASKS * 4);
+      const adjB = new Float32Array(MAX_MASKS * 4);
+      const adjC = new Float32Array(MAX_MASKS * 4);
+      const maxTotalShapes = MAX_MASKS * MAX_SHAPES_PER_MASK;
+      const shapeMeta = new Int32Array(maxTotalShapes * 4);
+      const shapeA = new Float32Array(maxTotalShapes * 4);
+      const shapeB = new Float32Array(maxTotalShapes * 4);
+      let sCount = 0;
+
+      for (let mi = 0; mi < renderLayers.length; mi++) {
+        const layer = renderLayers[mi];
+        if (overlayId && layer.id === overlayId) overlayIdx = mi;
+        const activeEff = layer.enabled ? 1 : 0;
+        const a = layer.adjustments;
+        adjA[mi * 4] = a.exposure * activeEff;
+        adjA[mi * 4 + 1] = (a.contrast / 100) * activeEff;
+        adjA[mi * 4 + 2] = (a.highlights / 100) * activeEff;
+        adjA[mi * 4 + 3] = (a.shadows / 100) * activeEff;
+
+        adjB[mi * 4] = (a.whites / 100) * activeEff;
+        adjB[mi * 4 + 1] = (a.blacks / 100) * activeEff;
+        adjB[mi * 4 + 2] = (a.temp / 100) * activeEff;
+        adjB[mi * 4 + 3] = (a.tint / 100) * activeEff;
+
+        adjC[mi * 4] = (a.saturation / 100) * activeEff;
+        adjC[mi * 4 + 1] = (a.clarity / 100) * activeEff;
+        adjC[mi * 4 + 2] = layer.opacity / 100;
+        adjC[mi * 4 + 3] = layer.invert ? 1 : 0;
+
+        for (let j = 0; j < Math.min(layer.shapes.length, MAX_SHAPES_PER_MASK); j++) {
+          if (sCount >= maxTotalShapes) break;
+          const sh = layer.shapes[j];
+          const kindCode =
+            sh.kind === 'linear' ? 0 : sh.kind === 'radial' ? 1 : sh.kind === 'luma_range' ? 2 : 3;
+          const opCode = sh.op === 'subtract' ? 1 : sh.op === 'intersect' ? 2 : 0;
+          shapeMeta[sCount * 4] = mi;
+          shapeMeta[sCount * 4 + 1] = kindCode;
+          shapeMeta[sCount * 4 + 2] = opCode;
+          shapeMeta[sCount * 4 + 3] = sh.invert ? 1 : 0;
+
+          if (sh.kind === 'linear') {
+            shapeA[sCount * 4] = sh.x0;
+            shapeA[sCount * 4 + 1] = sh.y0;
+            shapeA[sCount * 4 + 2] = sh.x1;
+            shapeA[sCount * 4 + 3] = sh.y1;
+          } else if (sh.kind === 'radial') {
+            shapeA[sCount * 4] = sh.cx;
+            shapeA[sCount * 4 + 1] = sh.cy;
+            shapeA[sCount * 4 + 2] = sh.rx;
+            shapeA[sCount * 4 + 3] = sh.ry;
+            shapeB[sCount * 4] = (-sh.rotation * Math.PI) / 180;
+            shapeB[sCount * 4 + 1] = sh.feather / 100;
+          } else if (sh.kind === 'luma_range') {
+            shapeA[sCount * 4] = sh.min;
+            shapeA[sCount * 4 + 1] = sh.max;
+            shapeA[sCount * 4 + 2] = sh.feather;
+          } else {
+            shapeA[sCount * 4] = sh.hue;
+            shapeA[sCount * 4 + 1] = sh.hue_width;
+            shapeA[sCount * 4 + 2] = sh.min_sat;
+            shapeA[sCount * 4 + 3] = sh.feather;
+          }
+          sCount++;
+        }
+      }
+      gl.uniform1i(this.uniforms.uMaskOverlayIdx, overlayIdx);
+      gl.uniform4fv(this.uniforms.uMaskAdjA, adjA);
+      gl.uniform4fv(this.uniforms.uMaskAdjB, adjB);
+      gl.uniform4fv(this.uniforms.uMaskAdjC, adjC);
+      gl.uniform1i(this.uniforms.uMaskShapeCount, sCount);
+      gl.uniform4iv(this.uniforms.uMaskShapeMeta, shapeMeta);
+      gl.uniform4fv(this.uniforms.uMaskShapeA, shapeA);
+      gl.uniform4fv(this.uniforms.uMaskShapeB, shapeB);
+    } else {
+      gl.uniform1i(this.uniforms.uMaskOverlayIdx, -1);
+      gl.uniform1i(this.uniforms.uMaskShapeCount, 0);
     }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

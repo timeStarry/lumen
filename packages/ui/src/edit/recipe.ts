@@ -21,8 +21,110 @@ export type EditSection =
   | 'tone'
   | 'curve'
   | 'color'
+  | 'hsl'
+  | 'masks'
   | 'detail'
   | 'super_res';
+
+export type HslColorKey =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'aqua'
+  | 'blue'
+  | 'purple'
+  | 'magenta';
+
+export interface HslChannel {
+  h: number;
+  s: number;
+  l: number;
+}
+
+export type HslEdit = Record<HslColorKey, HslChannel>;
+
+export const HSL_COLORS: ReadonlyArray<{
+  key: HslColorKey;
+  label: string;
+  swatch: string;
+}> = [
+  { key: 'red', label: '红', swatch: '#d94848' },
+  { key: 'orange', label: '橙', swatch: '#e07a32' },
+  { key: 'yellow', label: '黄', swatch: '#d9b536' },
+  { key: 'green', label: '绿', swatch: '#4da35c' },
+  { key: 'aqua', label: '青', swatch: '#3ba3a8' },
+  { key: 'blue', label: '蓝', swatch: '#4378cc' },
+  { key: 'purple', label: '紫', swatch: '#7e5cc4' },
+  { key: 'magenta', label: '洋红', swatch: '#c24d92' },
+];
+
+export const MAX_MASKS = 8;
+export const MAX_SHAPES_PER_MASK = 4;
+
+export type MaskShapeOp = 'add' | 'subtract' | 'intersect';
+
+export type MaskShape =
+  | {
+      kind: 'linear';
+      op: MaskShapeOp;
+      invert: boolean;
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
+    }
+  | {
+      kind: 'radial';
+      op: MaskShapeOp;
+      invert: boolean;
+      cx: number;
+      cy: number;
+      rx: number;
+      ry: number;
+      rotation: number;
+      feather: number;
+    }
+  | {
+      kind: 'luma_range';
+      op: MaskShapeOp;
+      invert: boolean;
+      min: number;
+      max: number;
+      feather: number;
+    }
+  | {
+      kind: 'color_range';
+      op: MaskShapeOp;
+      invert: boolean;
+      hue: number;
+      hue_width: number;
+      min_sat: number;
+      feather: number;
+    };
+
+export interface MaskAdjustments {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  temp: number;
+  tint: number;
+  saturation: number;
+  clarity: number;
+}
+
+export interface MaskLayer {
+  id: string;
+  name: string;
+  enabled: boolean;
+  invert: boolean;
+  opacity: number;
+  shapes: MaskShape[];
+  adjustments: MaskAdjustments;
+}
 
 export type SuperResScale = 1 | 2 | 4;
 
@@ -94,6 +196,8 @@ export interface EditRecipe {
   tone: ToneEdit;
   curve: CurveEdit;
   color: ColorEdit;
+  hsl: HslEdit;
+  masks: MaskLayer[];
   detail: DetailEdit;
   super_res: SuperResEdit;
 }
@@ -144,11 +248,13 @@ export const EDIT_SECTION_LABELS: Record<EditSection, string> = {
   tone: '光影色调',
   curve: '色调曲线',
   color: '色彩',
+  hsl: '混色器（HSL）',
+  masks: '局部蒙版',
   detail: '降噪与锐化',
   super_res: '超分辨率放大',
 };
 
-export const DEFAULT_SYNC_SECTIONS: EditSection[] = ['wb', 'tone', 'curve', 'color', 'detail'];
+export const DEFAULT_SYNC_SECTIONS: EditSection[] = ['wb', 'tone', 'curve', 'color', 'hsl', 'detail'];
 
 export interface CurvePreset {
   key: string;
@@ -295,6 +401,159 @@ export function isCurveIdentity(c?: CurveEdit | null): boolean {
   );
 }
 
+export function defaultHslChannel(): HslChannel {
+  return { h: 0, s: 0, l: 0 };
+}
+
+export function defaultHsl(): HslEdit {
+  return {
+    red: defaultHslChannel(),
+    orange: defaultHslChannel(),
+    yellow: defaultHslChannel(),
+    green: defaultHslChannel(),
+    aqua: defaultHslChannel(),
+    blue: defaultHslChannel(),
+    purple: defaultHslChannel(),
+    magenta: defaultHslChannel(),
+  };
+}
+
+export function defaultMaskAdjustments(): MaskAdjustments {
+  return {
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    temp: 0,
+    tint: 0,
+    saturation: 0,
+    clarity: 0,
+  };
+}
+
+export function defaultMaskShape(kind: MaskShape['kind'], op: MaskShapeOp = 'add'): MaskShape {
+  if (kind === 'linear') {
+    return { kind: 'linear', op, invert: false, x0: 0.5, y0: 0.9, x1: 0.5, y1: 0.4 };
+  }
+  if (kind === 'radial') {
+    return { kind: 'radial', op, invert: false, cx: 0.5, cy: 0.5, rx: 0.28, ry: 0.28, rotation: 0, feather: 50 };
+  }
+  if (kind === 'luma_range') {
+    return { kind: 'luma_range', op, invert: false, min: 0.0, max: 0.45, feather: 0.15 };
+  }
+  return { kind: 'color_range', op, invert: false, hue: 0, hue_width: 30, min_sat: 0.12, feather: 0.35 };
+}
+
+export function createMaskLayer(kind: MaskShape['kind'], existingCount: number): MaskLayer {
+  const labels: Record<MaskShape['kind'], string> = {
+    linear: '线性渐变',
+    radial: '径向渐变',
+    luma_range: '亮度范围',
+    color_range: '颜色范围',
+  };
+  return {
+    id: `m${Date.now().toString(36)}_${existingCount + 1}`,
+    name: `${labels[kind]} ${existingCount + 1}`,
+    enabled: true,
+    invert: false,
+    opacity: 100,
+    shapes: [defaultMaskShape(kind, 'add')],
+    adjustments: defaultMaskAdjustments(),
+  };
+}
+
+function normalizeMaskShape(raw: Partial<MaskShape> | null | undefined): MaskShape | null {
+  if (!raw || typeof raw !== 'object' || !raw.kind) return null;
+  const op: MaskShapeOp =
+    raw.op === 'subtract' || raw.op === 'intersect' ? raw.op : 'add';
+  const invert = Boolean(raw.invert);
+  const round4 = (v: number) => Math.round(v * 10_000) / 10_000;
+  if (raw.kind === 'linear') {
+    return {
+      kind: 'linear',
+      op,
+      invert,
+      x0: round4(clampNum(raw.x0, -1, 2, 0.5)),
+      y0: round4(clampNum(raw.y0, -1, 2, 0.9)),
+      x1: round4(clampNum(raw.x1, -1, 2, 0.5)),
+      y1: round4(clampNum(raw.y1, -1, 2, 0.4)),
+    };
+  }
+  if (raw.kind === 'radial') {
+    return {
+      kind: 'radial',
+      op,
+      invert,
+      cx: round4(clampNum(raw.cx, -0.5, 1.5, 0.5)),
+      cy: round4(clampNum(raw.cy, -0.5, 1.5, 0.5)),
+      rx: round4(clampNum(raw.rx, 0.005, 2, 0.28)),
+      ry: round4(clampNum(raw.ry, 0.005, 2, 0.28)),
+      rotation: Math.round(clampNum(raw.rotation, -180, 180, 0) * 100) / 100,
+      feather: Math.round(clampNum(raw.feather, 0, 100, 50) * 100) / 100,
+    };
+  }
+  if (raw.kind === 'luma_range') {
+    const mn = round4(clampNum(raw.min, 0, 1, 0));
+    const mx = round4(Math.max(mn, clampNum(raw.max, 0, 1, 0.45)));
+    return {
+      kind: 'luma_range',
+      op,
+      invert,
+      min: mn,
+      max: mx,
+      feather: round4(clampNum(raw.feather, 0, 0.5, 0.15)),
+    };
+  }
+  if (raw.kind === 'color_range') {
+    const hRaw = clampNum(raw.hue, -360, 720, 0);
+    const hue = Math.round((((hRaw % 360) + 360) % 360) * 100) / 100;
+    return {
+      kind: 'color_range',
+      op,
+      invert,
+      hue,
+      hue_width: Math.round(clampNum(raw.hue_width, 5, 180, 30) * 100) / 100,
+      min_sat: round4(clampNum(raw.min_sat, 0, 1, 0.12)),
+      feather: round4(clampNum(raw.feather, 0, 1, 0.35)),
+    };
+  }
+  return null;
+}
+
+function normalizeMaskLayer(raw: Partial<MaskLayer> | null | undefined, idx: number): MaskLayer | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const shapes = Array.isArray(raw.shapes)
+    ? raw.shapes
+        .map((s) => normalizeMaskShape(s))
+        .filter((s): s is MaskShape => s !== null)
+        .slice(0, MAX_SHAPES_PER_MASK)
+    : [];
+  if (shapes.length === 0) return null;
+  const adj = raw.adjustments;
+  return {
+    id: (raw.id && String(raw.id).trim()) || `m${idx + 1}`,
+    name: (raw.name && String(raw.name).trim().slice(0, 64)) || `蒙版 ${idx + 1}`,
+    enabled: raw.enabled !== false,
+    invert: Boolean(raw.invert),
+    opacity: Math.round(clampNum(raw.opacity, 0, 100, 100) * 100) / 100,
+    shapes,
+    adjustments: {
+      exposure: clampNum(adj?.exposure, -4, 4, 0),
+      contrast: clampNum(adj?.contrast, -100, 100, 0),
+      highlights: clampNum(adj?.highlights, -100, 100, 0),
+      shadows: clampNum(adj?.shadows, -100, 100, 0),
+      whites: clampNum(adj?.whites, -100, 100, 0),
+      blacks: clampNum(adj?.blacks, -100, 100, 0),
+      temp: clampNum(adj?.temp, -100, 100, 0),
+      tint: clampNum(adj?.tint, -100, 100, 0),
+      saturation: clampNum(adj?.saturation, -100, 100, 0),
+      clarity: clampNum(adj?.clarity, -100, 100, 0),
+    },
+  };
+}
+
 export function defaultRecipe(): EditRecipe {
   return {
     version: 1,
@@ -336,6 +595,8 @@ export function defaultRecipe(): EditRecipe {
       vibrance: 0,
       saturation: 0,
     },
+    hsl: defaultHsl(),
+    masks: [],
     detail: {
       denoise_mode: 'fast',
       chroma: 0,
@@ -410,6 +671,26 @@ export function normalizeRecipe(
       vibrance: clampNum(raw.color?.vibrance, -100, 100, 0),
       saturation: clampNum(raw.color?.saturation, -100, 100, 0),
     },
+    hsl: (() => {
+      const h = defaultHsl();
+      for (const { key } of HSL_COLORS) {
+        const src = raw.hsl?.[key];
+        if (src) {
+          h[key] = {
+            h: clampNum(src.h, -100, 100, 0),
+            s: clampNum(src.s, -100, 100, 0),
+            l: clampNum(src.l, -100, 100, 0),
+          };
+        }
+      }
+      return h;
+    })(),
+    masks: Array.isArray(raw.masks)
+      ? raw.masks
+          .map((m, idx) => normalizeMaskLayer(m, idx))
+          .filter((m): m is MaskLayer => m !== null)
+          .slice(0, MAX_MASKS)
+      : [],
     detail: (() => {
       const chroma = clampNum(raw.detail?.chroma, 0, 100, 0);
       const luma = clampNum(raw.detail?.luma, 0, 100, 0);
@@ -475,6 +756,39 @@ export function isColorIdentity(c: ColorEdit): boolean {
   return Math.abs(c.vibrance) < 1e-4 && Math.abs(c.saturation) < 1e-4;
 }
 
+export function isHslChannelIdentity(ch?: HslChannel | null): boolean {
+  if (!ch) return true;
+  return Math.abs(ch.h) < 1e-4 && Math.abs(ch.s) < 1e-4 && Math.abs(ch.l) < 1e-4;
+}
+
+export function isHslIdentity(hsl?: HslEdit | null): boolean {
+  if (!hsl) return true;
+  return HSL_COLORS.every(({ key }) => isHslChannelIdentity(hsl[key]));
+}
+
+export function isMaskAdjustmentsIdentity(adj?: MaskAdjustments | null): boolean {
+  if (!adj) return true;
+  return (
+    Math.abs(adj.exposure) < 1e-4 &&
+    Math.abs(adj.contrast) < 1e-4 &&
+    Math.abs(adj.highlights) < 1e-4 &&
+    Math.abs(adj.shadows) < 1e-4 &&
+    Math.abs(adj.whites) < 1e-4 &&
+    Math.abs(adj.blacks) < 1e-4 &&
+    Math.abs(adj.temp) < 1e-4 &&
+    Math.abs(adj.tint) < 1e-4 &&
+    Math.abs(adj.saturation) < 1e-4 &&
+    Math.abs(adj.clarity) < 1e-4
+  );
+}
+
+export function hasActiveMasks(masks?: MaskLayer[] | null): boolean {
+  if (!masks || masks.length === 0) return false;
+  return masks.some(
+    (m) => m.enabled && m.shapes.length > 0 && m.opacity > 1e-4 && !isMaskAdjustmentsIdentity(m.adjustments),
+  );
+}
+
 export function isDetailIdentity(d: DetailEdit): boolean {
   return d.chroma < 1e-4 && d.luma < 1e-4 && d.sharpness < 1e-4;
 }
@@ -512,6 +826,8 @@ export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
     isToneIdentity(r.tone) &&
     isCurveIdentity(r.curve) &&
     isColorIdentity(r.color) &&
+    isHslIdentity(r.hsl) &&
+    r.masks.length === 0 &&
     isDetailIdentity(r.detail) &&
     isSuperResIdentity(r.super_res)
   );
@@ -530,6 +846,8 @@ export function hasNonCropEdits(recipe?: Partial<EditRecipe> | null): boolean {
     !isToneIdentity(r.tone) ||
     !isCurveIdentity(r.curve) ||
     !isColorIdentity(r.color) ||
+    !isHslIdentity(r.hsl) ||
+    hasActiveMasks(r.masks) ||
     !isDetailIdentity(r.detail) ||
     !isSuperResIdentity(r.super_res)
   );
@@ -554,6 +872,8 @@ export function extractSections(
         blue: src.curve.blue.map((p) => [p[0], p[1]]),
       };
     } else if (s === 'color') out.color = { ...src.color };
+    else if (s === 'hsl') out.hsl = normalizeRecipe({ hsl: src.hsl }).hsl;
+    else if (s === 'masks') out.masks = normalizeRecipe({ masks: src.masks }).masks;
     else if (s === 'detail') out.detail = { ...src.detail };
     else if (s === 'super_res') out.super_res = { ...src.super_res };
   }
@@ -580,6 +900,8 @@ export function applySections(
         blue: src.curve.blue.map((p) => [p[0], p[1]]),
       };
     } else if (s === 'color') next.color = { ...src.color };
+    else if (s === 'hsl') next.hsl = normalizeRecipe({ hsl: src.hsl }).hsl;
+    else if (s === 'masks') next.masks = normalizeRecipe({ masks: src.masks }).masks;
     else if (s === 'detail') next.detail = { ...src.detail };
     else if (s === 'super_res') next.super_res = { ...src.super_res };
   }
@@ -645,6 +967,8 @@ export function activeRecipeSections(raw: EditRecipe): EditSection[] {
     out.push('tone');
   if (!isCurveIdentity(r.curve)) out.push('curve');
   if (Math.abs(r.color.vibrance) > 0.5 || Math.abs(r.color.saturation) > 0.5) out.push('color');
+  if (!isHslIdentity(r.hsl)) out.push('hsl');
+  if (r.masks.length > 0) out.push('masks');
   if (r.detail.chroma > 0.5 || r.detail.luma > 0.5 || r.detail.sharpness > 0.5) out.push('detail');
   if (r.optics.enabled && (r.optics.tca_enabled || Math.abs(r.optics.distortion) > 0.5 || Math.abs(r.optics.vignetting) > 0.5))
     out.push('optics');
@@ -800,6 +1124,8 @@ export function blendRecipes(
       vibrance: Math.round(lerp(base.color.vibrance, target.color.vibrance)),
       saturation: Math.round(lerp(base.color.saturation, target.color.saturation)),
     },
+    hsl: base.hsl,
+    masks: base.masks,
     detail: {
       denoise_mode: target.detail.denoise_mode,
       chroma: Math.round(lerp(base.detail.chroma, target.detail.chroma)),
@@ -856,6 +1182,8 @@ export function diffChangedSections(prevRaw: EditRecipe, nextRaw: EditRecipe): E
   if (JSON.stringify(prev.tone) !== JSON.stringify(next.tone)) changed.push('tone');
   if (JSON.stringify(prev.curve) !== JSON.stringify(next.curve)) changed.push('curve');
   if (JSON.stringify(prev.color) !== JSON.stringify(next.color)) changed.push('color');
+  if (JSON.stringify(prev.hsl) !== JSON.stringify(next.hsl)) changed.push('hsl');
+  if (JSON.stringify(prev.masks) !== JSON.stringify(next.masks)) changed.push('masks');
   if (JSON.stringify(prev.detail) !== JSON.stringify(next.detail)) changed.push('detail');
   if (JSON.stringify(prev.optics) !== JSON.stringify(next.optics)) changed.push('optics');
   return changed;
@@ -881,7 +1209,9 @@ export function pruneAutoMetaForDiff(
 ): AutoHistoryMeta | undefined {
   if (!prevMeta) return undefined;
   if (isIdentityRecipe(nextRecipe)) return undefined;
-  const touched = diffChangedSections(prevRecipe, nextRecipe).filter((sec) => sec !== 'curve');
+  const touched = diffChangedSections(prevRecipe, nextRecipe).filter(
+    (sec) => sec !== 'curve' && sec !== 'hsl' && sec !== 'masks',
+  );
   if (touched.length === 0) return prevMeta;
   const touchedSet = new Set<EditSection>(touched);
 
@@ -977,6 +1307,23 @@ export function describeRecipeDiff(
     changed.push({ key: 'color.vibrance', label: '自然饱和度', detail: fmtSigned(next.color.vibrance) });
   if (Math.abs(prev.color.saturation - next.color.saturation) > 0.5)
     changed.push({ key: 'color.saturation', label: '饱和度', detail: fmtSigned(next.color.saturation) });
+
+  if (JSON.stringify(prev.hsl) !== JSON.stringify(next.hsl)) {
+    const activeColors = HSL_COLORS.filter(({ key }) => !isHslChannelIdentity(next.hsl[key]));
+    changed.push({
+      key: 'hsl',
+      label: '混色器（HSL）',
+      detail: activeColors.length ? `${activeColors.length} 色` : '已重置',
+    });
+  }
+
+  if (JSON.stringify(prev.masks) !== JSON.stringify(next.masks)) {
+    changed.push({
+      key: 'masks',
+      label: '局部蒙版',
+      detail: next.masks.length ? `${next.masks.length} 层` : '已清空',
+    });
+  }
 
   if (
     prev.detail.denoise_mode !== next.detail.denoise_mode ||

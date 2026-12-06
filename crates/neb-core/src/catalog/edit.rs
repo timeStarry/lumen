@@ -17,10 +17,12 @@ const VALID_SECTIONS: &[&str] = &[
     "tone",
     "curve",
     "color",
+    "hsl",
+    "masks",
     "detail",
     "super_res",
 ];
-const DEFAULT_PRESET_SECTIONS: &[&str] = &["wb", "tone", "curve", "color", "detail"];
+const DEFAULT_PRESET_SECTIONS: &[&str] = &["wb", "tone", "curve", "color", "hsl", "detail"];
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BatchEditItem {
@@ -516,10 +518,31 @@ impl Core {
     }
 
     fn edit_batch_apply(&self, params: Value) -> Result<Value> {
+        fn deserialize_some_value<'de, D>(
+            deserializer: D,
+        ) -> std::result::Result<Option<Value>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Value::deserialize(deserializer).map(Some)
+        }
+        #[derive(Deserialize)]
+        struct BatchApplyItemArg {
+            id: String,
+            #[serde(default, deserialize_with = "deserialize_some_value")]
+            recipe: Option<Value>,
+            #[serde(default)]
+            patch: Option<Value>,
+            #[serde(default)]
+            sections: Vec<String>,
+        }
         #[derive(Deserialize)]
         struct BatchApplyArgs {
+            #[serde(default)]
             ids: Vec<String>,
             #[serde(default)]
+            items: Vec<BatchApplyItemArg>,
+            #[serde(default, deserialize_with = "deserialize_some_value")]
             recipe: Option<Value>,
             #[serde(default)]
             patch: Option<Value>,
@@ -530,14 +553,43 @@ impl Core {
             #[serde(default)]
             source: Option<String>,
         }
+        #[derive(Clone)]
+        enum ResolvedTargetSpec {
+            Reset,
+            Recipe(Box<EditRecipe>),
+            Patch(Value),
+        }
+        struct ResolvedBatchEntry {
+            asset_id: String,
+            spec: ResolvedTargetSpec,
+            sections: Vec<String>,
+        }
+        fn parse_spec(recipe: Option<&Value>, patch: Option<&Value>) -> Result<ResolvedTargetSpec> {
+            ensure!(
+                recipe.is_some() || patch.is_some(),
+                "E_INVALID: edit.batch_apply requires recipe or patch"
+            );
+            match (recipe, patch) {
+                (Some(v), _) if v.is_null() => Ok(ResolvedTargetSpec::Reset),
+                (Some(v), _) => {
+                    let mut r: EditRecipe = serde_json::from_value(v.clone())
+                        .context("E_INVALID: Invalid EditRecipe payload")?;
+                    r.canonicalize();
+                    r.validate()?;
+                    Ok(ResolvedTargetSpec::Recipe(Box::new(r)))
+                }
+                (None, Some(p)) => {
+                    ensure!(p.is_object(), "E_INVALID: Edit patch must be a JSON object");
+                    Ok(ResolvedTargetSpec::Patch(p.clone()))
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+
         let args: BatchApplyArgs = parse(params)?;
         ensure!(
-            (1..=1000).contains(&args.ids.len()),
-            "E_INVALID: A batch must contain 1 to 1000 assets"
-        );
-        ensure!(
-            args.recipe.is_some() || args.patch.is_some(),
-            "E_INVALID: edit.batch_apply requires recipe or patch"
+            args.ids.is_empty() || args.items.is_empty(),
+            "E_INVALID: Specify either ids (shared patch/recipe) or items (per-asset recipes/patches), not both"
         );
         validate_sections(&args.sections)?;
         let source = args.source.unwrap_or_else(|| "user".to_owned());
@@ -554,29 +606,55 @@ impl Core {
             "E_INVALID: Batch label must be at most 120 characters"
         );
 
-        let parsed_recipe = match &args.recipe {
-            Some(v) if v.is_null() => Some(None),
-            Some(v) => {
-                let mut r: EditRecipe = serde_json::from_value(v.clone())
-                    .context("E_INVALID: Invalid EditRecipe payload")?;
-                r.canonicalize();
-                r.validate()?;
-                Some(Some(r))
-            }
-            None => None,
-        };
-        if let Some(patch) = &args.patch {
+        let mut entries: Vec<ResolvedBatchEntry> = Vec::new();
+        if !args.items.is_empty() {
             ensure!(
-                patch.is_object(),
-                "E_INVALID: Edit patch must be a JSON object"
+                (1..=1000).contains(&args.items.len()),
+                "E_INVALID: A batch must contain 1 to 1000 assets"
             );
-        }
-
-        // Deduplicate while preserving order
-        let mut unique_ids = Vec::with_capacity(args.ids.len());
-        for raw_id in &args.ids {
-            if !unique_ids.contains(raw_id) {
-                unique_ids.push(raw_id.clone());
+            let mut seen = std::collections::HashSet::with_capacity(args.items.len());
+            for item in &args.items {
+                ensure!(!item.id.trim().is_empty(), "E_INVALID: Item id is required");
+                ensure!(
+                    seen.insert(item.id.clone()),
+                    "E_INVALID: Duplicate asset id {} in edit.batch_apply items",
+                    item.id
+                );
+                let item_sections = if item.sections.is_empty() {
+                    args.sections.clone()
+                } else {
+                    validate_sections(&item.sections)?;
+                    item.sections.clone()
+                };
+                let spec = parse_spec(
+                    item.recipe.as_ref().or(args.recipe.as_ref()),
+                    item.patch.as_ref().or(args.patch.as_ref()),
+                )?;
+                entries.push(ResolvedBatchEntry {
+                    asset_id: item.id.clone(),
+                    spec,
+                    sections: item_sections,
+                });
+            }
+        } else {
+            ensure!(
+                (1..=1000).contains(&args.ids.len()),
+                "E_INVALID: A batch must contain 1 to 1000 assets"
+            );
+            // Validate shared recipe/patch once up front and clone for each target asset.
+            let shared_spec = parse_spec(args.recipe.as_ref(), args.patch.as_ref())?;
+            let mut unique_ids = Vec::with_capacity(args.ids.len());
+            for raw_id in &args.ids {
+                if !unique_ids.contains(raw_id) {
+                    unique_ids.push(raw_id.clone());
+                }
+            }
+            for asset_id in unique_ids {
+                entries.push(ResolvedBatchEntry {
+                    asset_id,
+                    spec: shared_spec.clone(),
+                    sections: args.sections.clone(),
+                });
             }
         }
 
@@ -589,7 +667,8 @@ impl Core {
         {
             let mut db = self.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for asset_id in &unique_ids {
+            for entry in &entries {
+                let asset_id = &entry.asset_id;
                 let row: Option<(String, Option<String>, Option<String>)> = tx
                     .query_row(
                         "SELECT kind, crop_json, edit_json FROM assets WHERE id=?1",
@@ -608,31 +687,30 @@ impl Core {
                     before_edit_json.as_deref(),
                     before_crop_json.as_deref(),
                 )?;
-                let next_recipe = match (&parsed_recipe, &args.patch) {
-                    (Some(None), _) => {
-                        if args.sections.is_empty() || args.sections.iter().any(|s| s == "all") {
+                let next_recipe = match &entry.spec {
+                    ResolvedTargetSpec::Reset => {
+                        if entry.sections.is_empty() || entry.sections.iter().any(|s| s == "all") {
                             None
                         } else {
                             let mut base = before_effective.unwrap_or_default();
-                            base.reset_sections(&args.sections)?;
+                            base.reset_sections(&entry.sections)?;
                             base.into_non_identity()?
                         }
                     }
-                    (Some(Some(src)), _) => {
-                        if args.sections.is_empty() || args.sections.iter().any(|s| s == "all") {
-                            src.clone().into_non_identity()?
+                    ResolvedTargetSpec::Recipe(src) => {
+                        if entry.sections.is_empty() || entry.sections.iter().any(|s| s == "all") {
+                            (**src).clone().into_non_identity()?
                         } else {
                             let mut base = before_effective.unwrap_or_default();
-                            base.apply_sections(src, &args.sections)?;
+                            base.apply_sections(src, &entry.sections)?;
                             base.into_non_identity()?
                         }
                     }
-                    (None, Some(patch)) => {
+                    ResolvedTargetSpec::Patch(patch) => {
                         let mut base = before_effective.unwrap_or_default();
                         base.merge_patch(patch)?;
                         base.into_non_identity()?
                     }
-                    (None, None) => unreachable!(),
                 };
                 let (after_edit_json, after_crop_json) = serialize_synced_edit(next_recipe)?;
                 persist_asset_edit_tx(
@@ -672,6 +750,7 @@ impl Core {
         Ok(json!({
             "batch_id": if updated_ids.is_empty() { Value::Null } else { json!(batch_id) },
             "updated": updated_ids.len(),
+            "updated_ids": updated_ids,
             "skipped": skipped,
         }))
     }

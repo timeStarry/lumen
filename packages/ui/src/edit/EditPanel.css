@@ -797,6 +797,252 @@
   text-decoration: underline;
 }
 
+/* 8-Band HSL Color Mixer */
+.edit-hsl-swatches {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: var(--nl-s-1);
+}
+
+.edit-hsl-swatch-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--nl-h-sm);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-sm);
+  background: var(--nl-canvas);
+  padding: 0;
+  cursor: pointer;
+}
+
+.edit-hsl-swatch-btn:hover {
+  background: var(--nl-hover);
+}
+
+.edit-hsl-swatch-btn.active {
+  background: var(--nl-pressed);
+  border-color: var(--nl-ring);
+}
+
+.edit-hsl-swatch-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--nl-r-pill);
+}
+
+.edit-hsl-swatch-dirty {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: var(--nl-r-pill);
+  background: var(--nl-ring);
+}
+
+.edit-hsl-channel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-2);
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-2);
+}
+
+/* Parametric Local Masks */
+.edit-mask-add-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--nl-s-1);
+}
+
+.edit-mask-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: var(--nl-h-xs);
+  padding: 0 var(--nl-s-1);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-canvas);
+  color: var(--nl-text-2);
+  font: inherit;
+  font-size: var(--nl-t-11);
+  cursor: pointer;
+}
+
+.edit-mask-add-btn:hover:not(:disabled) {
+  background: var(--nl-hover);
+  color: var(--nl-text);
+}
+
+.edit-mask-add-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.edit-mask-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-1);
+}
+
+.edit-mask-row {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+  padding: 2px var(--nl-s-2);
+  min-height: var(--nl-h-sm);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-sm);
+  background: var(--nl-canvas);
+}
+
+.edit-mask-row.selected {
+  background: var(--nl-pressed);
+  border-color: var(--nl-ring);
+}
+
+.edit-mask-row.disabled {
+  opacity: 0.55;
+}
+
+.edit-mask-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-1);
+  border: none;
+  background: transparent;
+  color: var(--nl-text);
+  font: inherit;
+  font-size: var(--nl-t-12);
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+}
+
+.edit-mask-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.edit-mask-meta {
+  font-size: var(--nl-t-10);
+  color: var(--nl-text-3);
+  flex: none;
+}
+
+.edit-mask-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--nl-h-xs);
+  height: var(--nl-h-xs);
+  border: none;
+  border-radius: var(--nl-r-xs);
+  background: transparent;
+  color: var(--nl-text-3);
+  padding: 0;
+  cursor: pointer;
+}
+
+.edit-mask-icon-btn:hover {
+  background: var(--nl-hover);
+  color: var(--nl-text);
+}
+
+.edit-mask-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-2);
+  padding: var(--nl-s-2);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-sm);
+  background: var(--nl-canvas);
+}
+
+.edit-mask-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-1);
+  flex-wrap: wrap;
+}
+
+.edit-mask-shapes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-2);
+  padding-top: var(--nl-s-1);
+  border-top: 1px solid var(--nl-line);
+}
+
+.edit-mask-shape-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nl-s-1);
+  padding: var(--nl-s-1) var(--nl-s-2);
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-side);
+}
+
+.edit-mask-shape-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nl-s-1);
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-2);
+}
+
+.edit-mask-shape-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+}
+
+.edit-mask-op-chip {
+  border: 1px solid var(--nl-line);
+  border-radius: var(--nl-r-xs);
+  background: var(--nl-canvas);
+  color: var(--nl-text);
+  font: inherit;
+  font-size: var(--nl-t-10);
+  padding: 1px var(--nl-s-1);
+  cursor: pointer;
+}
+
+.edit-mask-op-chip:hover {
+  background: var(--nl-hover);
+}
+
+.edit-mask-sub-row {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-1);
+  flex-wrap: wrap;
+}
+
+.edit-mask-sub-label {
+  font-size: var(--nl-t-10);
+  color: var(--nl-text-3);
+}
+
+.edit-mask-empty {
+  margin: 0;
+  font-size: var(--nl-t-11);
+  color: var(--nl-text-3);
+  line-height: 1.45;
+}
+
 .edit-ai-denoise-link:focus-visible {
   outline: 2px solid var(--nl-ring);
   outline-offset: 1px;

@@ -392,3 +392,57 @@ test('Phase 3.5: Tone Curve editor, per-step Edit Undo/Redo, Discard Session, Sa
 
   expect(errors).toEqual([]);
 });
+
+test('v0.4 Darkroom: 8-band HSL Color Mixer and Parametric Local Masks with interactive MaskCanvas & overlay', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await loadTwoSamplePhotos(page);
+  await page.getByRole('button', { name: 'alpha.png，0 星' }).dblclick();
+  const viewer = page.getByRole('dialog', { name: '沉浸影像查看器' });
+  await expect(viewer).toBeVisible();
+
+  await page.keyboard.press('e');
+  const panel = viewer.getByTestId('edit-panel');
+  await expect(panel).toBeVisible();
+
+  // 1. 8-Band HSL Color Mixer: expand, switch to Yellow swatch, adjust Hue/Saturation/Luminance
+  await panel.getByRole('button', { name: /混色器（HSL）/ }).click();
+  await panel.getByTestId('hsl-swatch-yellow').click();
+  await expect(panel.getByTestId('hsl-swatch-yellow')).toHaveAttribute('aria-checked', 'true');
+  const hslSection = panel.getByRole('region', { name: '混色器（HSL）' });
+  const hueSlider = hslSection.getByRole('slider', { name: '色相' });
+  await hueSlider.fill('-18');
+  await hueSlider.dispatchEvent('input');
+  await expect(hslSection.getByRole('button', { name: '重置黄色' })).toBeVisible();
+
+  // 2. Parametric Local Masks: open via M shortcut, create Linear Gradient mask, verify MaskCanvas handles
+  await page.keyboard.press('m');
+  await panel.getByTestId('mask-add-linear').click();
+  await expect(panel.getByTestId('mask-editor')).toBeVisible();
+  await expect(viewer.getByTestId('mask-canvas-overlay')).toBeVisible();
+  await expect(viewer.getByTestId('mask-linear-start-0')).toBeVisible();
+  await expect(viewer.getByTestId('mask-linear-end-0')).toBeVisible();
+
+  // Combine Linear Gradient with Intersect Luma Range (fog-tower workflow)
+  await panel.getByRole('button', { name: '∩ 亮度范围' }).click();
+  await expect(panel.getByText('亮度范围', { exact: true })).toBeVisible();
+
+  // Toggle ruby mask overlay via O shortcut
+  const overlayToggle = panel.getByRole('button', { name: '蒙版叠加（O）' });
+  await expect(overlayToggle).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press('o');
+  await expect(overlayToggle).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('o');
+  await expect(overlayToggle).toHaveAttribute('aria-pressed', 'false');
+
+  // Adjust local exposure inside mask and confirm Undo history recorded both HSL & Masks
+  const localExp = panel.getByTestId('mask-editor').getByRole('slider', { name: '局部曝光' });
+  await localExp.fill('-0.65');
+  await localExp.dispatchEvent('input');
+  const leftRail = viewer.getByTestId('edit-left-rail');
+  await expect(leftRail.getByRole('option', { name: /局部蒙版/ }).first()).toBeVisible();
+
+  expect(errors).toEqual([]);
+});

@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.3.1 · 2026-12-06
+
+暗房调色能力与 `lumen-cli` Agent 工作流重要补强：新增八通道 HSL 分色混音器、支持布尔组合与画布实时拖控的参数化局部蒙版，统一 `ai-edit` / `ai-detail` 与传感器 RAW 显影的所见即所得色彩链路，并升级 `edit.batch_apply` 支持单事务异构配方批处理与单一 `batch_id` 原子回滚。目录版本保持 v15，与 0.3.0 完全平滑兼容。
+
+八通道 HSL 分色混音器
+- 新增红、橙、黄、绿、青、蓝、紫、洋红 8 通道独立色相、饱和度与明亮度精调（`EditRecipe.hsl`），基于 OKLab 感知色彩空间、中性灰/雪地保护门控与保色域明度投影，可单独提亮通透红果或偏暖黄叶而不污染白雪与中性灰；桌面 WebGL2 实时渲染与 Rust 导出管线完全同构。
+- 完整支持 24 项 Lightroom / Camera Raw 标准 `.xmp` 标签（`crs:HueAdjustment*` / `crs:SaturationAdjustment*` / `crs:LuminanceAdjustment*`）无损双向读写，并支持按「分色 HSL」模块选择性复制粘贴配方。
+
+参数化局部蒙版与画布交互
+- 新增最多 8 层的非破坏性参数化局部蒙版（`EditRecipe.masks`），单层支持最多 4 个形状（线性渐变 `linear`、径向渐变 `radial`、亮度范围 `luma_range`、颜色范围 `color_range`）按加/减/交集（`add` / `subtract` / `intersect`）组合，支持层与形状反转、不透明度及局部曝光/对比度/高光/阴影/白黑场/色温/色调/饱和度/清晰度调节。
+- 暗房画布新增线性与径向蒙版矢量手柄（`MaskCanvas`），支持直接拖拽中心、方向、羽化与旋转控制点，使用裁剪不变的定向归一化坐标系确保自由旋转与裁剪后蒙版锚点精准锁定；新增快捷键 `M` 快速展开局部蒙版、`O` 切换宝石红蒙版覆盖层，且 `.xmp` 双向同步完整保留既有外部 Lightroom 蒙版。
+
+lumen-cli 显影对齐与异构批处理
+- `ai-edit` 与 `ai-detail` 视觉代理默认（`--source auto`）对齐传感器 RAW 显影管线（支持 `--source auto|raw|embedded` 显式切换，并在返回 JSON 中标明 `source_kind`），消除内嵌机内 JPEG 与最终成片间的曝光/色温偏差；`ai-triage` 保持高速机内快览优先，不支持 RAW 显影的格式自动平滑回退。
+- `edit.batch_apply` 新增异构数组载荷 `items: [{ id, patch | recipe, sections? }]`，支持在单次 SQLite `IMMEDIATE` 事务内为多张照片提交各自独立的调色配方或重置操作，并归入单一 `batch_id` 供 `edit.batch_undo` 一键原子回滚，同时保持旧版共享配方 `ids` 参数完全兼容。
+
 ## 0.3.0 · 2026-12-05
 
 全新上线 WebGL2 非破坏性暗房编辑工作台与智能自动调色引擎，接入按需安装的本地 ONNX 深度降噪与无损 2× / 4× 超分辨率放大，新增 Nikon Z 30 传感器原始显影支持，全面重构设置工作区、查看器缩放与对比底栏，并随包推出面向 AI Agent 的 `lumen-cli` 工作流。图片库目录由 v14 自动升级至 v15（自动无损迁移原有图库、评级、旗标、色标、精选集、关键词与裁剪配方；升级后的目录无法由 0.2.7 及更早版本重新打开，升级前建议备份目录数据）。

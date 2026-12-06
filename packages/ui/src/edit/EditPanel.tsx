@@ -31,11 +31,21 @@ import {
   type CropOverlayKind,
 } from './crop-geometry';
 import {
+  HSL_COLORS,
+  MAX_MASKS,
+  MAX_SHAPES_PER_MASK,
   WB_PRESETS,
   applySections,
   blendRecipes,
+  createMaskLayer,
+  defaultHsl,
+  defaultHslChannel,
+  defaultMaskAdjustments,
+  defaultMaskShape,
   defaultRecipe,
   isCurveIdentity,
+  isHslChannelIdentity,
+  isHslIdentity,
   isIdentityRecipe,
   normalizeRecipe,
   type AspectPresetKey,
@@ -47,6 +57,10 @@ import {
   type EditHistoryEntry,
   type EditRecipe,
   type EditSection,
+  type HslColorKey,
+  type MaskLayer,
+  type MaskShape,
+  type MaskShapeOp,
   type OpticalAnalysisSummary,
   type SuperResScale,
   type WbMode,
@@ -158,6 +172,11 @@ export default function EditPanel(props: {
   onOpenAiSettings?: () => void;
   onEnsureSaved?: () => Promise<void>;
   onFinish?: () => void;
+  selectedMaskId?: string | null;
+  maskOverlayVisible?: boolean;
+  maskPanelTriggerSeq?: number;
+  onSelectMask?: (maskId: string | null) => void;
+  onToggleMaskOverlay?: () => void;
   onToggleCrop: () => void;
   onCycleOverlay: () => void;
   onSwapAspect: () => void;
@@ -176,6 +195,9 @@ export default function EditPanel(props: {
   const [toneOpen, setToneOpen] = createSignal(true);
   const [curveOpen, setCurveOpen] = createSignal(false);
   const [colorOpen, setColorOpen] = createSignal(true);
+  const [hslOpen, setHslOpen] = createSignal(false);
+  const [activeHslColor, setActiveHslColor] = createSignal<HslColorKey>('red');
+  const [masksOpen, setMasksOpen] = createSignal(false);
   const [detailOpen, setDetailOpen] = createSignal(false);
   const [superResOpen, setSuperResOpen] = createSignal(false);
   const [opticsOpen, setOpticsOpen] = createSignal(false);
@@ -432,6 +454,42 @@ export default function EditPanel(props: {
     const c = props.recipe.color;
     return Math.abs(c.vibrance) > 0.5 || Math.abs(c.saturation) > 0.5;
   });
+  const hslDirty = createMemo(() => !isHslIdentity(props.recipe.hsl));
+  const hslSummary = createMemo(() => {
+    const count = HSL_COLORS.filter(({ key }) => !isHslChannelIdentity(props.recipe.hsl[key])).length;
+    return count > 0 ? `${count} 色已调` : undefined;
+  });
+  const activeHslMeta = createMemo(
+    () => HSL_COLORS.find((c) => c.key === activeHslColor()) ?? HSL_COLORS[0]!,
+  );
+  const masksDirty = createMemo(() => props.recipe.masks.length > 0);
+  const masksSummary = createMemo(() =>
+    props.recipe.masks.length > 0 ? `${props.recipe.masks.length} 层` : undefined,
+  );
+  const selectedMask = createMemo<MaskLayer | null>(() => {
+    const list = props.recipe.masks;
+    if (!list.length) return null;
+    if (props.selectedMaskId) {
+      const found = list.find((m) => m.id === props.selectedMaskId);
+      if (found) return found;
+    }
+    return list[0] ?? null;
+  });
+  const maskPanelTriggerSeq = createMemo(() => props.maskPanelTriggerSeq ?? 0);
+  createEffect(
+    on(
+      maskPanelTriggerSeq,
+      (seq) => {
+        if (seq > 0) {
+          setMasksOpen(true);
+          if (!props.selectedMaskId && props.recipe.masks.length > 0) {
+            props.onSelectMask?.(props.recipe.masks[0]!.id);
+          }
+        }
+      },
+      { defer: true },
+    ),
+  );
   const curveDirty = createMemo(() => !isCurveIdentity(props.recipe.curve));
   const detailDirty = createMemo(() => {
     const d = props.recipe.detail;
@@ -823,6 +881,21 @@ export default function EditPanel(props: {
         blue: props.recipe.curve.blue.map((p) => [p[0], p[1]]),
       },
       color: { ...props.recipe.color },
+      hsl: {
+        red: { ...props.recipe.hsl.red },
+        orange: { ...props.recipe.hsl.orange },
+        yellow: { ...props.recipe.hsl.yellow },
+        green: { ...props.recipe.hsl.green },
+        aqua: { ...props.recipe.hsl.aqua },
+        blue: { ...props.recipe.hsl.blue },
+        purple: { ...props.recipe.hsl.purple },
+        magenta: { ...props.recipe.hsl.magenta },
+      },
+      masks: props.recipe.masks.map((m) => ({
+        ...m,
+        shapes: m.shapes.map((s) => ({ ...s })),
+        adjustments: { ...m.adjustments },
+      })),
       detail: { ...props.recipe.detail },
       super_res: { ...props.recipe.super_res },
     };
@@ -831,6 +904,64 @@ export default function EditPanel(props: {
     // while keeping Tone Curve and unrelated auto chips active.
     props.onChangeRecipe(next, { commit });
   }
+
+  function addMask(kind: MaskShape['kind']) {
+    if (props.recipe.masks.length >= MAX_MASKS) return;
+    const layer = createMaskLayer(kind, props.recipe.masks.length);
+    setMasksOpen(true);
+    updateRecipe((d) => {
+      d.masks.push(layer);
+    }, true);
+    props.onSelectMask?.(layer.id);
+  }
+
+  function mutateSelectedMask(updater: (mask: MaskLayer) => void, commit = false) {
+    const target = selectedMask();
+    if (!target) return;
+    updateRecipe((d) => {
+      const m = d.masks.find((item) => item.id === target.id);
+      if (m) updater(m);
+    }, commit);
+  }
+
+  function removeMask(maskId: string) {
+    const remaining = props.recipe.masks.filter((m) => m.id !== maskId);
+    updateRecipe((d) => {
+      d.masks = d.masks.filter((m) => m.id !== maskId);
+    }, true);
+    if (props.selectedMaskId === maskId) {
+      props.onSelectMask?.(remaining[0]?.id ?? null);
+    }
+  }
+
+  function addShapeToSelectedMask(kind: MaskShape['kind'], op: MaskShapeOp) {
+    mutateSelectedMask((m) => {
+      if (m.shapes.length >= MAX_SHAPES_PER_MASK) return;
+      m.shapes.push(defaultMaskShape(kind, op));
+    }, true);
+  }
+
+  function cycleShapeOp(shapeIndex: number) {
+    const order: MaskShapeOp[] = ['add', 'subtract', 'intersect'];
+    mutateSelectedMask((m) => {
+      const sh = m.shapes[shapeIndex];
+      if (!sh) return;
+      const nextOp = order[(order.indexOf(sh.op) + 1) % order.length]!;
+      sh.op = nextOp;
+    }, true);
+  }
+
+  const maskShapeKindLabel = (kind: MaskShape['kind']) =>
+    kind === 'linear'
+      ? '线性渐变'
+      : kind === 'radial'
+        ? '径向渐变'
+        : kind === 'luma_range'
+          ? '亮度范围'
+          : '颜色范围';
+
+  const maskOpLabel = (op: MaskShapeOp) =>
+    op === 'subtract' ? '减去' : op === 'intersect' ? '交集' : '叠加';
 
   function selectAspectPreset(preset: AspectPresetKey) {
     if (!props.cropActive) props.onToggleCrop();
@@ -1509,6 +1640,556 @@ export default function EditPanel(props: {
               })
             }
           />
+        </EditAccordion>
+
+        {/* 8-Band HSL Color Mixer */}
+        <EditAccordion
+          title="混色器（HSL）"
+          open={hslOpen()}
+          dirty={hslDirty()}
+          summary={hslSummary()}
+          onToggle={() => setHslOpen((v) => !v)}
+          onReset={() =>
+            updateRecipe((d) => {
+              d.hsl = defaultHsl();
+            }, true)
+          }
+        >
+          <div class="edit-hsl-swatches" role="radiogroup" aria-label="选择 HSL 颜色通道">
+            <For each={HSL_COLORS}>
+              {(item) => {
+                const isSelected = () => activeHslColor() === item.key;
+                const isDirty = () => !isHslChannelIdentity(props.recipe.hsl[item.key]);
+                return (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected()}
+                    aria-label={`${item.label}色通道`}
+                    data-testid={`hsl-swatch-${item.key}`}
+                    class="edit-hsl-swatch-btn"
+                    classList={{ active: isSelected() }}
+                    title={`${item.label}色`}
+                    onClick={() => setActiveHslColor(item.key)}
+                  >
+                    <span class="edit-hsl-swatch-dot" style={{ background: item.swatch }} />
+                    <Show when={isDirty()}>
+                      <span class="edit-hsl-swatch-dirty" aria-hidden="true" />
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+          <div class="edit-hsl-channel-head">
+            <span>当前通道：{activeHslMeta().label}色</span>
+            <Show when={!isHslChannelIdentity(props.recipe.hsl[activeHslColor()])}>
+              <button
+                type="button"
+                class="edit-link-btn"
+                onClick={() =>
+                  updateRecipe((d) => {
+                    d.hsl[activeHslColor()] = defaultHslChannel();
+                  }, true)
+                }
+              >
+                重置{activeHslMeta().label}色
+              </button>
+            </Show>
+          </div>
+          <ParameterSlider
+            label="色相"
+            value={props.recipe.hsl[activeHslColor()].h}
+            min={-100}
+            max={100}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.hsl[activeHslColor()].h = v;
+              })
+            }
+          />
+          <ParameterSlider
+            label="饱和度"
+            value={props.recipe.hsl[activeHslColor()].s}
+            min={-100}
+            max={100}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.hsl[activeHslColor()].s = v;
+              })
+            }
+          />
+          <ParameterSlider
+            label="明亮度"
+            value={props.recipe.hsl[activeHslColor()].l}
+            min={-100}
+            max={100}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.hsl[activeHslColor()].l = v;
+              })
+            }
+          />
+        </EditAccordion>
+
+        {/* Parametric Local Masks */}
+        <EditAccordion
+          title="局部蒙版"
+          open={masksOpen()}
+          dirty={masksDirty()}
+          summary={masksSummary()}
+          onToggle={() => {
+            const nextOpen = !masksOpen();
+            setMasksOpen(nextOpen);
+            if (nextOpen && props.recipe.masks.length > 0) {
+              const valid = props.recipe.masks.some((m) => m.id === props.selectedMaskId);
+              if (!valid) props.onSelectMask?.(props.recipe.masks[0]!.id);
+            }
+          }}
+          onReset={() => {
+            updateRecipe((d) => {
+              d.masks = [];
+            }, true);
+            props.onSelectMask?.(null);
+          }}
+        >
+          <div class="edit-mask-add-grid" role="group" aria-label="新建局部蒙版">
+            <button
+              type="button"
+              class="edit-mask-add-btn"
+              data-testid="mask-add-linear"
+              disabled={props.recipe.masks.length >= MAX_MASKS}
+              onClick={() => addMask('linear')}
+            >
+              <Icon name="plus" size={11} />
+              <span>线性</span>
+            </button>
+            <button
+              type="button"
+              class="edit-mask-add-btn"
+              data-testid="mask-add-radial"
+              disabled={props.recipe.masks.length >= MAX_MASKS}
+              onClick={() => addMask('radial')}
+            >
+              <Icon name="plus" size={11} />
+              <span>径向</span>
+            </button>
+            <button
+              type="button"
+              class="edit-mask-add-btn"
+              data-testid="mask-add-luma"
+              disabled={props.recipe.masks.length >= MAX_MASKS}
+              onClick={() => addMask('luma_range')}
+            >
+              <Icon name="plus" size={11} />
+              <span>亮度</span>
+            </button>
+            <button
+              type="button"
+              class="edit-mask-add-btn"
+              data-testid="mask-add-color"
+              disabled={props.recipe.masks.length >= MAX_MASKS}
+              onClick={() => addMask('color_range')}
+            >
+              <Icon name="plus" size={11} />
+              <span>颜色</span>
+            </button>
+          </div>
+
+          <Show
+            when={props.recipe.masks.length > 0}
+            fallback={
+              <p class="edit-mask-empty">
+                添加线性渐变、径向渐变、亮度范围或颜色范围蒙版（最多 {MAX_MASKS} 层），支持叠加/减去/交集组合。
+              </p>
+            }
+          >
+            <div class="edit-mask-list" role="listbox" aria-label="蒙版图层列表">
+              <For each={props.recipe.masks}>
+                {(mask) => {
+                  const isSel = () => selectedMask()?.id === mask.id;
+                  return (
+                    <div
+                      class="edit-mask-row"
+                      classList={{ selected: isSel(), disabled: !mask.enabled }}
+                      data-testid={`mask-row-${mask.id}`}
+                    >
+                      <button
+                        type="button"
+                        class="edit-mask-icon-btn"
+                        aria-label={mask.enabled ? `停用${mask.name}` : `启用${mask.name}`}
+                        aria-pressed={mask.enabled}
+                        onClick={() =>
+                          updateRecipe((d) => {
+                            const target = d.masks.find((item) => item.id === mask.id);
+                            if (target) target.enabled = !target.enabled;
+                          }, true)
+                        }
+                      >
+                        <Icon name={mask.enabled ? 'eye' : 'eye-off'} size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        class="edit-mask-select"
+                        aria-selected={isSel()}
+                        onClick={() => props.onSelectMask?.(mask.id)}
+                      >
+                        <span class="edit-mask-name">{mask.name}</span>
+                        <span class="edit-mask-meta">
+                          {mask.shapes.length} 形状{mask.invert ? ' · 反转' : ''}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        class="edit-mask-icon-btn"
+                        aria-label={`删除${mask.name}`}
+                        onClick={() => removeMask(mask.id)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+
+            <Show when={selectedMask()}>
+              {(curMask) => (
+                <div class="edit-mask-editor" data-testid="mask-editor">
+                  <div class="edit-mask-toolbar">
+                    <Toggle
+                      pressed={Boolean(props.maskOverlayVisible)}
+                      onChange={() => {
+                        const target = curMask();
+                        if (props.selectedMaskId !== target.id) {
+                          props.onSelectMask?.(target.id);
+                        }
+                        props.onToggleMaskOverlay?.();
+                      }}
+                    >
+                      <span>蒙版叠加（O）</span>
+                    </Toggle>
+                    <Toggle
+                      pressed={curMask().invert}
+                      onChange={() =>
+                        mutateSelectedMask((m) => {
+                          m.invert = !m.invert;
+                        }, true)
+                      }
+                    >
+                      <span>反转</span>
+                    </Toggle>
+                    <button
+                      type="button"
+                      class="edit-link-btn"
+                      onClick={() =>
+                        mutateSelectedMask((m) => {
+                          m.adjustments = defaultMaskAdjustments();
+                        }, true)
+                      }
+                    >
+                      重置参数
+                    </button>
+                  </div>
+
+                  <div class="edit-mask-shapes">
+                    <For each={curMask().shapes}>
+                      {(shape, idx) => (
+                        <div class="edit-mask-shape-card">
+                          <div class="edit-mask-shape-head">
+                            <span class="edit-mask-shape-left">
+                              <Show when={idx() > 0}>
+                                <button
+                                  type="button"
+                                  class="edit-mask-op-chip"
+                                  title="点击切换布尔运算（叠加 / 减去 / 交集）"
+                                  onClick={() => cycleShapeOp(idx())}
+                                >
+                                  {maskOpLabel(shape.op)}
+                                </button>
+                              </Show>
+                              <span>{maskShapeKindLabel(shape.kind)}</span>
+                            </span>
+                            <span class="edit-mask-shape-left">
+                              <button
+                                type="button"
+                                class="edit-link-btn"
+                                onClick={() =>
+                                  mutateSelectedMask((m) => {
+                                    const s = m.shapes[idx()];
+                                    if (s) s.invert = !s.invert;
+                                  }, true)
+                                }
+                              >
+                                {shape.invert ? '已反转' : '反转'}
+                              </button>
+                              <Show when={curMask().shapes.length > 1}>
+                                <button
+                                  type="button"
+                                  class="edit-mask-icon-btn"
+                                  aria-label="移除该形状"
+                                  onClick={() =>
+                                    mutateSelectedMask((m) => {
+                                      m.shapes.splice(idx(), 1);
+                                    }, true)
+                                  }
+                                >
+                                  <Icon name="x" size={12} />
+                                </button>
+                              </Show>
+                            </span>
+                          </div>
+
+                          <Show when={shape.kind === 'radial'}>
+                            <ParameterSlider
+                              label="羽化"
+                              value={shape.kind === 'radial' ? shape.feather : 50}
+                              min={0}
+                              max={100}
+                              defaultValue={50}
+                              format={(v) => `${Math.round(v)}`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'radial') s.feather = v;
+                                })
+                              }
+                            />
+                          </Show>
+
+                          <Show when={shape.kind === 'luma_range'}>
+                            <ParameterSlider
+                              label="暗部下限"
+                              value={shape.kind === 'luma_range' ? Math.round(shape.min * 100) : 0}
+                              min={0}
+                              max={100}
+                              defaultValue={0}
+                              format={(v) => `${Math.round(v)}%`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'luma_range') {
+                                    s.min = Math.min(s.max, v / 100);
+                                  }
+                                })
+                              }
+                            />
+                            <ParameterSlider
+                              label="亮部上限"
+                              value={shape.kind === 'luma_range' ? Math.round(shape.max * 100) : 45}
+                              min={0}
+                              max={100}
+                              defaultValue={45}
+                              format={(v) => `${Math.round(v)}%`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'luma_range') {
+                                    s.max = Math.max(s.min, v / 100);
+                                  }
+                                })
+                              }
+                            />
+                            <ParameterSlider
+                              label="过渡羽化"
+                              value={shape.kind === 'luma_range' ? Math.round(shape.feather * 100) : 15}
+                              min={0}
+                              max={50}
+                              defaultValue={15}
+                              format={(v) => `${Math.round(v)}%`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'luma_range') s.feather = v / 100;
+                                })
+                              }
+                            />
+                          </Show>
+
+                          <Show when={shape.kind === 'color_range'}>
+                            <ParameterSlider
+                              label="目标色相"
+                              value={shape.kind === 'color_range' ? Math.round(shape.hue) : 0}
+                              min={0}
+                              max={360}
+                              defaultValue={0}
+                              format={(v) => `${Math.round(v)}°`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'color_range') s.hue = v;
+                                })
+                              }
+                            />
+                            <ParameterSlider
+                              label="色相宽度"
+                              value={shape.kind === 'color_range' ? Math.round(shape.hue_width) : 30}
+                              min={5}
+                              max={180}
+                              defaultValue={30}
+                              format={(v) => `±${Math.round(v)}°`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'color_range') s.hue_width = v;
+                                })
+                              }
+                            />
+                            <ParameterSlider
+                              label="最低饱和度"
+                              value={shape.kind === 'color_range' ? Math.round(shape.min_sat * 100) : 12}
+                              min={0}
+                              max={100}
+                              defaultValue={12}
+                              format={(v) => `${Math.round(v)}%`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'color_range') s.min_sat = v / 100;
+                                })
+                              }
+                            />
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+
+                    <Show when={curMask().shapes.length < MAX_SHAPES_PER_MASK}>
+                      <div class="edit-mask-sub-row">
+                        <span class="edit-mask-sub-label">组合：</span>
+                        <button
+                          type="button"
+                          class="edit-mask-op-chip"
+                          onClick={() => addShapeToSelectedMask('luma_range', 'intersect')}
+                        >
+                          ∩ 亮度范围
+                        </button>
+                        <button
+                          type="button"
+                          class="edit-mask-op-chip"
+                          onClick={() => addShapeToSelectedMask('color_range', 'intersect')}
+                        >
+                          ∩ 颜色范围
+                        </button>
+                        <button
+                          type="button"
+                          class="edit-mask-op-chip"
+                          onClick={() => addShapeToSelectedMask('radial', 'subtract')}
+                        >
+                          − 径向减去
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
+
+                  <ParameterSlider
+                    label="不透明度"
+                    value={curMask().opacity}
+                    min={0}
+                    max={100}
+                    defaultValue={100}
+                    format={(v) => `${Math.round(v)}%`}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.opacity = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部曝光"
+                    value={curMask().adjustments.exposure}
+                    min={-4}
+                    max={4}
+                    step={0.05}
+                    defaultValue={0}
+                    format={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} EV`}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.exposure = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部对比度"
+                    value={curMask().adjustments.contrast}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.contrast = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部高光"
+                    value={curMask().adjustments.highlights}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.highlights = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部阴影"
+                    value={curMask().adjustments.shadows}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.shadows = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部色温"
+                    value={curMask().adjustments.temp}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.temp = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部色调"
+                    value={curMask().adjustments.tint}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.tint = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部饱和度"
+                    value={curMask().adjustments.saturation}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.saturation = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部清晰度"
+                    value={curMask().adjustments.clarity}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.clarity = v;
+                      })
+                    }
+                  />
+                </div>
+              )}
+            </Show>
+          </Show>
         </EditAccordion>
 
         {/* Detail & Denoise */}

@@ -619,6 +619,7 @@ impl Service {
         &self,
         id: &str,
         profile: neb_core::AiProxyProfile,
+        source_mode: neb_core::AiProxySource,
         sandbox_recipe: Option<&neb_core::EditRecipe>,
         compare_before: bool,
     ) -> Result<neb_core::AiProxyRender, CommandError> {
@@ -641,19 +642,30 @@ impl Service {
                     base_edit.as_ref(),
                     sandbox_recipe,
                     profile,
+                    source_mode,
                     compare_before,
                     &asset.metadata,
                     focus_center,
                 )
             } else {
+                let want_raw = !source_mode.prefers_embedded(profile) && asset.kind == "raw";
                 let tier = if profile == neb_core::AiProxyProfile::AiDetail {
                     PreviewTier::Full
                 } else {
                     PreviewTier::P2560
                 };
-                let base_img = self.render_preview_with_mode(&asset, tier, true, false)?;
+                let base_img = if want_raw {
+                    match self.render_preview_with_mode(&asset, tier, true, true) {
+                        Ok(img) => img,
+                        Err(_) => self.render_preview_with_mode(&asset, tier, true, false)?,
+                    }
+                } else {
+                    self.render_preview_with_mode(&asset, tier, true, false)?
+                };
+                let source_kind = base_img.source.clone();
                 neb_core::render_ai_proxy_from_jpeg(
                     &base_img.jpeg,
+                    source_kind,
                     base_edit.as_ref(),
                     sandbox_recipe,
                     profile,
@@ -1654,6 +1666,7 @@ impl Service {
             )?;
             let proxy = neb_core::render_ai_proxy_from_jpeg(
                 &base_img.jpeg,
+                base_img.source.clone(),
                 asset.effective_edit().as_ref(),
                 None,
                 neb_core::AiProxyProfile::AiTriage,
@@ -1937,16 +1950,18 @@ impl Service {
             return self.asset_value(&self.core.asset(&asset_id)?);
         }
         if command == "edit.batch_apply" {
-            let ids: Vec<String> = params
-                .get("ids")
+            let value = self.core.dispatch(command, params)?;
+            let ids: Vec<String> = value
+                .get("updated_ids")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            let value = self.core.dispatch(command, params)?;
             for asset_id in &ids {
                 self.previews
                     .remove_prefix(&format!("preview-v3:{asset_id}:"));
             }
-            self.enqueue_remote_xmp_if_enabled(&ids, false);
+            if !ids.is_empty() {
+                self.enqueue_remote_xmp_if_enabled(&ids, false);
+            }
             return Ok(value);
         }
         if command == "edit.batch_undo" {

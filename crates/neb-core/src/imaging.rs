@@ -1560,8 +1560,10 @@ pub fn apply_edit_to_preview_jpeg(
 }
 
 /// Renders an AI Vision Proxy from an already-fetched JPEG (for remote assets).
+#[allow(clippy::too_many_arguments)]
 pub fn render_ai_proxy_from_jpeg(
     jpeg: &[u8],
+    source_kind: impl Into<String>,
     base_edit: Option<&EditRecipe>,
     sandbox_edit: Option<&EditRecipe>,
     profile: AiProxyProfile,
@@ -1584,6 +1586,7 @@ pub fn render_ai_proxy_from_jpeg(
     finish_ai_proxy_from_rgb(
         full_rgb,
         src_gamut,
+        source_kind.into(),
         base_edit,
         sandbox_edit,
         profile,
@@ -1631,31 +1634,46 @@ pub struct AiProxyRender {
     pub detail_crop_jpeg: Option<Vec<u8>>,
     pub detail_crop_size: Option<(u32, u32)>,
     pub analysis: ImageAnalysis,
+    /// Actual decode pipeline used for the base pixels (`raw_demosaic`, `embedded_jpeg`, `embedded_fallback`, `raster`, etc.).
+    pub source_kind: String,
 }
 
 /// Renders a token-efficient sRGB color-managed proxy for multimodal AI agents,
 /// supporting sandbox recipe evaluation (`--recipe`), Before/After comparison sprites,
 /// and 1:1 focus/center detail crops (`ai-detail`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_ai_proxy(
     path: &Path,
     base_edit: Option<&EditRecipe>,
     sandbox_edit: Option<&EditRecipe>,
     profile: AiProxyProfile,
+    source_mode: crate::pipeline::AiProxySource,
     compare_before: bool,
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
 ) -> Result<AiProxyRender> {
+    let prefers_embedded = source_mode.prefers_embedded(profile);
     let decode_cap = match profile {
-        AiProxyProfile::AiDetail => None, // Need native pixels for 1:1 512px detail crop
+        AiProxyProfile::AiDetail if !prefers_embedded => None, // Native sensor pixels for 1:1 512px crop
+        AiProxyProfile::AiDetail => Some(9600), // Embedded full-size preview if explicitly requested
         AiProxyProfile::AiEdit => Some(2048),
         AiProxyProfile::AiTriage => Some(1024),
     };
-    let frame = render_frame(path, None, decode_cap, true, false)?;
+    let frame = match render_frame(path, None, decode_cap, prefers_embedded, false) {
+        Ok(frame) => frame,
+        Err(_) if decode_cap.is_none() => {
+            // Gracefully fall back to embedded preview for unsupported RAW formats (e.g. CR3 / Nikon HE*) on ai-detail.
+            render_frame(path, None, Some(9600), true, false)?
+        }
+        Err(err) => return Err(err),
+    };
+    let source_kind = frame.source.to_owned();
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     finish_ai_proxy_from_rgb(
         frame.image.to_rgb8(),
         src_gamut,
+        source_kind,
         base_edit,
         sandbox_edit,
         profile,
@@ -1669,6 +1687,7 @@ pub fn render_ai_proxy(
 fn finish_ai_proxy_from_rgb(
     full_rgb: RgbImage,
     src_gamut: crate::icc::KnownGamut,
+    source_kind: String,
     base_edit: Option<&EditRecipe>,
     sandbox_edit: Option<&EditRecipe>,
     profile: AiProxyProfile,
@@ -1736,6 +1755,7 @@ fn finish_ai_proxy_from_rgb(
         detail_crop_jpeg,
         detail_crop_size,
         analysis,
+        source_kind,
     })
 }
 
@@ -1744,7 +1764,7 @@ pub fn analyze_image_file(
     edit: Option<&EditRecipe>,
     metadata: &BTreeMap<String, String>,
 ) -> Result<ImageAnalysis> {
-    let frame = render_frame(path, None, Some(1024), true, false)?;
+    let frame = render_frame(path, None, Some(1024), false, false)?;
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let rgb = frame.image.to_rgb8();

@@ -45,7 +45,8 @@ pub use cache::{CacheLease, CacheManager, Reservation};
 pub use catalog::{compute_xmp_update, Core, PendingXmpUpdate};
 pub use edit::{
     build_curve_lut, constrain_rotated_crop, ColorEdit, CurveEdit, DetailEdit, EditRecipe,
-    GeometryEdit, OpticsEdit, ToneEdit, WhiteBalanceEdit, EDIT_RECIPE_VERSION,
+    GeometryEdit, HslChannel, HslEdit, MaskAdjustments, MaskLayer, MaskShape, OpticsEdit, ToneEdit,
+    WhiteBalanceEdit, EDIT_RECIPE_VERSION, MAX_MASKS, MAX_SHAPES_PER_MASK,
 };
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};
@@ -64,7 +65,7 @@ pub use model::{
     Asset, Collection, Crop, EditBatchSummary, EditPreset, EditSnapshot, Library, Location,
     ScanProgress, ScanReport,
 };
-pub use pipeline::{AiProxyProfile, ImageAnalysis};
+pub use pipeline::{AiProxyProfile, AiProxySource, ImageAnalysis};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
 pub use super_res::{
     super_res_file, validate_output_bounds, SuperResFormat, SuperResOptions, SuperResOutputMode,
