@@ -43,6 +43,9 @@ enum Action {
         tier: Option<String>,
         #[arg(long)]
         profile: Option<String>,
+        /// Base pixel decode source for RAW proxies: auto (default: raw for ai-edit/ai-detail, embedded for ai-triage), raw, or embedded.
+        #[arg(long, default_value = "auto")]
+        source: String,
         /// Optional EditRecipe JSON string or @path/to/recipe.json for sandbox evaluation without mutating catalog.
         #[arg(long)]
         recipe: Option<String>,
@@ -76,6 +79,9 @@ enum Action {
         id: String,
         #[arg(long, default_value = "ai-edit")]
         profile: String,
+        /// Base pixel decode source for RAW proxies: auto (default: raw for ai-edit/ai-detail, embedded for ai-triage), raw, or embedded.
+        #[arg(long, default_value = "auto")]
+        source: String,
         #[arg(long)]
         recipe: Option<String>,
         #[arg(long)]
@@ -234,6 +240,7 @@ fn run() -> anyhow::Result<()> {
         id,
         tier,
         profile,
+        source,
         recipe,
         compare_before,
         uncropped,
@@ -248,6 +255,7 @@ fn run() -> anyhow::Result<()> {
                 &service,
                 id,
                 effective_profile,
+                source,
                 recipe.as_deref(),
                 *compare_before,
                 out.as_deref(),
@@ -293,6 +301,7 @@ fn run() -> anyhow::Result<()> {
     if let Action::AiContext {
         id,
         profile,
+        source,
         recipe,
         compare_before,
         out_dir,
@@ -302,6 +311,7 @@ fn run() -> anyhow::Result<()> {
             &service,
             id,
             profile,
+            source,
             recipe.as_deref(),
             *compare_before,
             out_dir,
@@ -447,6 +457,7 @@ mod tests {
             &service,
             id,
             "ai-edit",
+            "auto",
             Some(r#"{"tone":{"exposure":0.8,"contrast":20}}"#),
             true,
             Some(&compare_out),
@@ -457,13 +468,16 @@ mod tests {
         .unwrap();
         assert!(fs::read(&compare_out).unwrap().starts_with(&[0xFF, 0xD8]));
         assert!(ai_meta["base64"].as_str().unwrap().len() > 100);
+        assert!(ai_meta["source_kind"].as_str().is_some());
         // Sandbox preview must NOT mutate catalog edit state
         let after_sandbox = service.execute("edit.get", json!({"id": id})).unwrap();
         assert_eq!(after_sandbox["has_edits"], false);
 
         let ctx_dir = scratch.path().join("ctx");
         let ctx =
-            ai_proxy::run_ai_context(&service, id, "ai-detail", None, false, &ctx_dir).unwrap();
+            ai_proxy::run_ai_context(&service, id, "ai-detail", "auto", None, false, &ctx_dir)
+                .unwrap();
+        assert!(ctx["proxy"]["source_kind"].as_str().is_some());
         assert!(Path::new(ctx["proxy"]["path"].as_str().unwrap()).is_file());
         assert!(Path::new(ctx["proxy"]["detail_path"].as_str().unwrap()).is_file());
 

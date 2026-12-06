@@ -1,15 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_SYNC_SECTIONS,
+  activeRecipeSections,
   applySections,
   blendRecipes,
   buildCurveLut,
   computeSuperResExportDims,
+  createMaskLayer,
   defaultRecipe,
   describeRecipeDiff,
   extractSections,
+  hasActiveMasks,
   hasNonCropEdits,
   isCurveIdentity,
+  isHslIdentity,
   isIdentityRecipe,
   normalizeRecipe,
   pruneAutoMetaForDiff,
@@ -419,5 +423,48 @@ describe('EditRecipe helpers', () => {
     expect(k1).not.toBe(k2);
     expect(k2).toContain('"sr":2');
     expect(kCropped).not.toContain('"sr"');
+  });
+
+  it('normalizes 8-band HSL and parametric local masks, tracks selective sections, and describes diffs', () => {
+    const base = defaultRecipe();
+    expect(isHslIdentity(base.hsl)).toBe(true);
+    expect(hasActiveMasks(base.masks)).toBe(false);
+
+    const mask = createMaskLayer('linear', 0);
+    mask.shapes.push({
+      kind: 'luma_range',
+      op: 'intersect',
+      invert: false,
+      min: 0,
+      max: 0.45,
+      feather: 0.15,
+    });
+    mask.adjustments.exposure = -0.65;
+    mask.adjustments.clarity = 20;
+
+    const edited = normalizeRecipe({
+      hsl: {
+        ...base.hsl,
+        red: { h: 0, s: 20, l: 15 },
+        yellow: { h: -12, s: 18, l: 0 },
+      },
+      masks: [mask],
+    });
+    expect(isIdentityRecipe(edited)).toBe(false);
+    expect(isHslIdentity(edited.hsl)).toBe(false);
+    expect(hasActiveMasks(edited.masks)).toBe(true);
+    expect(activeRecipeSections(edited)).toEqual(['hsl', 'masks']);
+
+    const onlyHsl = applySections(defaultRecipe(), edited, ['hsl']);
+    expect(onlyHsl.hsl.red.l).toBe(15);
+    expect(onlyHsl.masks).toHaveLength(0);
+
+    const hslDiff = describeRecipeDiff(base, onlyHsl);
+    expect(hslDiff.label).toBe('混色器（HSL）');
+
+    const maskOnly = applySections(defaultRecipe(), edited, ['masks']);
+    expect(maskOnly.masks).toHaveLength(1);
+    const maskDiff = describeRecipeDiff(base, maskOnly);
+    expect(maskDiff.label).toBe('局部蒙版');
   });
 });

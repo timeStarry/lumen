@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use neb_core::{AiProxyProfile, EditRecipe};
+use neb_core::{AiProxyProfile, AiProxySource, EditRecipe};
 use neb_service::{CommandError, Service};
 use serde_json::{json, Value};
 
@@ -73,6 +73,7 @@ pub fn run_ai_preview(
     service: &Service,
     id: &str,
     profile_raw: &str,
+    source_raw: &str,
     recipe_raw: Option<&str>,
     compare_before: bool,
     out: Option<&Path>,
@@ -85,11 +86,23 @@ pub fn run_ai_preview(
             "E_INVALID: Unknown --profile {profile_raw} (expected ai-triage, ai-edit, or ai-detail)"
         ),
     })?;
+    let source_mode = AiProxySource::parse(source_raw).ok_or_else(|| CommandError {
+        code: "E_INVALID",
+        message: format!(
+            "E_INVALID: Unknown --source {source_raw} (expected auto, raw, or embedded)"
+        ),
+    })?;
     let sandbox_recipe = match recipe_raw {
         Some(raw) => Some(parse_recipe_arg(raw)?),
         None => None,
     };
-    let rendered = service.render_ai_proxy(id, profile, sandbox_recipe.as_ref(), compare_before)?;
+    let rendered = service.render_ai_proxy(
+        id,
+        profile,
+        source_mode,
+        sandbox_recipe.as_ref(),
+        compare_before,
+    )?;
 
     if let Some(path) = out {
         fs::write(path, &rendered.jpeg).map_err(|err| CommandError {
@@ -108,6 +121,7 @@ pub fn run_ai_preview(
         let mut payload = json!({
             "id": id,
             "profile": profile.as_str(),
+            "source_kind": rendered.source_kind,
             "compare_before": compare_before,
             "mime": "image/jpeg",
             "width": rendered.width,
@@ -135,6 +149,7 @@ pub fn run_ai_preview(
     Ok(Some(json!({
         "id": id,
         "profile": profile.as_str(),
+        "source_kind": rendered.source_kind,
         "out": out.map(|p| p.to_string_lossy().into_owned()),
         "detail_out": detail_out.filter(|_| rendered.detail_crop_jpeg.is_some()).map(|p| p.to_string_lossy().into_owned()),
         "width": rendered.width,
@@ -175,6 +190,7 @@ pub fn run_ai_context(
     service: &Service,
     id: &str,
     profile_raw: &str,
+    source_raw: &str,
     recipe_raw: Option<&str>,
     compare_before: bool,
     out_dir: &Path,
@@ -183,6 +199,12 @@ pub fn run_ai_context(
         code: "E_INVALID",
         message: format!(
             "E_INVALID: Unknown --profile {profile_raw} (expected ai-triage, ai-edit, or ai-detail)"
+        ),
+    })?;
+    let source_mode = AiProxySource::parse(source_raw).ok_or_else(|| CommandError {
+        code: "E_INVALID",
+        message: format!(
+            "E_INVALID: Unknown --source {source_raw} (expected auto, raw, or embedded)"
         ),
     })?;
     let sandbox_recipe = match recipe_raw {
@@ -200,7 +222,13 @@ pub fn run_ai_context(
         .execute("edit.analyze", json!({"id": id}))
         .ok()
         .and_then(|v| v.get("optical").cloned());
-    let rendered = service.render_ai_proxy(id, profile, sandbox_recipe.as_ref(), compare_before)?;
+    let rendered = service.render_ai_proxy(
+        id,
+        profile,
+        source_mode,
+        sandbox_recipe.as_ref(),
+        compare_before,
+    )?;
 
     let main_name = if compare_before {
         format!("{id}_{}_compare.jpg", profile.as_str())
@@ -243,6 +271,7 @@ pub fn run_ai_context(
         "optical": optical,
         "proxy": {
             "profile": profile.as_str(),
+            "source_kind": rendered.source_kind,
             "compare_before": compare_before,
             "path": main_path.to_string_lossy(),
             "width": rendered.width,

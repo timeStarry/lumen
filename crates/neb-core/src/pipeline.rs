@@ -9,9 +9,12 @@
 //!    free straighten angle, flip_h/flip_v, crop in a single Catmull-Rom pass)
 //! 4. Bradford White Balance + Exposure (`* 2^EV`)
 //! 5. Multi-scale Highlights/Shadows + Whites/Blacks + Mid-gray Contrast S-curve
-//! 6. OKLab Vibrance (with skin-hue protection) + Saturation
-//! 7. Edge-masked Unsharp Mask sharpness
-//! 8. Soft highlight roll-off + target gamut encode
+//! 6. Tone Curve (Master RGB -> per-channel R/G/B Fritsch-Carlson LUT)
+//! 7. 8-Band HSL Color Mixer (partition-of-unity hue bands in OKLab + linear luminance)
+//! 8. OKLab Vibrance (with skin-hue protection) + Saturation
+//! 9. Parametric Local Masks (Linear / Radial / Luma Range / Color Range + local grade)
+//! 10. Edge-masked Unsharp Mask sharpness
+//! 11. Soft highlight roll-off + target gamut encode
 
 use std::collections::BTreeMap;
 
@@ -19,7 +22,7 @@ use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    edit::{EditRecipe, WhiteBalanceEdit},
+    edit::{EditRecipe, HslEdit, MaskLayer, MaskShape, WhiteBalanceEdit},
     icc::{gamut_to_linear, linear_to_gamut, KnownGamut},
     Crop,
 };
@@ -97,6 +100,39 @@ impl AiProxyProfile {
             Self::AiTriage => "ai-triage",
             Self::AiEdit => "ai-edit",
             Self::AiDetail => "ai-detail",
+        }
+    }
+}
+
+/// Source pixel decoding strategy for AI Vision Proxies (`--source auto|raw|embedded`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProxySource {
+    /// `ai-triage` uses fast camera embedded JPEG; `ai-edit` and `ai-detail` use true sensor RAW
+    /// demosaic so preview matches Darkroom and final export (falling back to embedded if unsupported).
+    #[default]
+    Auto,
+    /// Prefer true sensor RAW demosaic for every profile.
+    Raw,
+    /// Prefer fast camera embedded JPEG preview for every profile.
+    Embedded,
+}
+
+impl AiProxySource {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "raw" | "sensor" => Some(Self::Raw),
+            "embedded" | "camera" => Some(Self::Embedded),
+            _ => None,
+        }
+    }
+
+    pub fn prefers_embedded(self, profile: AiProxyProfile) -> bool {
+        match self {
+            Self::Auto => matches!(profile, AiProxyProfile::AiTriage),
+            Self::Raw => false,
+            Self::Embedded => true,
         }
     }
 }
@@ -474,7 +510,12 @@ pub fn apply_edit_recipe_full(
         });
     }
 
-    // 6. OKLab Vibrance (skin-protected) + Saturation
+    // 6a. 8-Band HSL Color Mixer (partition-of-unity hue bands in OKLab + linear luminance)
+    if !recipe.hsl.is_identity() {
+        apply_hsl_mixer(&mut work, width, &recipe.hsl);
+    }
+
+    // 6b. OKLab Vibrance (skin-protected) + Saturation
     let vibrance = (recipe.color.vibrance / 100.0) as f32;
     let saturation = (recipe.color.saturation / 100.0) as f32;
     if vibrance.abs() > 1e-4 || saturation.abs() > 1e-4 {
@@ -500,6 +541,21 @@ pub fn apply_edit_recipe_full(
                 px[2] = nb;
             }
         });
+    }
+
+    // 6c. Parametric Local Masks (Linear / Radial / Luma Range / Color Range + local grade)
+    if recipe.has_active_masks() {
+        let swapped = matches!(recipe.geometry.rotate_90, 90 | 270);
+        let orient_w = if swapped { src_h } else { src_w };
+        let orient_h = if swapped { src_w } else { src_h };
+        let orient_aspect = (orient_w as f32) / (orient_h as f32).max(1.0);
+        let crop = recipe.geometry.crop.unwrap_or(Crop {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+        apply_local_masks(&mut work, width, height, crop, orient_aspect, &recipe.masks);
     }
 
     // 7. Edge-masked Unsharp Mask Sharpness
@@ -543,6 +599,413 @@ pub fn apply_edit_recipe_full(
     });
 
     RgbImage::from_raw(width as u32, height as u32, out_raw).expect("buffer dimensions match")
+}
+
+/// Computes perceptual gamma-2.2 hue `[0..360)` and HSV saturation `[0..1]` + max component `[0..1]`.
+/// Identical math is used in WebGL2 (`webgl-engine.ts`) for HSL Color Mixer & Color Range masks.
+#[inline]
+fn linear_rgb_to_perceptual_hs(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let inv_g = 1.0_f32 / 2.2_f32;
+    let pr = r.max(0.0).powf(inv_g).min(1.0);
+    let pg = g.max(0.0).powf(inv_g).min(1.0);
+    let pb = b.max(0.0).powf(inv_g).min(1.0);
+    let cmax = pr.max(pg).max(pb);
+    let cmin = pr.min(pg).min(pb);
+    let delta = cmax - cmin;
+    if delta < 1e-5 || cmax < 1e-5 {
+        return (0.0, 0.0, cmax);
+    }
+    let sat = delta / cmax;
+    let h_raw = if (cmax - pr).abs() < 1e-6 {
+        ((pg - pb) / delta).rem_euclid(6.0)
+    } else if (cmax - pg).abs() < 1e-6 {
+        (pb - pr) / delta + 2.0
+    } else {
+        (pr - pg) / delta + 4.0
+    };
+    ((h_raw * 60.0).rem_euclid(360.0), sat, cmax)
+}
+
+/// 8-band partition-of-unity HSL Color Mixer in OKLab (hue/saturation) + linear luminance.
+fn apply_hsl_mixer(buf: &mut [f32], width: usize, hsl: &HslEdit) {
+    const CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0];
+    let chs = hsl.channels();
+    let mut h_vals = [0.0_f32; 8];
+    let mut s_vals = [0.0_f32; 8];
+    let mut l_vals = [0.0_f32; 8];
+    for i in 0..8 {
+        h_vals[i] = (chs[i].h / 100.0) as f32;
+        s_vals[i] = (chs[i].s / 100.0) as f32;
+        l_vals[i] = (chs[i].l / 100.0) as f32;
+    }
+
+    par_rows_mut(buf, width * 3, |_, row| {
+        for px in row.as_chunks_mut::<3>().0 {
+            let (hue_deg, sat, cmax) = linear_rgb_to_perceptual_hs(px[0], px[1], px[2]);
+            let chroma_gate = smoothstep(0.02, 0.10, sat) * smoothstep(0.005, 0.03, cmax);
+            if chroma_gate < 1e-4 {
+                continue;
+            }
+            // Locate adjacent hue band pair (partition of unity -> exact 1.0 total weight, C1 smooth).
+            let (i0, i1, t) = if hue_deg >= 320.0 {
+                (7_usize, 0_usize, (hue_deg - 320.0) / 40.0)
+            } else {
+                let mut seg = 0_usize;
+                while seg < 7 && hue_deg >= CENTERS[seg + 1] {
+                    seg += 1;
+                }
+                let span = (CENTERS[seg + 1] - CENTERS[seg]).max(1.0);
+                (seg, seg + 1, (hue_deg - CENTERS[seg]) / span)
+            };
+            let s = smoothstep(0.0, 1.0, t);
+            let dh = h_vals[i0] * (1.0 - s) + h_vals[i1] * s;
+            let ds = s_vals[i0] * (1.0 - s) + s_vals[i1] * s;
+            let dl = l_vals[i0] * (1.0 - s) + l_vals[i1] * s;
+            if dh.abs() < 1e-4 && ds.abs() < 1e-4 && dl.abs() < 1e-4 {
+                continue;
+            }
+
+            let [l_ok, mut a_ok, mut b_ok] = linear_rgb_to_oklab(px[0], px[1], px[2]);
+            if dh.abs() >= 1e-4 {
+                let theta = dh * std::f32::consts::FRAC_PI_6 * chroma_gate; // ±30 deg in OKLab
+                let (st, ct) = theta.sin_cos();
+                let na = a_ok * ct - b_ok * st;
+                let nb = a_ok * st + b_ok * ct;
+                a_ok = na;
+                b_ok = nb;
+            }
+            if ds.abs() >= 1e-4 {
+                let sat_scale = (1.0 + ds * chroma_gate).clamp(0.0, 2.2);
+                a_ok *= sat_scale;
+                b_ok *= sat_scale;
+            }
+            let [mut nr, mut ng, mut nb] = oklab_to_linear_rgb(l_ok, a_ok, b_ok);
+            if dl.abs() >= 1e-4 {
+                let luma_gain = 2.0_f32.powf(dl * 0.75 * chroma_gate);
+                nr *= luma_gain;
+                ng *= luma_gain;
+                nb *= luma_gain;
+            }
+            px[0] = nr;
+            px[1] = ng;
+            px[2] = nb;
+        }
+    });
+}
+
+#[inline]
+fn eval_mask_shape(
+    shape: &MaskShape,
+    nx: f32,
+    ny: f32,
+    orient_aspect: f32,
+    px_r: f32,
+    px_g: f32,
+    px_b: f32,
+) -> f32 {
+    let raw = match shape {
+        MaskShape::Linear { x0, y0, x1, y1, .. } => {
+            let p0x = (*x0 as f32) * orient_aspect;
+            let p0y = *y0 as f32;
+            let p1x = (*x1 as f32) * orient_aspect;
+            let p1y = *y1 as f32;
+            let vx = p1x - p0x;
+            let vy = p1y - p0y;
+            let len2 = (vx * vx + vy * vy).max(1e-6);
+            let px = nx * orient_aspect - p0x;
+            let py = ny - p0y;
+            let t = (px * vx + py * vy) / len2;
+            1.0 - smoothstep(0.0, 1.0, t)
+        }
+        MaskShape::Radial {
+            cx,
+            cy,
+            rx,
+            ry,
+            rotation,
+            feather,
+            ..
+        } => {
+            let dx = (nx - *cx as f32) * orient_aspect;
+            let dy = ny - *cy as f32;
+            let rad = (-(*rotation as f32)).to_radians();
+            let (sr, cr) = rad.sin_cos();
+            let ux = dx * cr - dy * sr;
+            let uy = dx * sr + dy * cr;
+            let rx_m = ((*rx as f32) * orient_aspect).max(1e-4);
+            let ry_m = (*ry as f32).max(1e-4);
+            let d = (ux / rx_m).hypot(uy / ry_m);
+            let inner = (1.0 - (*feather as f32) / 100.0).clamp(0.0, 1.0);
+            if inner >= 0.999 {
+                if d <= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                1.0 - smoothstep(inner, 1.0, d)
+            }
+        }
+        MaskShape::LumaRange {
+            min, max, feather, ..
+        } => {
+            let p = luma_709(px_r, px_g, px_b).clamp(0.0, 1.0).powf(0.45);
+            let mn = *min as f32;
+            let mx = *max as f32;
+            let ft = *feather as f32;
+            let lo = if mn <= 0.001 {
+                1.0
+            } else {
+                smoothstep((mn - ft).max(0.0), mn + 1e-4, p)
+            };
+            let hi = if mx >= 0.999 {
+                1.0
+            } else {
+                1.0 - smoothstep(mx - 1e-4, (mx + ft).min(1.0), p)
+            };
+            lo * hi
+        }
+        MaskShape::ColorRange {
+            hue,
+            hue_width,
+            min_sat,
+            feather,
+            ..
+        } => {
+            let (h, s, _) = linear_rgb_to_perceptual_hs(px_r, px_g, px_b);
+            let target = *hue as f32;
+            let diff = (h - target).abs();
+            let d_hue = diff.min(360.0 - diff);
+            let hw = *hue_width as f32;
+            let ft = *feather as f32;
+            let inner_w = hw * (1.0 - ft);
+            let outer_w = hw * (1.0 + ft * 0.5) + 1.0;
+            let w_hue = 1.0 - smoothstep(inner_w, outer_w, d_hue);
+            let ms = *min_sat as f32;
+            let w_sat = smoothstep((ms - 0.06).max(0.0), ms + 0.04, s);
+            w_hue * w_sat
+        }
+    };
+    let inverted = match shape {
+        MaskShape::Linear { invert, .. }
+        | MaskShape::Radial { invert, .. }
+        | MaskShape::LumaRange { invert, .. }
+        | MaskShape::ColorRange { invert, .. } => *invert,
+    };
+    if inverted {
+        1.0 - raw
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn eval_mask_layer(
+    layer: &MaskLayer,
+    nx: f32,
+    ny: f32,
+    orient_aspect: f32,
+    px_r: f32,
+    px_g: f32,
+    px_b: f32,
+) -> f32 {
+    let mut acc = 0.0_f32;
+    for (idx, shape) in layer.shapes.iter().enumerate() {
+        let w = eval_mask_shape(shape, nx, ny, orient_aspect, px_r, px_g, px_b);
+        if idx == 0 {
+            acc = match shape.op() {
+                "subtract" => 1.0 - w,
+                _ => w,
+            };
+        } else {
+            acc = match shape.op() {
+                "subtract" => acc * (1.0 - w),
+                "intersect" => acc * w,
+                _ => acc.max(w),
+            };
+        }
+    }
+    if layer.invert {
+        acc = 1.0 - acc;
+    }
+    (acc * (layer.opacity as f32 / 100.0)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn local_wb_gains(temp: f32, tint: f32) -> [f32; 3] {
+    if temp.abs() < 1e-4 && tint.abs() < 1e-4 {
+        return [1.0, 1.0, 1.0];
+    }
+    let warm = temp * 0.65;
+    let tn = tint * 0.65;
+    let r = 2.0_f32.powf(warm * 0.52 + tn * 0.22);
+    let g = 2.0_f32.powf(-tn * 0.34);
+    let b = 2.0_f32.powf(-warm * 0.58 + tn * 0.22);
+    let norm = luma_709(r, g, b).max(1e-4);
+    [r / norm, g / norm, b / norm]
+}
+
+/// Evaluates all enabled local adjustment mask layers in linear light.
+fn apply_local_masks(
+    buf: &mut [f32],
+    width: usize,
+    height: usize,
+    crop: Crop,
+    orient_aspect: f32,
+    masks: &[MaskLayer],
+) {
+    let active: Vec<&MaskLayer> = masks.iter().filter(|m| m.is_render_active()).collect();
+    if active.is_empty() || width == 0 || height == 0 {
+        return;
+    }
+
+    let needs_local_blur = active.iter().any(|m| {
+        m.adjustments.clarity.abs() > 1e-4
+            || m.adjustments.highlights.abs() > 1e-4
+            || m.adjustments.shadows.abs() > 1e-4
+    });
+
+    // Resolution-independent 5-tap wide perceptual luminance map (mirrors WebGL2 shader).
+    let p_blur_map = if needs_local_blur {
+        let mut p_src = vec![0.0_f32; width * height];
+        for (i, slot) in p_src.iter_mut().enumerate() {
+            let o = i * 3;
+            *slot = luma_709(buf[o], buf[o + 1], buf[o + 2])
+                .clamp(0.0, 2.0)
+                .powf(0.45);
+        }
+        let step = ((width.max(height) as f32) * 0.0047).round().max(1.0) as isize;
+        let mut p_blur = vec![0.0_f32; width * height];
+        par_rows_mut(&mut p_blur, width, |y, out_row| {
+            let yi = y as isize;
+            let y_up = (yi - step).clamp(0, height as isize - 1) as usize;
+            let y_dn = (yi + step).clamp(0, height as isize - 1) as usize;
+            for x in 0..width {
+                let xi = x as isize;
+                let x_lt = (xi - step).clamp(0, width as isize - 1) as usize;
+                let x_rt = (xi + step).clamp(0, width as isize - 1) as usize;
+                let m0 = p_src[y * width + x];
+                let m1 = p_src[y * width + x_rt];
+                let m2 = p_src[y * width + x_lt];
+                let m3 = p_src[y_dn * width + x];
+                let m4 = p_src[y_up * width + x];
+                out_row[x] = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
+            }
+        });
+        Some(p_blur)
+    } else {
+        None
+    };
+
+    let crop_x = crop.x as f32;
+    let crop_y = crop.y as f32;
+    let crop_w = crop.width as f32;
+    let crop_h = crop.height as f32;
+    let inv_w = 1.0_f32 / (width as f32);
+    let inv_h = 1.0_f32 / (height as f32);
+
+    let wb_gains: Vec<[f32; 3]> = active
+        .iter()
+        .map(|m| {
+            local_wb_gains(
+                (m.adjustments.temp / 100.0) as f32,
+                (m.adjustments.tint / 100.0) as f32,
+            )
+        })
+        .collect();
+
+    par_rows_mut(buf, width * 3, |y, row| {
+        let ny = crop_y + ((y as f32 + 0.5) * inv_h) * crop_h;
+        for x in 0..width {
+            let nx = crop_x + ((x as f32 + 0.5) * inv_w) * crop_w;
+            let o = x * 3;
+            let mut r = row[o];
+            let mut g = row[o + 1];
+            let mut b = row[o + 2];
+            let p_blur_base = p_blur_map
+                .as_ref()
+                .map(|m| m[y * width + x])
+                .unwrap_or_else(|| luma_709(r, g, b).clamp(0.0, 2.0).powf(0.45));
+
+            for (idx, layer) in active.iter().enumerate() {
+                let alpha = eval_mask_layer(layer, nx, ny, orient_aspect, r, g, b);
+                if alpha < 1e-4 {
+                    continue;
+                }
+                let adj = &layer.adjustments;
+                let wb = wb_gains[idx];
+                let exp_gain = 2.0_f32.powf(adj.exposure as f32);
+                let mut ar = r * wb[0] * exp_gain;
+                let mut ag = g * wb[1] * exp_gain;
+                let mut ab = b * wb[2] * exp_gain;
+
+                let hl = (adj.highlights / 100.0) as f32;
+                let sh = (adj.shadows / 100.0) as f32;
+                if hl.abs() > 1e-4 || sh.abs() > 1e-4 {
+                    let m = (p_blur_base * exp_gain.powf(0.45)).clamp(0.0, 2.0);
+                    let sh_w = (1.0 - smoothstep(0.04, 0.58, m)).powf(1.5);
+                    let hl_w = smoothstep(0.38, 0.96, m).powf(1.4);
+                    let ev = sh * 1.45 * sh_w + hl * 1.35 * hl_w;
+                    let gain = 2.0_f32.powf(ev);
+                    ar *= gain;
+                    ag *= gain;
+                    ab *= gain;
+                }
+
+                let wh = (adj.whites / 100.0) as f32;
+                let bl = (adj.blacks / 100.0) as f32;
+                let con = (adj.contrast / 100.0) as f32;
+                let cla = (adj.clarity / 100.0) as f32;
+                if wh.abs() > 1e-4 || bl.abs() > 1e-4 || con.abs() > 1e-4 || cla.abs() > 1e-4 {
+                    let y_lin = luma_709(ar, ag, ab).max(1e-6);
+                    let mut p = y_lin.powf(0.45);
+                    if bl.abs() > 1e-4 {
+                        let wb_w = (1.0 - smoothstep(0.0, 0.45, p)).powf(1.4);
+                        p = (p + bl * 0.14 * wb_w).max(0.0);
+                    }
+                    if wh.abs() > 1e-4 {
+                        let ww = smoothstep(0.42, 1.0, p).powf(1.2);
+                        p = (p + wh * 0.18 * ww).max(0.0);
+                    }
+                    if con.abs() > 1e-4 {
+                        let pivot = 0.46_f32;
+                        let slope = 1.0 + con * 0.65;
+                        let delta = p - pivot;
+                        let s_w = 1.0 - (delta.abs() * 1.35).min(0.85).powi(2);
+                        p = (pivot + delta * (1.0 + (slope - 1.0) * s_w)).max(0.0);
+                    }
+                    if cla.abs() > 1e-4 {
+                        let p_ref = (p_blur_base * exp_gain.powf(0.45)).clamp(0.0, 1.0);
+                        let mid_w = (4.0 * p * (1.0 - p).max(0.0)).clamp(0.0, 1.0);
+                        p = (p + (p - p_ref) * cla * 0.65 * mid_w).max(0.0);
+                    }
+                    let y_new = p.powf(1.0 / 0.45);
+                    let scale = (y_new / y_lin).clamp(0.0, 12.0);
+                    ar *= scale;
+                    ag *= scale;
+                    ab *= scale;
+                }
+
+                let sat = (adj.saturation / 100.0) as f32;
+                if sat.abs() > 1e-4 {
+                    let [l_ok, a_ok, b_ok] = linear_rgb_to_oklab(ar, ag, ab);
+                    let scale = (1.0 + sat).clamp(0.0, 2.5);
+                    let [nr, ng, nb] = oklab_to_linear_rgb(l_ok, a_ok * scale, b_ok * scale);
+                    ar = nr;
+                    ag = ng;
+                    ab = nb;
+                }
+
+                r = r * (1.0 - alpha) + ar * alpha;
+                g = g * (1.0 - alpha) + ag * alpha;
+                b = b * (1.0 - alpha) + ab * alpha;
+            }
+
+            row[o] = r;
+            row[o + 1] = g;
+            row[o + 2] = b;
+        }
+    });
 }
 
 /// Tier 0 edge-guided chroma denoise in `(Y, Cr, Cb)` opponent space.

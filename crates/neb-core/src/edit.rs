@@ -46,6 +46,50 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_opacity() -> f64 {
+    100.0
+}
+
+fn is_full_opacity(v: &f64) -> bool {
+    (*v - 100.0).abs() < 1e-4
+}
+
+fn default_radial_feather() -> f64 {
+    50.0
+}
+
+fn default_luma_feather() -> f64 {
+    0.15
+}
+
+fn default_color_hue_width() -> f64 {
+    30.0
+}
+
+fn default_color_min_sat() -> f64 {
+    0.12
+}
+
+fn default_color_feather() -> f64 {
+    0.35
+}
+
+fn default_mask_op() -> String {
+    "add".to_owned()
+}
+
+fn is_mask_op_add(v: &str) -> bool {
+    v == "add"
+}
+
 fn default_super_res_scale() -> u8 {
     1
 }
@@ -385,6 +429,490 @@ impl ColorEdit {
     }
 }
 
+/// Per-hue adjustment channel in 8-band Color Mixer / HSL (`-100..=100` each).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HslChannel {
+    /// Hue shift (`-100..=100`, maps to ±30° perceptual hue rotation in OKLab).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub h: f64,
+    /// Saturation shift (`-100..=100`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub s: f64,
+    /// Luminance shift (`-100..=100`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub l: f64,
+}
+
+impl HslChannel {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.h) && is_zero_f64(&self.s) && is_zero_f64(&self.l)
+    }
+
+    pub fn validate(&self, channel: &str) -> Result<()> {
+        for (axis, val) in [("h", self.h), ("s", self.s), ("l", self.l)] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: hsl.{channel}.{axis} must be within -100..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        for v in [&mut self.h, &mut self.s, &mut self.l] {
+            if v.abs() < 1e-4 {
+                *v = 0.0;
+            }
+        }
+    }
+}
+
+/// 8-band photographic HSL Color Mixer (matches Lightroom / ACR `crs:*Adjustment*` bands).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HslEdit {
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub red: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub orange: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub yellow: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub green: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub aqua: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub blue: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub purple: HslChannel,
+    #[serde(default, skip_serializing_if = "HslChannel::is_identity")]
+    pub magenta: HslChannel,
+}
+
+impl HslEdit {
+    pub fn channels(&self) -> [&HslChannel; 8] {
+        [
+            &self.red,
+            &self.orange,
+            &self.yellow,
+            &self.green,
+            &self.aqua,
+            &self.blue,
+            &self.purple,
+            &self.magenta,
+        ]
+    }
+
+    pub fn channels_mut(&mut self) -> [&mut HslChannel; 8] {
+        [
+            &mut self.red,
+            &mut self.orange,
+            &mut self.yellow,
+            &mut self.green,
+            &mut self.aqua,
+            &mut self.blue,
+            &mut self.purple,
+            &mut self.magenta,
+        ]
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.channels().into_iter().all(HslChannel::is_identity)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let names = [
+            "red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta",
+        ];
+        for (name, ch) in names.into_iter().zip(self.channels()) {
+            ch.validate(name)?;
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        for ch in self.channels_mut() {
+            ch.canonicalize();
+        }
+    }
+}
+
+pub const MAX_MASKS: usize = 8;
+pub const MAX_SHAPES_PER_MASK: usize = 4;
+
+/// Parametric mask shape evaluated in oriented full-frame normalized `[0..1]` space (spatial)
+/// or against the globally-graded pixel's perceptual luminance / hue-saturation (range).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MaskShape {
+    /// Linear gradient: weight = 1.0 at `(x0, y0)` fading smoothly to 0.0 at `(x1, y1)`.
+    Linear {
+        #[serde(default = "default_mask_op", skip_serializing_if = "is_mask_op_add")]
+        op: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    },
+    /// Elliptical radial gradient centered at `(cx, cy)` with radii `(rx, ry)`, rotation (deg), and feather (`0..=100`).
+    Radial {
+        #[serde(default = "default_mask_op", skip_serializing_if = "is_mask_op_add")]
+        op: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        #[serde(default, skip_serializing_if = "is_zero_f64")]
+        rotation: f64,
+        #[serde(default = "default_radial_feather")]
+        feather: f64,
+    },
+    /// Perceptual luminance range selector (`min..=max` in `[0..1]`, smooth `feather` in `[0..0.5]`).
+    LumaRange {
+        #[serde(default = "default_mask_op", skip_serializing_if = "is_mask_op_add")]
+        op: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+        min: f64,
+        max: f64,
+        #[serde(default = "default_luma_feather")]
+        feather: f64,
+    },
+    /// Perceptual hue & saturation range selector (`hue` 0..360 deg, `hue_width` 5..180 deg).
+    ColorRange {
+        #[serde(default = "default_mask_op", skip_serializing_if = "is_mask_op_add")]
+        op: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+        hue: f64,
+        #[serde(default = "default_color_hue_width")]
+        hue_width: f64,
+        #[serde(default = "default_color_min_sat")]
+        min_sat: f64,
+        #[serde(default = "default_color_feather")]
+        feather: f64,
+    },
+}
+
+impl MaskShape {
+    pub fn op(&self) -> &str {
+        match self {
+            Self::Linear { op, .. }
+            | Self::Radial { op, .. }
+            | Self::LumaRange { op, .. }
+            | Self::ColorRange { op, .. } => op.as_str(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let op = self.op();
+        ensure!(
+            matches!(op, "add" | "subtract" | "intersect"),
+            "E_INVALID: mask shape op must be add, subtract or intersect"
+        );
+        match self {
+            Self::Linear { x0, y0, x1, y1, .. } => {
+                for (name, v) in [("x0", *x0), ("y0", *y0), ("x1", *x1), ("y1", *y1)] {
+                    ensure!(
+                        v.is_finite() && (-1.0..=2.0).contains(&v),
+                        "E_INVALID: linear mask {name} must be within -1.0..=2.0"
+                    );
+                }
+            }
+            Self::Radial {
+                cx,
+                cy,
+                rx,
+                ry,
+                rotation,
+                feather,
+                ..
+            } => {
+                for (name, v) in [("cx", *cx), ("cy", *cy)] {
+                    ensure!(
+                        v.is_finite() && (-0.5..=1.5).contains(&v),
+                        "E_INVALID: radial mask {name} must be within -0.5..=1.5"
+                    );
+                }
+                for (name, v) in [("rx", *rx), ("ry", *ry)] {
+                    ensure!(
+                        v.is_finite() && (0.005..=2.0).contains(&v),
+                        "E_INVALID: radial mask {name} must be within 0.005..=2.0"
+                    );
+                }
+                ensure!(
+                    rotation.is_finite() && (-180.0..=180.0).contains(rotation),
+                    "E_INVALID: radial mask rotation must be within -180..=180"
+                );
+                ensure!(
+                    feather.is_finite() && (0.0..=100.0).contains(feather),
+                    "E_INVALID: radial mask feather must be within 0..=100"
+                );
+            }
+            Self::LumaRange {
+                min, max, feather, ..
+            } => {
+                ensure!(
+                    min.is_finite() && (0.0..=1.0).contains(min),
+                    "E_INVALID: luma_range.min must be within 0..=1"
+                );
+                ensure!(
+                    max.is_finite() && (0.0..=1.0).contains(max),
+                    "E_INVALID: luma_range.max must be within 0..=1"
+                );
+                ensure!(
+                    min <= max,
+                    "E_INVALID: luma_range.min must be <= luma_range.max"
+                );
+                ensure!(
+                    feather.is_finite() && (0.0..=0.5).contains(feather),
+                    "E_INVALID: luma_range.feather must be within 0..=0.5"
+                );
+            }
+            Self::ColorRange {
+                hue,
+                hue_width,
+                min_sat,
+                feather,
+                ..
+            } => {
+                ensure!(
+                    hue.is_finite() && (0.0..=360.0).contains(hue),
+                    "E_INVALID: color_range.hue must be within 0..=360"
+                );
+                ensure!(
+                    hue_width.is_finite() && (5.0..=180.0).contains(hue_width),
+                    "E_INVALID: color_range.hue_width must be within 5..=180"
+                );
+                ensure!(
+                    min_sat.is_finite() && (0.0..=1.0).contains(min_sat),
+                    "E_INVALID: color_range.min_sat must be within 0..=1"
+                );
+                ensure!(
+                    feather.is_finite() && (0.0..=1.0).contains(feather),
+                    "E_INVALID: color_range.feather must be within 0..=1"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        match self {
+            Self::Linear { x0, y0, x1, y1, .. } => {
+                for v in [x0, y0, x1, y1] {
+                    if v.is_finite() {
+                        *v = (*v * 10_000.0).round() / 10_000.0;
+                    }
+                }
+            }
+            Self::Radial {
+                cx,
+                cy,
+                rx,
+                ry,
+                rotation,
+                feather,
+                ..
+            } => {
+                for v in [cx, cy, rx, ry] {
+                    if v.is_finite() {
+                        *v = (*v * 10_000.0).round() / 10_000.0;
+                    }
+                }
+                if rotation.abs() < 1e-4 {
+                    *rotation = 0.0;
+                }
+                if feather.is_finite() {
+                    *feather = (*feather * 100.0).round() / 100.0;
+                }
+            }
+            Self::LumaRange {
+                min, max, feather, ..
+            } => {
+                for v in [min, max, feather] {
+                    if v.is_finite() {
+                        *v = (*v * 10_000.0).round() / 10_000.0;
+                    }
+                }
+            }
+            Self::ColorRange {
+                hue,
+                hue_width,
+                min_sat,
+                feather,
+                ..
+            } => {
+                if hue.is_finite() {
+                    let wrapped = hue.rem_euclid(360.0);
+                    *hue = (wrapped * 100.0).round() / 100.0;
+                }
+                if hue_width.is_finite() {
+                    *hue_width = (*hue_width * 100.0).round() / 100.0;
+                }
+                for v in [min_sat, feather] {
+                    if v.is_finite() {
+                        *v = (*v * 10_000.0).round() / 10_000.0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Per-mask local adjustments applied smoothly in linear light weighted by mask alpha.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaskAdjustments {
+    /// Local exposure offset in EV (`-4.0..=4.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub exposure: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub contrast: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub highlights: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadows: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub whites: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub blacks: f64,
+    /// Relative local temperature shift (`-100..=100`, 0 = neutral).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub temp: f64,
+    /// Relative local green-magenta tint shift (`-100..=100`, 0 = neutral).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tint: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub saturation: f64,
+    /// Local midtone micro-contrast / clarity (`-100..=100`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub clarity: f64,
+}
+
+impl MaskAdjustments {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.exposure)
+            && is_zero_f64(&self.contrast)
+            && is_zero_f64(&self.highlights)
+            && is_zero_f64(&self.shadows)
+            && is_zero_f64(&self.whites)
+            && is_zero_f64(&self.blacks)
+            && is_zero_f64(&self.temp)
+            && is_zero_f64(&self.tint)
+            && is_zero_f64(&self.saturation)
+            && is_zero_f64(&self.clarity)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.exposure.is_finite() && (-4.0..=4.0).contains(&self.exposure),
+            "E_INVALID: mask adjustment exposure must be within -4.0..=4.0 EV"
+        );
+        for (name, val) in [
+            ("contrast", self.contrast),
+            ("highlights", self.highlights),
+            ("shadows", self.shadows),
+            ("whites", self.whites),
+            ("blacks", self.blacks),
+            ("temp", self.temp),
+            ("tint", self.tint),
+            ("saturation", self.saturation),
+            ("clarity", self.clarity),
+        ] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: mask adjustment {name} must be within -100..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        for v in [
+            &mut self.exposure,
+            &mut self.contrast,
+            &mut self.highlights,
+            &mut self.shadows,
+            &mut self.whites,
+            &mut self.blacks,
+            &mut self.temp,
+            &mut self.tint,
+            &mut self.saturation,
+            &mut self.clarity,
+        ] {
+            if v.abs() < 1e-4 {
+                *v = 0.0;
+            }
+        }
+    }
+}
+
+/// One ordered local adjustment mask layer combining `1..=4` parametric shapes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskLayer {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+    #[serde(default = "default_opacity", skip_serializing_if = "is_full_opacity")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub shapes: Vec<MaskShape>,
+    #[serde(default, skip_serializing_if = "MaskAdjustments::is_identity")]
+    pub adjustments: MaskAdjustments,
+}
+
+impl MaskLayer {
+    pub fn is_render_active(&self) -> bool {
+        self.enabled
+            && !self.shapes.is_empty()
+            && !self.adjustments.is_identity()
+            && self.opacity > 1e-4
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.name.chars().count() <= 64,
+            "E_INVALID: mask name must be at most 64 characters"
+        );
+        ensure!(
+            self.opacity.is_finite() && (0.0..=100.0).contains(&self.opacity),
+            "E_INVALID: mask opacity must be within 0..=100"
+        );
+        ensure!(
+            !self.shapes.is_empty() && self.shapes.len() <= MAX_SHAPES_PER_MASK,
+            "E_INVALID: each mask must contain 1 to {MAX_SHAPES_PER_MASK} shapes"
+        );
+        for shape in &self.shapes {
+            shape.validate()?;
+        }
+        self.adjustments.validate()?;
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self, index: usize) {
+        self.id = self.id.trim().to_owned();
+        if self.id.is_empty() {
+            self.id = format!("m{}", index + 1);
+        }
+        self.name = self.name.trim().to_owned();
+        if self.opacity.is_finite() {
+            self.opacity = (self.opacity * 100.0).round() / 100.0;
+        }
+        for shape in &mut self.shapes {
+            shape.canonicalize();
+        }
+        self.adjustments.canonicalize();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DetailEdit {
     /// `fast` (real-time guided/wavelet) or `ai` (optional Phase 3 ONNX plugin).
@@ -674,6 +1202,10 @@ pub struct EditRecipe {
     pub curve: CurveEdit,
     #[serde(default, skip_serializing_if = "ColorEdit::is_identity")]
     pub color: ColorEdit,
+    #[serde(default, skip_serializing_if = "HslEdit::is_identity")]
+    pub hsl: HslEdit,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<MaskLayer>,
     #[serde(default, skip_serializing_if = "DetailEdit::is_identity")]
     pub detail: DetailEdit,
     #[serde(default, skip_serializing_if = "SuperResEdit::is_identity")]
@@ -690,6 +1222,8 @@ impl Default for EditRecipe {
             tone: ToneEdit::default(),
             curve: CurveEdit::default(),
             color: ColorEdit::default(),
+            hsl: HslEdit::default(),
+            masks: Vec::new(),
             detail: DetailEdit::default(),
             super_res: SuperResEdit::default(),
         }
@@ -714,11 +1248,13 @@ impl EditRecipe {
             && self.tone.is_identity()
             && self.curve.is_identity()
             && self.color.is_identity()
+            && self.hsl.is_identity()
+            && self.masks.is_empty()
             && self.detail.is_identity()
             && self.super_res.is_identity()
     }
 
-    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, curve, color, detail, super_res) is active.
+    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, curve, color, hsl, masks, detail, super_res) is active.
     pub fn has_non_crop_edits(&self) -> bool {
         self.geometry.has_non_crop_transform()
             || !self.optics.is_identity()
@@ -726,6 +1262,8 @@ impl EditRecipe {
             || !self.tone.is_identity()
             || !self.curve.is_identity()
             || !self.color.is_identity()
+            || !self.hsl.is_identity()
+            || self.has_active_masks()
             || !self.detail.is_identity()
             || !self.super_res.is_identity()
     }
@@ -736,8 +1274,14 @@ impl EditRecipe {
             || !self.tone.is_identity()
             || !self.curve.is_identity()
             || !self.color.is_identity()
+            || !self.hsl.is_identity()
+            || self.has_active_masks()
             || !self.detail.is_identity()
             || !self.super_res.is_identity()
+    }
+
+    pub fn has_active_masks(&self) -> bool {
+        self.masks.iter().any(MaskLayer::is_render_active)
     }
 
     pub fn canonicalize(&mut self) {
@@ -748,6 +1292,10 @@ impl EditRecipe {
         self.tone.canonicalize();
         self.curve.canonicalize();
         self.color.canonicalize();
+        self.hsl.canonicalize();
+        for (idx, mask) in self.masks.iter_mut().enumerate() {
+            mask.canonicalize(idx);
+        }
         self.detail.canonicalize();
         self.super_res.canonicalize();
     }
@@ -764,6 +1312,14 @@ impl EditRecipe {
         self.tone.validate()?;
         self.curve.validate()?;
         self.color.validate()?;
+        self.hsl.validate()?;
+        ensure!(
+            self.masks.len() <= MAX_MASKS,
+            "E_INVALID: At most {MAX_MASKS} mask layers are supported"
+        );
+        for mask in &self.masks {
+            mask.validate()?;
+        }
         self.detail.validate()?;
         self.super_res.validate()?;
         Ok(())
@@ -803,6 +1359,8 @@ impl EditRecipe {
                 "tone" => self.tone = source.tone.clone(),
                 "curve" => self.curve = source.curve.clone(),
                 "color" => self.color = source.color.clone(),
+                "hsl" => self.hsl = source.hsl.clone(),
+                "masks" => self.masks = source.masks.clone(),
                 "detail" => self.detail = source.detail.clone(),
                 "super_res" => self.super_res = source.super_res.clone(),
                 other => bail!("E_INVALID: Unknown edit section {other}"),

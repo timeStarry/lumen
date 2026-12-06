@@ -475,6 +475,48 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                 crs_recipe.optics.tca_enabled = true;
                 saw_crs_edit = true;
             }
+            ("crs", prop)
+                if prop.starts_with("HueAdjustment")
+                    || prop.starts_with("SaturationAdjustment")
+                    || prop.starts_with("LuminanceAdjustment") =>
+            {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        let clamped = n.clamp(-100.0, 100.0);
+                        let (axis, band) = if let Some(b) = prop.strip_prefix("HueAdjustment") {
+                            ('h', b)
+                        } else if let Some(b) = prop.strip_prefix("SaturationAdjustment") {
+                            ('s', b)
+                        } else if let Some(b) = prop.strip_prefix("LuminanceAdjustment") {
+                            ('l', b)
+                        } else {
+                            (' ', "")
+                        };
+                        let slot = match band {
+                            "Red" => Some(&mut crs_recipe.hsl.red),
+                            "Orange" => Some(&mut crs_recipe.hsl.orange),
+                            "Yellow" => Some(&mut crs_recipe.hsl.yellow),
+                            "Green" => Some(&mut crs_recipe.hsl.green),
+                            "Aqua" => Some(&mut crs_recipe.hsl.aqua),
+                            "Blue" => Some(&mut crs_recipe.hsl.blue),
+                            "Purple" => Some(&mut crs_recipe.hsl.purple),
+                            "Magenta" => Some(&mut crs_recipe.hsl.magenta),
+                            _ => None,
+                        };
+                        if let Some(ch) = slot {
+                            match axis {
+                                'h' => ch.h = clamped,
+                                's' => ch.s = clamped,
+                                'l' => ch.l = clamped,
+                                _ => {}
+                            }
+                            if clamped.abs() > 1e-4 {
+                                saw_crs_edit = true;
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     };
@@ -1503,6 +1545,35 @@ fn inject_managed_attributes(
                 let s = format_signed_int(recipe.color.saturation.round() as i64);
                 tag.push_attribute(("crs:Saturation", s.as_str()));
             }
+            if !recipe.hsl.is_identity() {
+                let bands = [
+                    ("Red", &recipe.hsl.red),
+                    ("Orange", &recipe.hsl.orange),
+                    ("Yellow", &recipe.hsl.yellow),
+                    ("Green", &recipe.hsl.green),
+                    ("Aqua", &recipe.hsl.aqua),
+                    ("Blue", &recipe.hsl.blue),
+                    ("Purple", &recipe.hsl.purple),
+                    ("Magenta", &recipe.hsl.magenta),
+                ];
+                for (name, ch) in bands {
+                    if ch.h.abs() >= 1e-4 {
+                        let k = format!("crs:HueAdjustment{name}");
+                        let v = format_signed_int(ch.h.round() as i64);
+                        tag.push_attribute((k.as_str(), v.as_str()));
+                    }
+                    if ch.s.abs() >= 1e-4 {
+                        let k = format!("crs:SaturationAdjustment{name}");
+                        let v = format_signed_int(ch.s.round() as i64);
+                        tag.push_attribute((k.as_str(), v.as_str()));
+                    }
+                    if ch.l.abs() >= 1e-4 {
+                        let k = format!("crs:LuminanceAdjustment{name}");
+                        let v = format_signed_int(ch.l.round() as i64);
+                        tag.push_attribute((k.as_str(), v.as_str()));
+                    }
+                }
+            }
             if recipe.detail.luma >= 1e-4 {
                 let s = format!("{}", recipe.detail.luma.round() as i64);
                 let d = format!("{}", recipe.detail.detail.round() as i64);
@@ -1664,10 +1735,7 @@ fn is_external_advanced_crs_tag(prop: &str) -> bool {
             | "CircularGradientBasedCorrections"
             | "GradientBasedCorrections"
             | "Look"
-    ) || prop.starts_with("HueAdjustment")
-        || prop.starts_with("SaturationAdjustment")
-        || prop.starts_with("LuminanceAdjustment")
-        || prop.starts_with("SplitToning")
+    ) || prop.starts_with("SplitToning")
         || prop.starts_with("ColorGrade")
 }
 
@@ -1700,7 +1768,7 @@ fn is_managed_attr(
         return true;
     }
     if manage_edit
-        && matches!(
+        && (matches!(
             key,
             "neb:EditRecipe"
                 | "crs:HasSettings"
@@ -1722,7 +1790,9 @@ fn is_managed_attr(
                 | "crs:Sharpness"
                 | "crs:LensProfileEnable"
                 | "crs:AutoLateralCA"
-        )
+        ) || key.starts_with("crs:HueAdjustment")
+            || key.starts_with("crs:SaturationAdjustment")
+            || key.starts_with("crs:LuminanceAdjustment"))
     {
         return true;
     }

@@ -143,3 +143,280 @@ fn edit_commands_snapshots_presets_batch_undo_and_export_work_end_to_end() {
     assert!(after_partial["crop"].is_null());
     assert!((after_partial["edit"]["tone"]["exposure"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn hsl_color_mixer_targets_specific_hues_and_preserves_neutral_snow() {
+    use neb_core::{EditRecipe, KnownGamut};
+
+    // 3 vertical bands: left = red berry, middle = yellow leaf, right = neutral white snow
+    let mut src = image::RgbImage::new(90, 30);
+    for y in 0..30 {
+        for x in 0..90 {
+            let px = if x < 30 {
+                image::Rgb([180, 45, 45])
+            } else if x < 60 {
+                image::Rgb([195, 185, 45])
+            } else {
+                image::Rgb([220, 220, 220])
+            };
+            src.put_pixel(x, y, px);
+        }
+    }
+
+    let mut recipe = EditRecipe::default();
+    recipe.hsl.red.l = 60.0; // make red berries brighter & more translucent
+    recipe.hsl.red.s = 35.0;
+    recipe.hsl.yellow.h = -70.0; // shift yellow leaves warmer (toward orange/red)
+    recipe.canonicalize();
+    recipe.validate().unwrap();
+
+    let out = neb_core::pipeline::apply_edit_recipe_with_ai(
+        &src,
+        &recipe,
+        KnownGamut::Srgb,
+        KnownGamut::Srgb,
+        None,
+    );
+
+    // Red band got significantly brighter
+    let red_out = out.get_pixel(15, 15);
+    assert!(
+        red_out[0] > 210,
+        "expected brighter red berry, got {:?}",
+        red_out
+    );
+
+    // Yellow band shifted warmer (higher R - G delta than original [195, 185, 45])
+    let yellow_out = out.get_pixel(45, 15);
+    assert!(
+        i32::from(yellow_out[0]) - i32::from(yellow_out[1]) > 20,
+        "expected warmer yellow leaf, got {:?}",
+        yellow_out
+    );
+
+    // Neutral white snow stays completely neutral & untouched (within ±1 rounding)
+    let snow_out = out.get_pixel(75, 15);
+    assert!(
+        (i32::from(snow_out[0]) - 220).abs() <= 1
+            && (i32::from(snow_out[1]) - 220).abs() <= 1
+            && (i32::from(snow_out[2]) - 220).abs() <= 1,
+        "expected neutral snow untouched, got {:?}",
+        snow_out
+    );
+}
+
+#[test]
+fn parametric_local_masks_isolate_foreground_trees_from_mist_and_sky() {
+    use neb_core::{EditRecipe, KnownGamut, MaskAdjustments, MaskLayer, MaskShape};
+
+    // Fog-tower synthetic scene (90x90):
+    // Top third (y 0..30): bright soft sky (210, 215, 225)
+    // Bottom-left (y 60..90, x 0..45): dark foreground trees (60, 70, 55)
+    // Bottom-right (y 60..90, x 45..90): bright low mist (200, 205, 210)
+    let mut src = image::RgbImage::new(90, 90);
+    for y in 0..90 {
+        for x in 0..90 {
+            let px = if y < 30 {
+                image::Rgb([210, 215, 225])
+            } else if y >= 60 && x < 45 {
+                image::Rgb([60, 70, 55])
+            } else {
+                image::Rgb([200, 205, 210])
+            };
+            src.put_pixel(x, y, px);
+        }
+    }
+
+    // Bottom linear gradient INTERSECT dark luma range -> darkens foreground trees ONLY!
+    let mut recipe = EditRecipe::default();
+    recipe.masks.push(MaskLayer {
+        id: "fg-trees".into(),
+        name: "前景暗树".into(),
+        enabled: true,
+        invert: false,
+        opacity: 100.0,
+        shapes: vec![
+            MaskShape::Linear {
+                op: "add".into(),
+                invert: false,
+                x0: 0.5,
+                y0: 0.95,
+                x1: 0.5,
+                y1: 0.45,
+            },
+            MaskShape::LumaRange {
+                op: "intersect".into(),
+                invert: false,
+                min: 0.0,
+                max: 0.45,
+                feather: 0.12,
+            },
+        ],
+        adjustments: MaskAdjustments {
+            exposure: -1.5,
+            ..MaskAdjustments::default()
+        },
+    });
+    recipe.canonicalize();
+    recipe.validate().unwrap();
+
+    let out = neb_core::pipeline::apply_edit_recipe_with_ai(
+        &src,
+        &recipe,
+        KnownGamut::Srgb,
+        KnownGamut::Srgb,
+        None,
+    );
+
+    let sky = out.get_pixel(45, 10);
+    let mist = out.get_pixel(70, 80);
+    let trees = out.get_pixel(20, 80);
+
+    // Sky & bright mist remain untouched while dark foreground trees darken strongly
+    assert!(
+        (i32::from(sky[0]) - 210).abs() <= 2,
+        "sky should stay untouched, got {:?}",
+        sky
+    );
+    assert!(
+        (i32::from(mist[0]) - 200).abs() <= 2,
+        "bright mist should be excluded by luma_range intersect, got {:?}",
+        mist
+    );
+    assert!(
+        trees[1] < 48,
+        "foreground dark trees should darken strongly, got {:?}",
+        trees
+    );
+}
+
+#[test]
+fn heterogeneous_batch_apply_commits_per_asset_recipes_under_single_atomic_batch_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let photos = temp.path().join("photos");
+    fs::create_dir_all(&photos).unwrap();
+
+    make_test_png(&photos.join("01.png"), 64, 48, [100, 100, 100]);
+    make_test_png(&photos.join("02.png"), 64, 48, [110, 110, 110]);
+    make_test_png(&photos.join("03.png"), 64, 48, [120, 120, 120]);
+
+    let core = Core::open(temp.path().join("catalog")).unwrap();
+    let lib = core.add_library("BatchItems", &photos).unwrap();
+    core.scan(&lib.id).unwrap();
+    let list = core
+        .dispatch(
+            "asset.list",
+            json!({"library_id": lib.id, "sort_by": "filename", "sort_direction": "asc"}),
+        )
+        .unwrap();
+    let arr = list["items"].as_array().unwrap();
+    let id1 = arr[0]["id"].as_str().unwrap().to_owned();
+    let id2 = arr[1]["id"].as_str().unwrap().to_owned();
+    let id3 = arr[2]["id"].as_str().unwrap().to_owned();
+
+    // Commit 3 completely different recipes (HSL, Masks, Tone) in ONE atomic batch!
+    let batch = core
+        .dispatch(
+            "edit.batch_apply",
+            json!({
+                "items": [
+                    { "id": id1, "patch": { "tone": { "exposure": 0.5 }, "hsl": { "red": { "l": 20.0 } } } },
+                    { "id": id2, "patch": { "tone": { "exposure": -0.4 }, "masks": [{
+                        "name": "暗角压深",
+                        "shapes": [{ "kind": "radial", "cx": 0.5, "cy": 0.5, "rx": 0.35, "ry": 0.35, "feather": 50.0 }],
+                        "invert": true,
+                        "adjustments": { "exposure": -0.8 }
+                    }] } },
+                    { "id": id3, "patch": { "wb": { "mode": "custom", "temp": 4800.0, "tint": 4.0 } } }
+                ],
+                "label": "三张独立精修",
+                "source": "ai"
+            }),
+        )
+        .unwrap();
+
+    let batch_id = batch["batch_id"].as_str().unwrap().to_owned();
+    assert_eq!(batch["updated"], 3);
+    assert_eq!(core.asset(&id1).unwrap().edit.unwrap().hsl.red.l, 20.0);
+    assert_eq!(core.asset(&id2).unwrap().edit.unwrap().masks.len(), 1);
+    assert_eq!(core.asset(&id3).unwrap().edit.unwrap().wb.temp, 4800.0);
+
+    // One single batch_undo restores ALL 3 photos atomically!
+    let undo = core
+        .dispatch("edit.batch_undo", json!({"batch_id": batch_id}))
+        .unwrap();
+    assert_eq!(undo["restored"], 3);
+    assert!(core.asset(&id1).unwrap().edit.is_none());
+    assert!(core.asset(&id2).unwrap().edit.is_none());
+    assert!(core.asset(&id3).unwrap().edit.is_none());
+}
+
+#[test]
+fn ai_proxy_source_auto_aligns_ai_edit_and_ai_detail_with_sensor_raw() {
+    use neb_core::{AiProxyProfile, AiProxySource};
+
+    assert!(AiProxySource::Auto.prefers_embedded(AiProxyProfile::AiTriage));
+    assert!(!AiProxySource::Auto.prefers_embedded(AiProxyProfile::AiEdit));
+    assert!(!AiProxySource::Auto.prefers_embedded(AiProxyProfile::AiDetail));
+    assert!(!AiProxySource::Raw.prefers_embedded(AiProxyProfile::AiTriage));
+    assert!(AiProxySource::Embedded.prefers_embedded(AiProxyProfile::AiEdit));
+}
+
+#[test]
+fn xmp_bidirectional_hsl_and_masks_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let img_path = temp.path().join("berries.jpg");
+    make_test_png(&img_path, 32, 32, [180, 50, 50]);
+
+    let mut recipe = neb_core::EditRecipe::default();
+    recipe.hsl.red.s = 22.0;
+    recipe.hsl.red.l = 16.0;
+    recipe.hsl.yellow.h = -15.0;
+    recipe.masks.push(neb_core::MaskLayer {
+        id: "m1".into(),
+        name: "前景树".into(),
+        enabled: true,
+        invert: false,
+        opacity: 100.0,
+        shapes: vec![neb_core::MaskShape::Linear {
+            op: "add".into(),
+            invert: false,
+            x0: 0.5,
+            y0: 0.9,
+            x1: 0.5,
+            y1: 0.4,
+        }],
+        adjustments: neb_core::MaskAdjustments {
+            exposure: -0.6,
+            clarity: 20.0,
+            ..neb_core::MaskAdjustments::default()
+        },
+    });
+    recipe.canonicalize();
+
+    let xmp_path = neb_core::xmp::write_sidecar_for_image_with_edit(
+        &img_path,
+        0,
+        "none",
+        None,
+        None,
+        Some(&recipe),
+        None,
+    )
+    .unwrap()
+    .expect("xmp written");
+    let xml = fs::read_to_string(&xmp_path).unwrap();
+    assert!(xml.contains("crs:SaturationAdjustmentRed=\"+22\""));
+    assert!(xml.contains("crs:LuminanceAdjustmentRed=\"+16\""));
+    assert!(xml.contains("crs:HueAdjustmentYellow=\"-15\""));
+
+    let parsed = neb_core::xmp::read_sidecar_for_image(&img_path)
+        .unwrap()
+        .expect("xmp read");
+    let back = parsed.edit.expect("edit roundtrip");
+    assert_eq!(back.hsl.red.s, 22.0);
+    assert_eq!(back.hsl.red.l, 16.0);
+    assert_eq!(back.hsl.yellow.h, -15.0);
+    assert_eq!(back.masks.len(), 1);
+    assert_eq!(back.masks[0].adjustments.exposure, -0.6);
+}

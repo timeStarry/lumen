@@ -28,12 +28,14 @@ import {
 } from './model';
 import Icon from './Icon';
 import CropCanvas from './edit/CropCanvas';
+import MaskCanvas from './edit/MaskCanvas';
 import type { CropOverlayKind } from './edit/crop-geometry';
 import {
   defaultRecipe,
   hasNonCropEdits,
   wbFromSampledRgb,
   type EditRecipe,
+  type MaskLayer,
 } from './edit/recipe';
 import {
   EditWebglEngine,
@@ -496,6 +498,9 @@ export default function PhotoView(props: {
   showBefore?: boolean;
   splitBeforeAfter?: boolean;
   thresholdMode?: ThresholdMode;
+  selectedMask?: MaskLayer | null;
+  maskOverlayId?: string | null;
+  onChangeMaskLayer?: (next: MaskLayer, commit: boolean) => void;
   onChangeAngle?: (angle: number, nextCrop: Crop) => void;
   onFinishStraighten?: () => void;
   onSampleWb?: (temp: number, tint: number) => void;
@@ -1159,6 +1164,7 @@ export default function PhotoView(props: {
     const swap = splitSwap();
     const clip = Boolean(props.clippingEnabled);
     const thresh = props.thresholdMode ?? 'none';
+    const maskOverlayId = props.cropMode ? null : (props.maskOverlayId ?? null);
     if (!active || !img || !canvas || !engine) return;
     engine.render(
       {
@@ -1170,6 +1176,7 @@ export default function PhotoView(props: {
         splitSwap: swap,
         clippingWarning: clip,
         thresholdMode: thresh,
+        maskOverlayId,
       },
       dim.width,
       dim.height,
@@ -1547,6 +1554,24 @@ export default function PhotoView(props: {
                 onChangeAngle={(angle, nextCrop) => props.onChangeAngle?.(angle, nextCrop)}
                 onFinishStraighten={props.onFinishStraighten}
               />
+            </Show>
+            <Show
+              when={
+                props.editActive &&
+                !props.cropMode &&
+                showingCurrentFrame() &&
+                !props.showBefore &&
+                props.selectedMask
+              }
+            >
+              {(mask) => (
+                <MaskCanvas
+                  mask={mask()}
+                  crop={props.editRecipe?.geometry.crop}
+                  imageAspect={sourceDims().width / Math.max(1, sourceDims().height)}
+                  onChangeMask={(next, commit) => props.onChangeMaskLayer?.(next, commit)}
+                />
+              )}
             </Show>
             <Show
               when={
