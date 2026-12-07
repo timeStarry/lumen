@@ -45,18 +45,23 @@ fn media_stream_base(server: State<'_, Option<media_server::MediaServer>>) -> Op
 }
 
 fn main() {
-    let startup_paths = file_open::startup_paths(std::env::args_os().skip(1));
-    let open_from_command_line = !startup_paths.is_empty();
+    let startup_action = file_open::parse_launch_action(std::env::args_os().skip(1));
+    let open_files_only = matches!(startup_action, file_open::LaunchAction::OpenFiles(_));
+    let startup_import = match &startup_action {
+        file_open::LaunchAction::ImportSource(path) => Some(path.clone()),
+        _ => None,
+    };
     preview_protocol::register(tauri::Builder::default())
         .manage(viewer::ViewerSessions::default())
         .manage(file_open::OpenRequests::default())
+        .manage(file_open::PendingImport::default())
         .manage(pregenerate::Pregeneration::default())
         .manage(super_res::SuperResJobs::default())
         .manage(watch::LibraryWatch::default())
         // Register first: a secondary instance must exit before opening shared state.
         .plugin(tauri_plugin_single_instance::init(|app, arguments, cwd| {
-            let paths = file_open::forwarded_paths(arguments, &cwd);
-            file_open::request(app, paths);
+            let action = file_open::forwarded_action(arguments, &cwd);
+            file_open::request_action(app, action);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -69,7 +74,10 @@ fn main() {
             let media_server = media_server::MediaServer::start(Arc::clone(&service)).ok();
             app.manage(media_server);
             app.manage(service);
-            if !open_from_command_line {
+            if let Some(import_path) = &startup_import {
+                file_open::record_startup_import(app.handle(), import_path);
+            }
+            if !open_files_only {
                 viewer::show_manager_window(app.handle())
                     .map_err(|error| std::io::Error::other(error.message))?;
             }
@@ -78,6 +86,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             execute,
             media_stream_base,
+            file_open::take_pending_import,
             viewer::open_viewer,
             viewer::viewer_context,
             viewer::show_manager,
@@ -105,8 +114,14 @@ fn main() {
         .run(move |app, event| match event {
             tauri::RunEvent::Ready => {
                 file_open::ready(app);
-                if open_from_command_line {
-                    file_open::open_paths(app.clone(), startup_paths.clone());
+                match &startup_action {
+                    file_open::LaunchAction::OpenFiles(paths) => {
+                        file_open::open_paths(app.clone(), paths.clone());
+                    }
+                    file_open::LaunchAction::ImportSource(_) => {
+                        file_open::emit_pending_import(app);
+                    }
+                    file_open::LaunchAction::ShowManager => {}
                 }
             }
             #[cfg(target_os = "macos")]

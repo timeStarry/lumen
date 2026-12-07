@@ -16,6 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   AI_OPEN_SETTINGS_EVENT,
+  IMPORT_SOURCE_EVENT,
   chooseDirectory,
   chooseExternalApp,
   chooseImage,
@@ -26,7 +27,9 @@ import {
   pregeneratePreviews,
   readPregenerate,
   revealInFolder,
+  takePendingImport,
   watchLibraries,
+  type ImportSourceRequest,
 } from './api';
 import { addBrowserFiles } from './demo';
 import { ConfirmDialog, LibraryDialog, StorageDialog } from './Dialogs';
@@ -2945,18 +2948,32 @@ export default function ManagementApp() {
       if (desktop && (key || previous)) void watchLibraries().catch(() => undefined);
     }),
   );
+  const [pendingImportRequest, setPendingImportRequest] = createSignal<
+    ImportSourceRequest | undefined
+  >(undefined);
+  let lastHandledImportSeq = 0;
+  function handleIncomingImport(req?: ImportSourceRequest | null) {
+    if (!req || !req.path?.trim() || req.seq <= lastHandledImportSeq) return;
+    lastHandledImportSeq = req.seq;
+    closeOverlay();
+    setDialog(null);
+    setPendingImportRequest(req);
+    navigate('cards');
+  }
   let stopLibraryWatch: (() => void) | undefined;
   let stopPregenerateWatch: (() => void) | undefined;
   let stopOpenSettingsWatch: (() => void) | undefined;
+  let stopImportSourceWatch: (() => void) | undefined;
   async function registerLibraryWatch() {
     if (!desktop) return;
     const stop = await listen<{ library_id: string }>('library-changed', (event) => {
       void refreshLibraries();
       if (event.payload.library_id === libraryId() && !loading()) void loadAssets(false, true);
     }).catch(() => undefined);
-    if (!stop) return;
-    if (disposed) stop();
-    else stopLibraryWatch = stop;
+    if (stop) {
+      if (disposed) stop();
+      else stopLibraryWatch = stop;
+    }
 
     const stopSettings = await listen<{ hash?: string }>(AI_OPEN_SETTINGS_EVENT, (event) => {
       const targetHash = event.payload?.hash || '#settings-ai';
@@ -2969,6 +2986,16 @@ export default function ManagementApp() {
       if (disposed) stopSettings();
       else stopOpenSettingsWatch = stopSettings;
     }
+
+    const stopImport = await listen<ImportSourceRequest>(IMPORT_SOURCE_EVENT, (event) => {
+      if (!disposed) handleIncomingImport(event.payload);
+    }).catch(() => undefined);
+    if (stopImport) {
+      if (disposed) stopImport();
+      else stopImportSourceWatch = stopImport;
+    }
+    const pendingImport = await takePendingImport();
+    if (!disposed && pendingImport) handleIncomingImport(pendingImport);
   }
   async function registerPregenerateWatch() {
     if (!desktop) return;
@@ -3093,6 +3120,7 @@ export default function ManagementApp() {
         .then(() => unlisten?.())
         .catch(() => undefined);
       stopOpenSettingsWatch?.();
+      stopImportSourceWatch?.();
       stopLibraryWatch?.();
       stopPregenerateWatch?.();
       if (activePregenerate?.fallbackTimer) clearTimeout(activePregenerate.fallbackTimer);
@@ -3950,6 +3978,7 @@ export default function ManagementApp() {
           <ImportWorkspace
             active={section() === 'cards'}
             libraries={libraries()}
+            externalImportRequest={pendingImportRequest()}
             onCreateLibrary={() => newLibrary()}
             onOpenLibrary={enterLibrary}
             onCull={(library, batch) => void cullBatch(library, batch)}

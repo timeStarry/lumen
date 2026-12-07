@@ -10,6 +10,7 @@ import type {
   OrganizeRules,
   StorageConfig,
   StorageCheck,
+  Volume,
 } from './model';
 export type WorkspaceSection = 'libraries' | 'sources' | 'cards' | 'settings';
 export function localLibraries(libraries: Library[]): Library[] {
@@ -383,4 +384,23 @@ export function pickInitialLibrary<T extends { id: string }>(
   last: string | null,
 ): T | undefined {
   return libraries.find((library) => library.id === last) ?? libraries[0];
+}
+
+function normalizeComparePath(value: string): string {
+  const stripped = value.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\/?$/.test(stripped)) {
+    return `${stripped[0].toLowerCase()}:/`;
+  }
+  const withoutTrailing = stripped.length > 1 ? stripped.replace(/\/+$/, '') : stripped;
+  return /^[a-zA-Z]:\//.test(withoutTrailing) ? withoutTrailing.toLowerCase() : withoutTrailing;
+}
+
+/** Match an OS-supplied drive/mount path (e.g. Windows AutoPlay `F:\` or `f:`) against enumerated volumes. */
+export function matchVolumeForPath(
+  volumes: readonly Volume[],
+  incomingPath: string,
+): Volume | undefined {
+  const target = normalizeComparePath(incomingPath);
+  if (!target) return undefined;
+  return volumes.find((volume) => normalizeComparePath(volume.path) === target);
 }

@@ -132,6 +132,7 @@ export async function fixture(
           break;
         case '$native/pregenerate_previews':
         case '$native/watch_libraries':
+        case '$native/take_pending_import':
           result = null;
           break;
         case 'asset.get':

@@ -199,6 +199,7 @@ async function fixture(page: Page, handler?: (call: Call) => unknown | Promise<u
             result = { indexed: 1, skipped: 0, errors: [] };
             break;
           case '$native/pregenerate_previews':
+          case '$native/take_pending_import':
             result = null;
             break;
           case 'library.add': {
@@ -2122,4 +2123,44 @@ test('opening a photo from a 350-item library exposes the full queue past the 20
     .getByRole('tab', { name: '选片', exact: true })
     .click();
   await expect(page.getByRole('complementary', { name: '选片面板' })).toContainText('1 / 350');
+});
+
+test('Windows AutoPlay --import launches straight into ImportWorkspace, identifies the card, and plans import', async ({
+  page,
+}) => {
+  let pending: { seq: number; path: string } | null = { seq: 1, path: 'e:' };
+  const calls = await fixture(page, (call) => {
+    if (call.command === '$native/take_pending_import') {
+      const next = pending;
+      pending = null;
+      return next;
+    }
+    if (call.command === 'import.plan') {
+      return {
+        id: 'autoplay-plan',
+        source: call.params.source,
+        destination: call.params.destination,
+        duplicate_count: 0,
+        total_bytes: 20,
+        warnings: [],
+        items: [
+          { source: 'E:\\DCIM\\DSC_0001.NEF', relative_path: '2026-12-07/DSC_0001.NEF', size: 20, status: 'pending' },
+        ],
+      };
+    }
+    return undefined;
+  });
+
+  await expect(page.getByText('待复制', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /开始导入/ })).toBeEnabled();
+  expect(
+    calls.some(
+      (call) => call.command === 'card.identify' && call.params.mount_path === 'E:\\',
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (call) => call.command === 'import.plan' && call.params.source === 'E:\\',
+    ),
+  ).toBe(true);
 });

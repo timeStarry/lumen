@@ -69,3 +69,25 @@ describe('pickInitialLibrary', () => {
     expect(pickInitialLibrary([], 'b')).toBeUndefined();
   });
 });
+
+describe('matchVolumeForPath', () => {
+  it('matches Windows drive roots regardless of case, slash, or verbatim prefix', async () => {
+    const { matchVolumeForPath } = await import('../src/workspace');
+    const volumes = [
+      { id: 'f', name: 'NIKON Z 30', path: 'F:\\', kind: 'removable', removable: true },
+      {
+        id: 'mac',
+        name: 'NIKON Z 30',
+        path: '/Volumes/NIKON Z 30',
+        kind: 'removable',
+        removable: true,
+      },
+    ];
+    expect(matchVolumeForPath(volumes, 'F:\\')?.id).toBe('f');
+    expect(matchVolumeForPath(volumes, 'f:')?.id).toBe('f');
+    expect(matchVolumeForPath(volumes, 'F:/')?.id).toBe('f');
+    expect(matchVolumeForPath(volumes, '\\\\?\\F:\\')?.id).toBe('f');
+    expect(matchVolumeForPath(volumes, '/Volumes/NIKON Z 30/')?.id).toBe('mac');
+    expect(matchVolumeForPath(volumes, 'F:\\DCIM')).toBeUndefined();
+  });
+});

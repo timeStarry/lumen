@@ -28,6 +28,7 @@ import {
   importTargets,
   isRemoteLibrary,
   libraryLocation,
+  matchVolumeForPath,
   organizeExample,
   renamePrefixError,
   sourceKind,
@@ -85,6 +86,7 @@ function sameRules(a: OrganizeRules, b: OrganizeRules): boolean {
 export default function ImportWorkspace(props: {
   active: boolean;
   libraries: Library[];
+  externalImportRequest?: { seq: number; path: string };
   onCreateLibrary: () => void;
   onImported: (library: Library, result: ImportResult) => void;
   onOpenLibrary: (library: Library) => void;
@@ -145,6 +147,8 @@ export default function ImportWorkspace(props: {
   let planRequestSeq = 0;
   let replanTimer: ReturnType<typeof setTimeout> | undefined;
   let appliedLockedPreset = false;
+  let lastExternalImportSeq = 0;
+  let autoPlanPendingSource = '';
 
   const setShowAll = (next: boolean) => {
     setShowAllState(next);
@@ -343,6 +347,67 @@ export default function ImportWorkspace(props: {
     }
   });
 
+  createEffect(() => {
+    const currentSource = source();
+    const currentTarget = targetId();
+    if (
+      autoPlanPendingSource &&
+      currentTarget &&
+      currentSource === autoPlanPendingSource &&
+      canPlanPath(currentSource) &&
+      !plan() &&
+      !planning() &&
+      !executing()
+    ) {
+      autoPlanPendingSource = '';
+      void generatePlan();
+    }
+  });
+
+  createEffect(
+    on(
+      () => props.externalImportRequest,
+      (req) => {
+        if (!req || !req.path.trim() || req.seq <= lastExternalImportSeq) return;
+        lastExternalImportSeq = req.seq;
+        if (executing()) {
+          setScanMessage('当前导入任务正在执行，完成后可在左侧选择新接入的存储卡。');
+          return;
+        }
+        void applyExternalImport(req.path.trim());
+      },
+    ),
+  );
+
+  async function applyExternalImport(incomingPath: string) {
+    const needInit = !initialized;
+    if (needInit) {
+      initialized = true;
+      void refreshHistory();
+    }
+    const [freshVolumes] = await Promise.all([
+      refreshVolumes(),
+      needInit ? refreshCards() : Promise.resolve(),
+    ]);
+    const matched = matchVolumeForPath(freshVolumes, incomingPath);
+    if (matched) {
+      if (!matched.removable && !showAll()) setShowAll(true);
+      autoPlanPendingSource = matched.path;
+      await identify(matched);
+      return;
+    }
+    setSource(incomingPath);
+    setIdentified(undefined);
+    setBindId('');
+    setResult(undefined);
+    setPlan(undefined);
+    setError('');
+    autoPlanPendingSource = incomingPath;
+    if (canPlanPath(incomingPath)) {
+      void generatePlan();
+    }
+  }
+
   // Auto-reset completed settlement screen whenever the user leaves Import (while idle),
   // and refresh removable volumes whenever entering Import.
   createEffect(
@@ -370,13 +435,16 @@ export default function ImportWorkspace(props: {
     if (replanTimer) clearTimeout(replanTimer);
   });
 
-  async function refreshVolumes() {
-    if (!desktop) return;
+  async function refreshVolumes(): Promise<Volume[]> {
+    if (!desktop) return [];
     setVolumeError('');
     try {
-      setVolumes(await listVolumes());
+      const next = await listVolumes();
+      setVolumes(next);
+      return next;
     } catch (e) {
       setVolumeError(errorMessage(e));
+      return volumes();
     }
   }
 
@@ -422,6 +490,7 @@ export default function ImportWorkspace(props: {
     const target = targets().find((l) => l.id === targetId());
     const src = source().trim();
     if (!target || !src || executing()) return;
+    autoPlanPendingSource = '';
     if (replanTimer) {
       clearTimeout(replanTimer);
       replanTimer = undefined;

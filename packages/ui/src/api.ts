@@ -204,6 +204,21 @@ export interface CliProbeResult {
 
 export const AI_PACKS_CHANGED_EVENT = 'lumen-ai-packs-changed';
 export const AI_OPEN_SETTINGS_EVENT = 'lumen-open-ai-settings';
+export const IMPORT_SOURCE_EVENT = 'lumen:import-source';
+
+export interface ImportSourceRequest {
+  seq: number;
+  path: string;
+}
+
+export async function takePendingImport(): Promise<ImportSourceRequest | null> {
+  if (!desktop) return null;
+  try {
+    return (await invoke<ImportSourceRequest | null>('take_pending_import')) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 export function broadcastAiPacksChanged(snapshot: AiPacksSnapshot): void {
   window.dispatchEvent(new CustomEvent(AI_PACKS_CHANGED_EVENT, { detail: snapshot }));
