@@ -1,11 +1,14 @@
 /**
  * The single list of keyboard shortcuts. The settings page renders it; Tooltips and
  * `aria-keyshortcuts` should read their keys from `KEYS` so the two never drift.
- * Shown with ⌘; on Windows and Linux the same keys use Ctrl.
+ * Canonical key chords use ⌘. Localize only at display and accessibility boundaries.
  */
 export type ShortcutGroup = { title: string; rows: [string, string][] };
 
 export const KEYS = {
+  open: '⌘O',
+  pick: 'P',
+  reject: 'X',
   info: 'I',
   overlay: 'D',
   crop: 'R',
@@ -25,12 +28,65 @@ export const KEYS = {
   undo: '⌘Z',
   trash: '⌘⌫',
   search: '⌘F',
+  importFiles: '⌘Enter',
+  workflow: '⌘4',
+  newWork: '⌘N',
 } as const;
+
+export const REVIEW_NAVIGATION = {
+  ArrowUp: 'previous',
+  ArrowDown: 'next',
+  Home: 'first',
+  End: 'last',
+  PageUp: 'pageUp',
+  PageDown: 'pageDown',
+} as const;
+
+const applePlatform =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+
+function canonicalChord(value: string): string {
+  return value
+    .replace(/Meta\+([^ ]+) Control\+\1/g, '⌘$1')
+    .replace(/(?:Ctrl|Meta)\+/g, '⌘')
+    .replace(/⌘\s*/g, '⌘')
+    .replace(/⇧\s*/g, '⇧')
+    .replace(/Shift\+(?=[A-Z])/g, '⇧')
+    .replace(/Shift (?=[A-Z])/g, '⇧');
+}
+
+export function displayShortcut(value: string, apple = applePlatform): string {
+  const keys = canonicalChord(value);
+  return apple
+    ? keys
+    : keys.replaceAll('⌘', 'Ctrl+').replaceAll('⇧', 'Shift+').replaceAll('⌫', 'Backspace');
+}
+
+export function ariaShortcut(value?: string, apple = applePlatform): string | undefined {
+  if (!value) return undefined;
+  return canonicalChord(value)
+    .replaceAll('⌘', apple ? 'Meta+' : 'Control+')
+    .replaceAll('⇧', 'Shift+')
+    .replaceAll('⌫', 'Backspace')
+    .replaceAll('↵', 'Enter')
+    .replace(/\bEsc\b/g, 'Escape')
+    .replace(/\bCtrl\+/g, 'Control+');
+}
+
+export function isOpenShortcut(event: KeyboardEvent) {
+  return (
+    (event.ctrlKey || event.metaKey) &&
+    !event.shiftKey &&
+    !event.altKey &&
+    event.key.toLowerCase() === 'o'
+  );
+}
 
 export const SHORTCUT_GROUPS: ShortcutGroup[] = [
   {
     title: '图片库网格',
     rows: [
+      ['打开单张照片', KEYS.open],
       ['全局命令面板（跳转图库 / 精选集 / 筛选）', '⌘ K'],
       ['打开应用设置 / 快捷键速查', '⌘ , / ?'],
       ['快速预览 / 打开照片', 'Space / Enter / 双击'],
@@ -54,6 +110,25 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     ],
   },
   {
+    title: '工作流',
+    rows: [
+      ['打开工作流', KEYS.workflow],
+      ['新建工作', KEYS.newWork],
+      ['搜索工作', KEYS.search],
+      ['切换工作 / 首项 / 末项', '↑ ↓ / Home / End'],
+      ['撤销上一步', KEYS.undo],
+    ],
+  },
+  {
+    title: '导入',
+    rows: [
+      ['扫描来源（输入路径后）', 'Enter'],
+      ['核对清单中移动或勾选文件', '↑ ↓ / Space'],
+      ['首项 / 末项 / 翻一屏', 'Home / End / PgUp PgDn'],
+      ['导入已选文件，扫描期间可选择自动导入新文件', KEYS.importFiles],
+    ],
+  },
+  {
     title: '查看窗口',
     rows: [
       ['上一张 / 下一张', '← / →'],
@@ -69,7 +144,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       ['显示或隐藏相机对焦点', 'Shift F'],
       ['适合窗口 ↔ 原生像素 1:1', 'Z / 双击'],
       ['高光 / 暗部溢出警告', 'J'],
-      ['机内快览 ↔ RAW 原片', 'Shift R'],
+      ['自动预览 ↔ 优先 RAW 显影', 'Shift R'],
       ['全屏', 'F'],
       ['导出成片（JPEG）', '⌘ ⇧ E'],
       ['移到废纸篓', '⌘ ⌫'],
@@ -112,7 +187,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       ['显示或隐藏底部胶片条', 'T'],
       ['适合窗口 ↔ 原生像素 1:1', 'Z'],
       ['高光 / 暗部溢出警告', 'J'],
-      ['机内快览 ↔ RAW 原片', 'Shift R'],
+      ['自动预览 ↔ 优先 RAW 显影', 'Shift R'],
       ['撤销上一次标记', '⌘ Z'],
       ['显示或隐藏叠加信息', 'Tab / D'],
       ['显示或隐藏相机对焦点', 'Shift F'],

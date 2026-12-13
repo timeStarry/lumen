@@ -6,6 +6,7 @@ import { createUpdateController, type AvailableUpdate } from './update-controlle
 
 const AUTO_KEY = 'nebulume.update.auto';
 const CHECK_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 
 function readAuto(): boolean {
   try {
@@ -30,8 +31,9 @@ async function checkForUpdate(): Promise<AvailableUpdate | null> {
     version: update.version,
     body: update.body,
     date: update.date,
-    download: (onEvent) => update.download(onEvent),
+    download: (onEvent) => update.download(onEvent, { timeout: DOWNLOAD_TIMEOUT_MS }),
     install: () => update.install(),
+    close: () => update.close(),
   };
 }
 
@@ -42,6 +44,7 @@ export const updates = createUpdateController({
       : Promise.resolve({ supported: false, kind: 'browser' }),
   check: checkForUpdate,
   prepare: () => invoke('prepare_for_update'),
+  resume: (ticket) => invoke('resume_after_update', { ticket }),
   relaunch: () => relaunch(),
   now: () => Date.now(),
   setTimer: (fn, ms) => {

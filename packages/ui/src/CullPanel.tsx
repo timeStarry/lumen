@@ -12,6 +12,7 @@ import {
   type Histogram,
 } from './model';
 import { COLOR_LABEL_NAMES } from './undo';
+import { FLAG_LABELS } from './library/photo-scope';
 
 const CULL_COLORS: Array<Exclude<ColorLabel, 'none'>> = ['red', 'yellow', 'green', 'blue'];
 
@@ -24,8 +25,11 @@ export function CullBar(props: {
   asset: Asset;
   total: number;
   seen: number;
-  picks: number;
-  rejects: number;
+  picks?: number;
+  rejects?: number;
+  problem: string;
+  partial: boolean;
+  onRetry: () => void;
   busy: boolean;
   stripVisible?: boolean;
   hasStrip?: boolean;
@@ -51,14 +55,26 @@ export function CullBar(props: {
         <span class="cull-bar-seen">
           已看 {props.seen} / {props.total}
         </span>
-        <span class="count-pick">
-          <Icon name="flag-check" size={14} />
-          {props.picks} 留用
-        </span>
-        <span class="count-reject">
-          <Icon name="flag-x" size={14} />
-          {props.rejects} 淘汰
-        </span>
+        <Show
+          when={props.picks !== undefined && props.rejects !== undefined}
+          fallback={
+            <Show when={props.problem} fallback={<span role="status">正在核对标记…</span>}>
+              <Button size="sm" variant="ghost" title={props.problem} onClick={props.onRetry}>
+                重试核对
+              </Button>
+            </Show>
+          }
+        >
+          <Show when={props.partial}><span>已载入</span></Show>
+          <span class="count-pick">
+            <Icon name="flag-check" size={14} />
+            {props.picks} 留用
+          </span>
+          <span class="count-reject">
+            <Icon name="flag-x" size={14} />
+            {props.rejects} 淘汰
+          </span>
+        </Show>
       </div>
       <div class="cull-bar-section cull-bar-controls">
         <div class="cull-bar-flags">
@@ -136,7 +152,7 @@ export function CullBar(props: {
         </Show>
       </div>
       <div class="cull-bar-section cull-bar-end">
-        <Button size="sm" variant="primary" icon="checks" onClick={() => props.onFinish()}>
+        <Button size="sm" variant="primary" icon="checks" disabled={props.busy} onClick={() => props.onFinish()}>
           完成选片
         </Button>
       </div>
@@ -324,7 +340,7 @@ export function CullStatus(props: { asset: Asset; position?: number; total: numb
         <Show when={props.asset.flag === 'reject'}>
           <Icon name="flag-x" size={12} />
         </Show>
-        {props.asset.flag === 'pick' ? '留用' : props.asset.flag === 'reject' ? '淘汰' : '未标记'}
+        {FLAG_LABELS[props.asset.flag ?? 'none']}
       </span>
     </>
   );

@@ -1,12 +1,15 @@
-// Preview throughput benchmark through the `neb` CLI (same bytes as the `neb` protocol).
+// End-to-end preview benchmark through lumen-cli, including process startup and file output.
 // Usage: node scripts/bench-preview.mjs --data-dir DIR --library ID [--tier t512] [--count 200]
-//        [--bin target/release/neb]
+//        [--bin target/release/lumen-cli] [--session]
+// --session keeps one stdio service alive and times asset.preview RPCs without writing JPEGs.
 // Prints one JSON line: {tier,count,cold_total_ms,warm_total_ms,cold_p50_ms,cold_p95_ms,...}.
 // The cold pass is only cold if the preview cache for this tier is empty.
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { parseArgs, promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -16,29 +19,77 @@ const { values } = parseArgs({
     library: { type: 'string' },
     tier: { type: 'string', default: 't512' },
     count: { type: 'string', default: '200' },
-    bin: { type: 'string', default: 'target/release/lumen-cli' },
+    session: { type: 'boolean', default: false },
+    bin: {
+      type: 'string',
+      default:
+        process.platform === 'win32' ? 'target/release/lumen-cli.exe' : 'target/release/lumen-cli',
+    },
   },
 });
 if (!values['data-dir'] || !values.library) {
   console.error(
-    'Usage: bench-preview.mjs --data-dir DIR --library ID [--tier t512] [--count 200] [--bin PATH]',
+    'Usage: bench-preview.mjs --data-dir DIR --library ID [--tier t512] [--count 200] [--bin PATH] [--session]',
   );
   process.exit(2);
 }
 const bin = resolve(values.bin);
 const dataDir = resolve(values['data-dir']);
-const count = Number.parseInt(values.count, 10);
-if (!Number.isInteger(count) || count < 1) {
+const count = Number(values.count);
+if (!/^\d+$/.test(values.count) || !Number.isSafeInteger(count) || count < 1) {
   console.error('--count must be a positive integer');
   process.exit(2);
 }
+if (!['t256', 't512', 't1024', 'p2560', 'full'].includes(values.tier)) {
+  console.error('--tier must be t256, t512, t1024, p2560 or full');
+  process.exit(2);
+}
 
-async function neb(args) {
+async function runCli(args) {
   try {
-    return await run(bin, ['--data-dir', dataDir, ...args], { maxBuffer: 64 * 1024 * 1024 });
+    return await run(bin, ['--data-dir', dataDir, ...args], {
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    });
   } catch (error) {
-    throw new Error(`neb ${args[0]} failed: ${error.stderr?.trim() || error.message}`);
+    throw new Error(`lumen-cli ${args[0]} failed: ${error.stderr?.trim() || error.message}`);
   }
+}
+
+async function openSession() {
+  const child = spawn(bin, ['--data-dir', dataDir, 'stdio'], { windowsHide: true });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (s) => (stderr = (stderr + s).slice(-4096)));
+  const closed = new Promise((done) => child.once('close', done));
+  await once(child, 'spawn');
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const responses = lines[Symbol.asyncIterator]();
+  let sequence = 0;
+  let failure;
+  child.on('error', (e) => (failure = e));
+  child.stdin.on('error', (e) => (failure = e));
+  return {
+    async rpc(command, params) {
+      if (failure) throw failure;
+      const id = ++sequence;
+      const request = JSON.stringify({ id, command, params }) + '\n';
+      await new Promise((done, reject) => {
+        child.stdin.write(request, (err) => (err ? reject(err) : done()));
+      });
+      const line = await responses.next();
+      if (line.done) throw failure || new Error(`No reply for ${command}: ${stderr.trim()}`);
+      const response = JSON.parse(line.value);
+      if (response.id !== id) throw new Error(`Unexpected response ID for ${command}`);
+      if (response.error) throw new Error(`${command} failed: ${response.error.message}`);
+      return response.result;
+    },
+    async close() {
+      child.stdin.end();
+      const code = await closed;
+      if (code !== 0) throw new Error(`lumen-cli stdio exited ${code}: ${stderr.trim()}`);
+    },
+  };
 }
 
 function percentile(sorted, p) {
@@ -47,14 +98,25 @@ function percentile(sorted, p) {
 
 const round = (ms) => Math.round(ms * 10) / 10;
 
-async function pass(ids, out) {
+async function pass(ids, session, out) {
   const times = [];
-  let bytes = 0;
+  let bytes = session ? null : 0;
   for (const id of ids) {
     const start = performance.now();
-    await neb(['preview', '--id', id, '--tier', values.tier, '--out', out]);
+    if (session) {
+      const result = await session.rpc('asset.preview', { id, tier: values.tier });
+      times.push(performance.now() - start);
+      if (result.tier !== values.tier || !(result.width > 0 && result.height > 0)) {
+        throw new Error(`No usable ${values.tier} preview for ${id}`);
+      }
+      continue;
+    }
+    await runCli(['preview', '--id', id, '--tier', values.tier, '--out', out]);
     times.push(performance.now() - start);
     bytes += (await stat(out)).size;
+    // The CLI never replaces an output file. Remove our own disposable JPEG
+    // outside the measured interval and keep disk usage bounded to one image.
+    await unlink(out);
   }
   const sorted = [...times].sort((a, b) => a - b);
   return {
@@ -65,28 +127,29 @@ async function pass(ids, out) {
   };
 }
 
-const listed = JSON.parse(
-  (
-    await neb([
-      'run',
-      'asset.list',
-      '--json',
-      JSON.stringify({ library_id: values.library, limit: count }),
-    ])
-  ).stdout,
-);
-const ids = listed.items.slice(0, count).map((asset) => asset.id);
-if (ids.length === 0) {
-  console.error('Library has no assets; run library.scan first');
-  process.exit(1);
-}
-const scratch = await mkdtemp(join(tmpdir(), 'neb-bench-'));
-try {
-  const out = join(scratch, 'preview.jpg');
-  const cold = await pass(ids, out);
-  const warm = await pass(ids, out);
-  console.log(
-    JSON.stringify({
+async function benchmark() {
+  // Opening a brand-new directory would silently create an unrelated catalog
+  // when a benchmark path is mistyped.
+  const database = join(dataDir, 'catalog', 'catalog.sqlite3');
+  const existing = await stat(database).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!existing?.isFile()) throw new Error('Expected --data-dir to point to an existing catalog');
+  const session = values.session ? await openSession() : null;
+  const scratch = session ? null : await mkdtemp(join(tmpdir(), 'neb-bench-'));
+  try {
+    const query = { library_id: values.library };
+    const listed = session
+      ? await session.rpc('asset.ids', query)
+      : JSON.parse((await runCli(['run', 'asset.ids', '--json', JSON.stringify(query)])).stdout);
+    const ids = listed.ids.slice(0, count);
+    if (ids.length === 0) throw new Error('Library has no assets; run library.scan first');
+    const out = scratch && join(scratch, 'preview.jpg');
+    const cold = await pass(ids, session, out);
+    const warm = await pass(ids, session, out);
+    return {
+      mode: session ? 'stdio' : 'process',
       tier: values.tier,
       count: ids.length,
       cold_total_ms: cold.total,
@@ -96,8 +159,16 @@ try {
       warm_p50_ms: warm.p50,
       warm_p95_ms: warm.p95,
       bytes: cold.bytes,
-    }),
-  );
-} finally {
-  await rm(scratch, { recursive: true, force: true });
+    };
+  } finally {
+    if (session) await session.close();
+    if (scratch) await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+try {
+  console.log(JSON.stringify(await benchmark()));
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
 }

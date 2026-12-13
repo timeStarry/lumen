@@ -33,7 +33,10 @@ const JPEG_EXTENSIONS = new Set([
 export type ImportMediaKind = 'raw' | 'jpeg' | 'video' | 'other';
 export type ReviewFilter = 'all' | 'pending' | 'existing' | 'likely';
 
-export function isSelectableImportStatus(item: Pick<ImportItem, 'status'>, includeLikely: boolean): boolean {
+export function isSelectableImportStatus(
+  item: Pick<ImportItem, 'status'>,
+  includeLikely: boolean,
+): boolean {
   return item.status === 'pending' || (includeLikely && item.status === 'likely_duplicate');
 }
 
@@ -71,9 +74,8 @@ export interface ImportPlanStats {
   dateRange: string;
 }
 
-export function computeImportPlanStats(
+export function summarizeImportPlan(
   items: readonly ImportItem[],
-  selectedSources: ReadonlySet<string>,
   includeLikely: boolean,
 ): ImportPlanStats {
   const byKind: Record<ImportMediaKind, { count: number; bytes: number }> = {
@@ -86,9 +88,8 @@ export function computeImportPlanStats(
   let pendingBytes = 0;
   let existingCount = 0;
   let likelyCount = 0;
-  let selectedCount = 0;
-  let selectedBytes = 0;
-  const isoDates: string[] = [];
+  let earliest = '';
+  let latest = '';
 
   for (const item of items) {
     const kind = classifyImportItemKind(item);
@@ -106,20 +107,13 @@ export function computeImportPlanStats(
         byKind[kind].bytes += item.size;
       }
     }
-    if (isSelectableImportStatus(item, includeLikely) && selectedSources.has(item.source)) {
-      selectedCount += 1;
-      selectedBytes += item.size;
-    }
     const day = extractImportItemDay(item);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) isoDates.push(day);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+      if (!earliest || day < earliest) earliest = day;
+      if (day > latest) latest = day;
+    }
   }
-  isoDates.sort();
-  const dateRange =
-    isoDates.length === 0
-      ? '—'
-      : isoDates[0] === isoDates[isoDates.length - 1]
-        ? isoDates[0]
-        : `${isoDates[0]} ~ ${isoDates[isoDates.length - 1]}`;
+  const dateRange = !earliest ? '—' : earliest === latest ? earliest : earliest + ' ~ ' + latest;
 
   return {
     totalCount: items.length,
@@ -127,9 +121,38 @@ export function computeImportPlanStats(
     pendingBytes,
     existingCount,
     likelyCount,
-    selectedCount,
-    selectedBytes,
+    selectedCount: 0,
+    selectedBytes: 0,
     byKind,
     dateRange,
   };
+}
+
+/** A checkbox changes only these two values. Reuse the plan's media and date breakdown. */
+export function withSelectedTotals(
+  summary: ImportPlanStats,
+  selectable: readonly ImportItem[],
+  selected: ReadonlySet<string>,
+): ImportPlanStats {
+  if (!selected.size) return summary;
+  let selectedCount = 0;
+  let selectedBytes = 0;
+  for (const item of selectable) {
+    if (!selected.has(item.source)) continue;
+    selectedCount++;
+    selectedBytes += item.size;
+  }
+  return { ...summary, selectedCount, selectedBytes };
+}
+
+export function computeImportPlanStats(
+  items: readonly ImportItem[],
+  selected: ReadonlySet<string>,
+  includeLikely: boolean,
+) {
+  return withSelectedTotals(
+    summarizeImportPlan(items, includeLikely),
+    items.filter((item) => isSelectableImportStatus(item, includeLikely)),
+    selected,
+  );
 }

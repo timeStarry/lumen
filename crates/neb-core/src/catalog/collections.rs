@@ -1,8 +1,13 @@
+mod keywords;
+mod membership;
+mod rules;
+
+pub(super) use rules::parse_stored_smart_rules;
 use std::collections::HashMap;
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -17,6 +22,7 @@ pub(super) struct CollectionListArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CollectionCreateArgs {
     pub library_id: String,
     pub name: String,
@@ -24,6 +30,8 @@ pub(super) struct CollectionCreateArgs {
     pub kind: String,
     #[serde(default)]
     pub rules: Option<Value>,
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
 }
 
 fn default_manual_kind() -> String {
@@ -31,6 +39,7 @@ fn default_manual_kind() -> String {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CollectionUpdateArgs {
     pub id: String,
     #[serde(default)]
@@ -46,6 +55,7 @@ pub(super) struct CollectionAssetsArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct KeywordSetArgs {
     pub ids: Vec<String>,
     #[serde(default)]
@@ -142,134 +152,86 @@ fn validate_collection_name(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_smart_rules(rules: &Value) -> Result<String> {
-    ensure!(
-        rules.is_object(),
-        "E_INVALID: Smart collection rules must be a JSON object"
-    );
-    let mut cleaned = rules.clone();
-    if let Some(obj) = cleaned.as_object_mut() {
-        obj.remove("collection_id");
-        obj.remove("library_id");
-        obj.remove("limit");
-        obj.remove("offset");
-    }
-    let _: AssetQuery = serde_json::from_value(cleaned.clone())
-        .context("E_INVALID: Invalid smart collection rules")?;
-    Ok(serde_json::to_string(&cleaned)?)
+struct StoredCollection {
+    item: Collection,
+    rules_json: Option<String>,
+}
+
+fn stored_collection(row: &Row<'_>) -> rusqlite::Result<StoredCollection> {
+    Ok(StoredCollection {
+        item: Collection {
+            id: row.get(0)?,
+            library_id: row.get(1)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            rules: None,
+            rule_error: None,
+            item_count: 0,
+            created_at: row.get(5)?,
+        },
+        rules_json: row.get(4)?,
+    })
 }
 
 impl Core {
     pub(super) fn list_collections(&self, library_id: &str) -> Result<Vec<Collection>> {
         self.library(library_id)?;
-        let rows: Vec<(String, String, String, String, Option<String>, String)> = {
+        let rows = {
             let db = self.db()?;
             let mut stmt = db.prepare(
                 "SELECT id,library_id,name,kind,rules_json,created_at
-                 FROM collections
-                 WHERE library_id=?1
+                 FROM collections WHERE library_id=?1
                  ORDER BY CASE kind WHEN 'smart' THEN 0 ELSE 1 END, created_at ASC, id ASC",
             )?;
-            let mapped = stmt
-                .query_map([library_id], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                })?
+            let result = stmt
+                .query_map([library_id], stored_collection)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            mapped
+            result
         };
-
-        let mut out = Vec::with_capacity(rows.len());
-        for (id, lib_id, name, kind, rules_json, created_at) in rows {
-            let rules = rules_json
-                .as_deref()
-                .map(serde_json::from_str::<Value>)
-                .transpose()
-                .unwrap_or(None);
-            let item_count = self.collection_item_count(&lib_id, &id, &kind, rules.as_ref())?;
-            out.push(Collection {
-                id,
-                library_id: lib_id,
-                name,
-                kind,
-                rules,
-                item_count,
-                created_at,
-            });
-        }
-        Ok(out)
+        rows.into_iter()
+            .map(|entry| self.load_collection(entry))
+            .collect()
     }
 
     pub(super) fn collection(&self, id: &str) -> Result<Collection> {
-        let (id, lib_id, name, kind, rules_json, created_at): (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-        ) = self
+        let entry = self
             .db()?
             .query_row(
                 "SELECT id,library_id,name,kind,rules_json,created_at FROM collections WHERE id=?1",
                 [id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
+                stored_collection,
             )
             .optional()?
             .context("E_NOT_FOUND: Collection does not exist")?;
-        let rules = rules_json
-            .as_deref()
-            .map(serde_json::from_str::<Value>)
-            .transpose()
-            .unwrap_or(None);
-        let item_count = self.collection_item_count(&lib_id, &id, &kind, rules.as_ref())?;
-        Ok(Collection {
-            id,
-            library_id: lib_id,
-            name,
-            kind,
-            rules,
-            item_count,
-            created_at,
-        })
+        self.load_collection(entry)
     }
 
-    fn collection_item_count(
-        &self,
-        library_id: &str,
-        collection_id: &str,
-        kind: &str,
-        rules: Option<&Value>,
-    ) -> Result<usize> {
-        if kind == "smart" {
-            let mut merged = rules.cloned().unwrap_or_else(|| json!({}));
-            if let Some(obj) = merged.as_object_mut() {
-                obj.insert("library_id".into(), json!(library_id));
-                obj.remove("collection_id");
+    fn load_collection(&self, row: StoredCollection) -> Result<Collection> {
+        let mut item = row.item;
+        if item.kind == "smart" {
+            let result = (|| -> Result<usize> {
+                let rules = parse_stored_smart_rules(row.rules_json.as_deref())?;
+                let mut query: AssetQuery = serde_json::from_value(rules.clone())
+                    .context("E_INVALID: 智能精选集的筛选条件类型错误。")?;
+                query.library_id = Some(item.library_id.clone());
+                let count = self.count_displayed_for_query(&query)?;
+                item.rules = Some(rules);
+                Ok(count)
+            })();
+            match result {
+                Ok(count) => item.item_count = count,
+                Err(error) if error.to_string().starts_with("E_INVALID:") => {
+                    // Don't hide healthy albums or treat a broken rule as "all".
+                    item.rule_error = Some("筛选条件无法识别，请重新编辑智能精选集。".to_owned());
+                }
+                Err(error) => return Err(error),
             }
-            let query: AssetQuery = serde_json::from_value(merged)?;
-            return self.count_displayed_for_query(&query);
+        } else {
+            let db = self.db()?;
+            let tx = db.unchecked_transaction()?;
+            return self.manual_collection_in(&tx, item);
         }
-        let query: AssetQuery = serde_json::from_value(json!({
-            "library_id": library_id,
-            "collection_id": collection_id,
-        }))?;
-        self.count_displayed_for_query(&query)
+        Ok(item)
     }
 
     pub(super) fn create_collection(&self, args: CollectionCreateArgs) -> Result<Collection> {
@@ -280,59 +242,80 @@ impl Core {
             "E_INVALID: Collection kind must be manual or smart"
         );
         let rules_json = if args.kind == "smart" {
+            ensure!(
+                args.asset_ids.is_empty(),
+                "E_INVALID: 智能精选集按条件更新，不能手动指定照片。"
+            );
             let rules = args
                 .rules
                 .as_ref()
                 .context("E_INVALID: Smart collection requires rules")?;
-            Some(validate_smart_rules(rules)?)
+            Some(self.validate_smart_rules(rules, &args.library_id)?)
         } else {
+            ensure!(
+                args.rules.is_none(),
+                "E_INVALID: 手动精选集不能指定筛选条件。"
+            );
             None
         };
-        if args.kind == "smart" {
-            if let Some(encoded) = &rules_json {
-                let mut probe: Value = serde_json::from_str(encoded)?;
-                probe["library_id"] = json!(args.library_id);
-                let query: AssetQuery = serde_json::from_value(probe)?;
-                self.query_parts(&query)?;
-            }
-        }
         let id = Uuid::new_v4().to_string();
         let created_at = Utc::now().to_rfc3339();
-        self.db()?.execute(
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO collections(id,library_id,name,kind,rules_json,created_at)
              VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, args.library_id, name, args.kind, rules_json, created_at],
         )?;
+        if args.kind == "manual" {
+            self.insert_collection_members(
+                &tx,
+                &args.library_id,
+                &id,
+                &args.asset_ids,
+                &created_at,
+            )?;
+            let item = Collection {
+                id,
+                library_id: args.library_id,
+                name,
+                kind: args.kind,
+                rules: None,
+                rule_error: None,
+                item_count: 0,
+                created_at,
+            };
+            let receipt = self.manual_collection_in(&tx, item)?;
+            tx.commit()?;
+            return Ok(receipt);
+        }
+        tx.commit()?;
+        drop(db);
         self.collection(&id)
     }
 
     pub(super) fn update_collection(&self, args: CollectionUpdateArgs) -> Result<Collection> {
         let existing = self.collection(&args.id)?;
-        let next_name = match args.name {
-            Some(ref raw) => validate_collection_name(raw)?,
-            None => existing.name.clone(),
-        };
+        let next_name = args
+            .name
+            .as_deref()
+            .map(validate_collection_name)
+            .transpose()?;
         let next_rules_json = match (&existing.kind[..], args.rules) {
             ("smart", Some(rules)) => {
-                let encoded = validate_smart_rules(&rules)?;
-                let mut probe: Value = serde_json::from_str(&encoded)?;
-                probe["library_id"] = json!(existing.library_id);
-                let query: AssetQuery = serde_json::from_value(probe)?;
-                self.query_parts(&query)?;
-                Some(encoded)
+                Some(self.validate_smart_rules(&rules, &existing.library_id)?)
             }
-            ("smart", None) => existing
-                .rules
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
+            ("smart", None) if existing.rule_error.is_some() => {
+                bail!("E_INVALID: 请先修复智能精选集的筛选条件。");
+            }
             (_, Some(_)) => bail!("E_INVALID: Manual collection cannot store smart rules"),
             (_, None) => None,
         };
-        self.db()?.execute(
-            "UPDATE collections SET name=?1,rules_json=?2 WHERE id=?3",
+        let changed = self.db()?.execute(
+            "UPDATE collections SET name=COALESCE(?1,name),rules_json=COALESCE(?2,rules_json) WHERE id=?3",
             params![next_name, next_rules_json, args.id],
         )?;
+        ensure!(changed == 1, "E_NOT_FOUND: Collection does not exist");
         self.collection(&args.id)
     }
 
@@ -342,185 +325,6 @@ impl Core {
             .execute("DELETE FROM collections WHERE id=?1", [id])?;
         ensure!(changed == 1, "E_NOT_FOUND: Collection does not exist");
         Ok(json!({ "id": id }))
-    }
-
-    pub(super) fn add_assets_to_collection(&self, args: CollectionAssetsArgs) -> Result<Value> {
-        ensure!(
-            (1..=2000).contains(&args.asset_ids.len()),
-            "E_INVALID: Collection batch must contain 1 to 2000 photos"
-        );
-        let coll = self.collection(&args.id)?;
-        ensure!(
-            coll.kind == "manual",
-            "E_INVALID: Photos cannot be manually added to a smart collection"
-        );
-        let expanded = self.with_pair_members(&args.asset_ids)?;
-        for id in &expanded {
-            let asset = self.asset(id)?;
-            ensure!(
-                asset.library_id == coll.library_id,
-                "E_INVALID: Asset belongs to a different library than the collection"
-            );
-        }
-        let now = Utc::now().to_rfc3339();
-        let mut added = 0usize;
-        {
-            let mut db = self.db()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO collection_items(collection_id,asset_id,added_at) VALUES(?1,?2,?3)",
-                )?;
-                for asset_id in &expanded {
-                    added += stmt.execute(params![coll.id, asset_id, now])?;
-                }
-            }
-            tx.commit()?;
-        }
-        let updated = self.collection(&args.id)?;
-        Ok(json!({
-            "collection": updated,
-            "added": added,
-        }))
-    }
-
-    pub(super) fn remove_assets_from_collection(
-        &self,
-        args: CollectionAssetsArgs,
-    ) -> Result<Value> {
-        ensure!(
-            (1..=2000).contains(&args.asset_ids.len()),
-            "E_INVALID: Collection batch must contain 1 to 2000 photos"
-        );
-        let coll = self.collection(&args.id)?;
-        ensure!(
-            coll.kind == "manual",
-            "E_INVALID: Photos cannot be manually removed from a smart collection"
-        );
-        let expanded = self.with_pair_members(&args.asset_ids)?;
-        let mut removed = 0usize;
-        {
-            let mut db = self.db()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "DELETE FROM collection_items WHERE collection_id=?1 AND asset_id=?2",
-                )?;
-                for asset_id in &expanded {
-                    removed += stmt.execute(params![coll.id, asset_id])?;
-                }
-            }
-            tx.commit()?;
-        }
-        let updated = self.collection(&args.id)?;
-        Ok(json!({
-            "collection": updated,
-            "removed": removed,
-        }))
-    }
-
-    pub(super) fn library_keywords(&self, library_id: &str) -> Result<Value> {
-        self.library(library_id)?;
-        let db = self.db()?;
-        let mut stmt = db.prepare(
-            "SELECT k.path, COUNT(DISTINCT ak.asset_id) AS cnt
-             FROM keywords k
-             LEFT JOIN asset_keywords ak ON ak.keyword_id = k.id
-             LEFT JOIN assets a ON a.id = ak.asset_id AND a.trashed_at IS NULL AND a.availability <> 'missing'
-             WHERE k.library_id = ?1
-             GROUP BY k.id, k.path
-             HAVING COUNT(a.id) > 0
-             ORDER BY COUNT(a.id) DESC, k.path ASC
-             LIMIT 500",
-        )?;
-        let rows = stmt
-            .query_map([library_id], |row| {
-                Ok(json!({
-                    "path": row.get::<_, String>(0)?,
-                    "count": row.get::<_, i64>(1)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Value::Array(rows))
-    }
-
-    pub(super) fn set_asset_keywords(&self, args: KeywordSetArgs) -> Result<Value> {
-        ensure!(
-            (1..=1000).contains(&args.ids.len()),
-            "E_INVALID: Keyword batch must contain 1 to 1000 assets"
-        );
-        let library_id = self.mark_batch_library(&args.ids)?;
-        let expanded = self.with_pair_members(&args.ids)?;
-
-        let normalized_add: Vec<String> = args
-            .add
-            .iter()
-            .map(|raw| {
-                xmp::normalize_keyword_path(raw)
-                    .context("E_INVALID: Keyword must contain 1 to 160 valid characters")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let normalized_remove: Vec<String> = args
-            .remove
-            .iter()
-            .filter_map(|raw| xmp::normalize_keyword_path(raw))
-            .collect();
-        let normalized_replace: Option<Vec<String>> = args
-            .replace
-            .as_ref()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|raw| {
-                        xmp::normalize_keyword_path(raw)
-                            .context("E_INVALID: Keyword must contain 1 to 160 valid characters")
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?;
-
-        {
-            let mut db = self.db()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for asset_id in &expanded {
-                let mut current = if let Some(ref rep) = normalized_replace {
-                    let mut dedup = Vec::new();
-                    for item in rep {
-                        if !dedup.contains(item) {
-                            dedup.push(item.clone());
-                        }
-                    }
-                    dedup
-                } else {
-                    load_keywords_for_asset(&tx, asset_id)?
-                };
-                for rem in &normalized_remove {
-                    current.retain(|existing| existing != rem);
-                }
-                for add in &normalized_add {
-                    if !current.contains(add) {
-                        current.push(add.clone());
-                    }
-                }
-                current.sort();
-                replace_asset_keywords_tx(&tx, &library_id, asset_id, &current)?;
-            }
-            tx.execute(
-                "DELETE FROM keywords WHERE library_id=?1 AND id NOT IN (SELECT DISTINCT keyword_id FROM asset_keywords)",
-                [&library_id],
-            )?;
-            tx.commit()?;
-        }
-
-        self.sync_xmp_with_keywords(&expanded);
-        let primary_keywords = {
-            let db = self.db()?;
-            load_keywords_for_asset(&db, &args.ids[0])?
-        };
-        Ok(json!({
-            "updated": expanded.len(),
-            "keywords": primary_keywords,
-        }))
     }
 
     pub(super) fn dispatch_collection_or_keyword(
@@ -553,20 +357,17 @@ impl Core {
             }
             "collection.add_assets" => {
                 let args: CollectionAssetsArgs = parse(params)?;
-                Ok(Some(self.add_assets_to_collection(args)?))
+                Ok(Some(self.change_collection_members(args, true)?))
             }
             "collection.remove_assets" => {
                 let args: CollectionAssetsArgs = parse(params)?;
-                Ok(Some(self.remove_assets_from_collection(args)?))
+                Ok(Some(self.change_collection_members(args, false)?))
             }
             "library.keywords" => {
                 let args: CollectionListArgs = parse(params)?;
                 Ok(Some(self.library_keywords(&args.library_id)?))
             }
-            "asset.keywords.set" => {
-                let args: KeywordSetArgs = parse(params)?;
-                Ok(Some(self.set_asset_keywords(args)?))
-            }
+            "asset.keywords.set" => Ok(Some(self.set_keywords_with_effects(params)?.0)),
             _ => Ok(None),
         }
     }

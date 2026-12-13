@@ -12,6 +12,7 @@ import {
   bytes,
   describePairBadge,
   errorMessage,
+  histogramParams,
   histogramPath,
   imageRequestKey,
   renderSourceLabel,
@@ -31,6 +32,7 @@ import {
 } from './inspector-metadata';
 import './inspector.css';
 import KeywordSection, { ColorLabelDots } from './inspector/KeywordSection';
+import type { KeywordsUpdated } from './inspector/keyword-editor';
 import PinnedFields from './PinnedFields';
 
 export default function AssetInspector(props: {
@@ -39,6 +41,7 @@ export default function AssetInspector(props: {
   busy?: boolean;
   loading?: boolean;
   deferHistogram?: boolean;
+  previewKey?: string;
   cropMode?: boolean;
   crop?: Crop;
   setCrop?: (crop: Crop) => void;
@@ -49,7 +52,9 @@ export default function AssetInspector(props: {
   onResetCrop: () => void;
   onRate: (rating: number) => void;
   onColorLabel?: (color: ColorLabel) => void;
-  onKeywordsUpdated?: (keywords: string[]) => void;
+  onKeywordsUpdated?: KeywordsUpdated;
+  onOfflineChanged?: (assetId: string, pinned: boolean) => void;
+  rawUnavailable?: boolean;
   onCrop: () => void;
   onExport: () => void;
   onRefresh?: () => void;
@@ -81,10 +86,12 @@ export default function AssetInspector(props: {
       }
     },
   );
-  async function toggleOffline() {
+  const offlineTarget = () => {
     const current = offline();
     if (
       !desktop ||
+      props.loading ||
+      props.busy ||
       offlineBusy() ||
       offline.loading ||
       !current ||
@@ -92,7 +99,12 @@ export default function AssetInspector(props: {
       current.error
     )
       return;
-    const id = props.asset.id;
+    return current;
+  };
+  async function toggleOffline() {
+    const current = offlineTarget();
+    if (!current) return;
+    const id = current.id;
     setOfflineBusy(true);
     setOfflineError('');
     try {
@@ -101,6 +113,7 @@ export default function AssetInspector(props: {
         pinned: !current.pinned,
       });
       if (props.asset.id === id) updateOffline({ id, pinned: result.pinned, error: '' });
+      props.onOfflineChanged?.(id, result.pinned);
     } catch (cause) {
       if (props.asset.id === id) setOfflineError(errorMessage(cause));
     } finally {
@@ -109,11 +122,13 @@ export default function AssetInspector(props: {
   }
   const [histogram] = createResource(
     () =>
-      props.asset.kind === 'video' || props.deferHistogram ? false : imageRequestKey(props.asset),
+      props.asset.kind === 'video' || props.deferHistogram
+        ? false
+        : props.previewKey ?? imageRequestKey(props.asset),
     async (key) => {
       try {
         return {
-          data: await execute<Histogram>('asset.histogram', { id: JSON.parse(key).id }),
+          data: await execute<Histogram>('asset.histogram', histogramParams(key)),
           error: '',
         };
       } catch (error) {
@@ -122,7 +137,7 @@ export default function AssetInspector(props: {
     },
   );
   const [videoPreview] = createResource(
-    () => (props.asset.kind === 'video' ? imageRequestKey(props.asset) : false),
+    () => (props.asset.kind === 'video' && !props.deferHistogram ? imageRequestKey(props.asset) : false),
     async (key) => {
       try {
         return await execute<Preview>('asset.preview', { id: JSON.parse(key).id, tier: 't512' });
@@ -169,7 +184,10 @@ export default function AssetInspector(props: {
   );
   const embeddedPreview = () => ['embedded_jpeg', 'remote_embedded_jpeg'].includes(previewSource());
   const sourceRestriction = createMemo(() =>
-    embeddedPreview() ? renderSourceLabel(previewSource()) : '',
+    embeddedPreview()
+      ? renderSourceLabel(previewSource(), props.rawUnavailable ||
+          inspectedAsset().metadata['Decode Status']?.includes('不可用'))
+      : '',
   );
   const diagnostics = createMemo(() => {
     const entries = Object.entries(inspectedAsset().metadata).filter(
@@ -299,7 +317,7 @@ export default function AssetInspector(props: {
               when={histogram()?.data && !histogram.loading}
               fallback={
                 <div class="histogram-empty" role="status">
-                  {histogram.loading ? '正在计算像素分布…' : '直方图不可用'}
+                  {props.deferHistogram ? '预览载入后可查看直方图' : histogram.loading ? '正在计算像素分布…' : '直方图不可用'}
                 </div>
               }
             >
@@ -474,9 +492,7 @@ export default function AssetInspector(props: {
               class="button"
               onClick={() => void toggleOffline()}
               aria-pressed={!!offline()?.pinned}
-              disabled={
-                !desktop || offlineBusy() || offline.loading || !!offline()?.error || !offline()
-              }
+              disabled={!offlineTarget()}
               title={!desktop ? '离线保留需在桌面应用中设置' : offline()?.error || undefined}
             >
               {offline()?.pinned ? '解除离线保留' : '离线保留'}

@@ -2,6 +2,7 @@ import { Show, type JSX } from 'solid-js';
 import Icon, { type IconName } from '../Icon';
 import IconButton from './IconButton';
 import Spinner from './Spinner';
+import { ariaShortcut, displayShortcut } from '../keymap';
 import './Feedback.css';
 
 export type BannerTone = 'neutral' | 'info' | 'pick' | 'warn' | 'error';
@@ -74,6 +75,7 @@ export function Toast(props: {
   tone?: 'neutral' | 'error' | 'busy';
   message: JSX.Element;
   action?: { label: string; run: () => void };
+  secondaryAction?: { label: string; title: string; run: () => void };
   /** Key that triggers `action`, shown next to it. */
   shortcut?: string;
   onClose?: () => void;
@@ -94,13 +96,25 @@ export function Toast(props: {
           <button
             type="button"
             class="nl-toast-action"
-            aria-keyshortcuts={props.shortcut}
+            aria-keyshortcuts={ariaShortcut(props.shortcut)}
             onClick={() => action().run()}
           >
             {action().label}
             <Show when={props.shortcut}>
-              <kbd class="nl-kbd nl-toast-kbd">{props.shortcut}</kbd>
+              <kbd class="nl-kbd nl-toast-kbd">{displayShortcut(props.shortcut!)}</kbd>
             </Show>
+          </button>
+        )}
+      </Show>
+      <Show when={props.secondaryAction}>
+        {(action) => (
+          <button
+            type="button"
+            class="nl-toast-action"
+            title={action().title}
+            onClick={() => action().run()}
+          >
+            {action().label}
           </button>
         )}
       </Show>

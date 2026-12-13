@@ -175,7 +175,7 @@ fn local_snapshot_preserves_safe_pagination_and_outlives_the_registry() {
 fn probe_snapshot_tests_connection_without_persisting_or_mutating_registry() {
     let data = tempfile::tempdir().unwrap();
     let server = Server::new();
-    let registry = StorageRegistry::open(data.path()).unwrap();
+    let mut registry = StorageRegistry::open(data.path()).unwrap();
     assert!(registry.list().is_empty());
 
     let probe_req: AddStorageRequest = serde_json::from_value(json!({

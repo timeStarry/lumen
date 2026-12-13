@@ -1,9 +1,17 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
 };
+
+#[cfg(test)]
+mod edited_preview_tests;
+mod export_folder;
+mod export_sink;
+mod raw_color;
+mod raw_tone;
+pub use export_sink::{export_original_file, export_original_from_reader, OriginalIntegrity};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use exif::{In, Tag};
@@ -410,7 +418,7 @@ fn raw_header_with_exif(path: &Path, exif: Option<&exif::Exif>) -> Result<rawloa
     if let Some(exif) =
         exif.filter(|exif| extension(path) == "nef" && crate::nikon_raw::supports(exif))
     {
-        return crate::nikon_raw::decode_path(path, exif, true);
+        return crate::nikon_raw::decode_path(path, exif, true).map(|(raw, _)| raw);
     }
     let mut file = File::open(path)?;
     let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -459,7 +467,7 @@ pub fn render(
     Ok((frame.image, frame.source))
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct CoordinateMapping {
     orientation: u8,
     full_width: u32,
@@ -729,23 +737,29 @@ fn render_sensor(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, u8
     let exif = (extension(path) == "nef")
         .then(|| read_parsed_exif(path))
         .flatten();
-    let raw = if let Some(exif) = exif
+    let (raw, meter) = if let Some(exif) = exif
         .as_ref()
         .filter(|exif| extension(path) == "nef" && crate::nikon_raw::supports(exif))
     {
         crate::nikon_raw::decode_path(path, exif, false)?
     } else {
         raw_header_with_exif(path, exif.as_ref())?;
-        std::panic::catch_unwind(|| rawloader::decode_file(path))
-        .map_err(|_| anyhow!("E_DECODE: RAW sensor decoder rejected this file"))?
-        .context("E_UNSUPPORTED_CODEC: RAW decoding failed; this camera or compression may be unsupported")?
+        let sensor = std::panic::catch_unwind(|| rawloader::decode_file(path))
+            .map_err(|_| anyhow!("E_DECODE: RAW sensor decoder rejected this file"))?
+            .context("E_UNSUPPORTED_CODEC: RAW decoding failed; this camera or compression may be unsupported")?;
+        (sensor, None)
     };
     let (raw_w, raw_h) = raw_dimensions(&raw)?;
     let orient_enum =
         Orientation::from_exif(raw.orientation.to_u16() as u8).unwrap_or(Orientation::NoTransforms);
     let (full_w, full_h) = oriented_dimensions(raw_w, raw_h, orient_enum);
     let orientation = orient_enum.to_exif();
-    Ok((develop_raw(&raw, max_side)?, orientation, full_w, full_h))
+    Ok((
+        develop_raw(&raw, max_side, meter.as_ref())?,
+        orientation,
+        full_w,
+        full_h,
+    ))
 }
 
 fn srgb_encode_lut() -> &'static [u8; 4097] {
@@ -765,10 +779,13 @@ fn srgb_encode_lut() -> &'static [u8; 4097] {
     })
 }
 
-/// Deliberately simple, deterministic RAW development: channel-specific black /
-/// white correction, camera white balance, row-parallel bilinear neighborhood demosaic,
-/// camera matrix to linear sRGB and a 12-bit sRGB transfer LUT. No embedded JPEG is used.
-fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<DynamicImage> {
+/// Shared sensor pipeline for local and streamed previews and exports. Meter
+/// the uncropped sensor once so changing output size cannot change its tone.
+fn develop_raw(
+    raw: &rawloader::RawImage,
+    max_side: Option<u32>,
+    meter: Option<&RgbImage>,
+) -> Result<DynamicImage> {
     let (full_width, full_height) = raw_dimensions(raw)?;
     check_dimensions(full_width, full_height)?;
     let scale = max_side
@@ -809,44 +826,8 @@ fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<Dynam
             }
         }
     }
-    let mut wb = raw.wb_coeffs;
-    if wb[..3].iter().any(|v| !v.is_finite() || *v <= 0.0) {
-        wb = raw.neutralwb();
-    }
-    if wb[..3].iter().any(|v| !v.is_finite() || *v <= 0.0) {
-        wb = [1.0; 4];
-    }
-    let green = wb[1];
-    for coeff in &mut wb {
-        *coeff = if coeff.is_finite() && *coeff > 0.0 {
-            *coeff / green
-        } else {
-            1.0
-        };
-    }
-    let cam_xyz = raw.cam_to_xyz_normalized();
-    let xyz_srgb: [[f32; 3]; 3] = [
-        [3.2404542, -1.5371385, -0.4985314],
-        [-0.969266, 1.8760108, 0.041556],
-        [0.0556434, -0.2040259, 1.0572252],
-    ];
-    let mut camera_srgb = [[0.0_f32; 4]; 3];
-    for row in 0..3 {
-        for col in 0..4 {
-            for xyz in 0..3 {
-                camera_srgb[row][col] += xyz_srgb[row][xyz] * cam_xyz[xyz][col];
-            }
-        }
-    }
-    let valid_matrix = camera_srgb.iter().flatten().all(|v| v.is_finite());
-    let mut inv_range_wb = [0.0_f32; 4];
-    let mut black_f = [0.0_f32; 4];
-    for c in 0..4 {
-        let black = f32::from(raw.blacklevels[c]);
-        let range = f32::from(raw.whitelevels[c]).max(black + 1.0) - black;
-        black_f[c] = black;
-        inv_range_wb[c] = wb[c] / range;
-    }
+    let calibration = raw_color::Calibration::new(raw);
+    let tone = meter.and_then(|thumb| raw_tone::ToneCurve::meter(raw, &calibration, thumb));
     let radius = if raw.cfa.width > 2 || raw.cfa.height > 2 {
         3
     } else {
@@ -867,7 +848,7 @@ fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<Dynam
                 rawloader::RawImageData::Integer(v) => f32::from(v[index]),
                 rawloader::RawImageData::Float(v) => v[index],
             };
-            (value - black_f[channel]).max(0.0) * inv_range_wb[channel]
+            calibration.sample(value, channel)
         };
         for (local_y, out_row) in slice.chunks_exact_mut(row_bytes).enumerate() {
             let y = (start_y + local_y) as u32;
@@ -907,18 +888,16 @@ fn develop_raw(raw: &rawloader::RawImage, max_side: Option<u32>) -> Result<Dynam
                     sum[own] = sample(row, col, own);
                     sum
                 };
+                let mut rgb = if monochrome {
+                    [camera[0]; 3]
+                } else {
+                    calibration.rgb(camera)
+                };
+                if let Some(curve) = &tone {
+                    rgb = curve.apply(rgb);
+                }
                 let dst = (x as usize) * 3;
-                for channel in 0..3 {
-                    let linear = if monochrome {
-                        camera[0]
-                    } else if valid_matrix {
-                        camera_srgb[channel][0] * camera[0]
-                            + camera_srgb[channel][1] * camera[1]
-                            + camera_srgb[channel][2] * camera[2]
-                            + camera_srgb[channel][3] * camera[3]
-                    } else {
-                        camera[channel]
-                    };
+                for (channel, linear) in rgb.into_iter().enumerate() {
                     let idx = (linear.clamp(0.0, 1.0) * 4096.0 + 0.5) as usize;
                     out_row[dst + channel] = lut[idx.min(4096)];
                 }
@@ -1276,7 +1255,9 @@ pub fn preview_with_edit_ai(
     // Decode uncropped source at sufficient resolution so crops stay sharp after resampling.
     let decode_cap = if let Some(crop) = recipe.geometry.crop {
         let min_scale = crop.width.min(crop.height).max(0.2);
-        ((f64::from(tier.pixels()) / min_scale).ceil() as u32).clamp(tier.pixels(), 4096)
+        // Full already exceeds the interactive crop budget. Never lower its cap.
+        ((f64::from(tier.pixels()) / min_scale).ceil() as u32)
+            .clamp(tier.pixels(), tier.pixels().max(4096))
     } else {
         tier.pixels()
     };
@@ -1510,6 +1491,18 @@ pub fn render_edited_rgb_from_jpeg(
     edit: &EditRecipe,
     to_srgb: bool,
 ) -> Result<(RgbImage, Option<Vec<u8>>)> {
+    let edited = edit_preview_pixels(jpeg, edit, to_srgb)?;
+    Ok((edited.rgb, edited.icc))
+}
+
+struct EditedPixels {
+    rgb: RgbImage,
+    icc: Option<Vec<u8>>,
+    mapping: CoordinateMapping,
+}
+
+fn edit_preview_pixels(jpeg: &[u8], edit: &EditRecipe, to_srgb: bool) -> Result<EditedPixels> {
+    edit.validate()?;
     let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
     reader.limits(image_limits());
     let mut decoder = reader
@@ -1519,6 +1512,17 @@ pub fn render_edited_rgb_from_jpeg(
     let icc = decoder.icc_profile().ok().flatten();
     let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
     img.apply_orientation(orientation);
+    let mapping = CoordinateMapping {
+        orientation: orientation.to_exif(),
+        full_width: img.width(),
+        full_height: img.height(),
+        crop: Crop {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        },
+    };
     let src_gamut =
         crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
     let dst_gamut = if to_srgb {
@@ -1526,19 +1530,89 @@ pub fn render_edited_rgb_from_jpeg(
     } else {
         src_gamut
     };
-    let edited = pipeline::apply_edit_recipe(&img.to_rgb8(), edit, src_gamut, dst_gamut);
+    let edited = pipeline::apply_edit_recipe(&img.into_rgb8(), edit, src_gamut, dst_gamut);
     let out_icc = if to_srgb {
         Some(crate::icc::srgb_icc())
     } else {
         icc
     };
-    Ok((edited, out_icc))
+    Ok(EditedPixels {
+        rgb: edited,
+        icc: out_icc,
+        mapping,
+    })
+}
+
+impl PreviewImage {
+    /// Apply a recipe to an uncropped preview. JPEG passthrough still carries
+    /// EXIF, while re-encoded tiers already have upright pixels. Retain the
+    /// original coordinate space independently of that encoding detail.
+    pub fn with_edit(&self, edit: &EditRecipe, tier: PreviewTier) -> Result<Self> {
+        let edited = edit_preview_pixels(&self.jpeg, edit, false)?;
+        let mut mapping = match &self.coordinate_mapping {
+            Some(value) => serde_json::from_value::<CoordinateMapping>(value.clone())
+                .context("E_CACHE: Invalid preview coordinate mapping")?,
+            None => edited.mapping,
+        };
+        ensure!(
+            (1..=8).contains(&mapping.orientation)
+                && mapping.full_width > 0
+                && mapping.full_height > 0
+                && mapping.crop
+                    == (Crop {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0
+                    }),
+            "E_CACHE: Edits require an uncropped preview with valid dimensions and orientation"
+        );
+        // Older range JPEGs reported the embedded thumbnail's dimensions
+        // in their mapping. Inspection retained the oriented main image size.
+        if let Some(inspection) = self.extras.get("inspection") {
+            let dimension = |name: &str| {
+                inspection[name]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+            if let (Some(w), Some(h)) = (dimension("width"), dimension("height")) {
+                if w >= mapping.full_width && h >= mapping.full_height {
+                    mapping.full_width = w;
+                    mapping.full_height = h;
+                }
+            }
+        }
+        if let Some(crop) = edit.geometry.crop {
+            mapping.crop = crop;
+        }
+        let image = downsample(DynamicImage::ImageRgb8(edited.rgb), tier.pixels()).into_rgb8();
+        let jpeg = encode_preview_rgb(&image, tier.jpeg_quality(), edited.icc)?;
+        Ok(Self {
+            jpeg,
+            width: image.width(),
+            height: image.height(),
+            source: self.source.clone(),
+            coordinate_mapping: Some(serde_json::to_value(mapping)?),
+            extras: self
+                .extras
+                .iter()
+                .filter(|(key, _)| key.as_str() != "histogram")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        })
+    }
 }
 
 pub fn encode_srgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
+    encode_preview_rgb(rgb, quality, Some(crate::icc::srgb_icc()))
+}
+
+fn encode_preview_rgb(rgb: &RgbImage, quality: u8, icc: Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut bytes = Cursor::new(Vec::new());
     let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality.clamp(30, 100));
-    encoder.set_icc_profile(crate::icc::srgb_icc())?;
+    if let Some(icc) = icc {
+        encoder.set_icc_profile(icc)?;
+    }
     encoder.encode_image(rgb)?;
     Ok(bytes.into_inner())
 }
@@ -1550,13 +1624,8 @@ pub fn apply_edit_to_preview_jpeg(
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let (edited_rgb, out_icc) = render_edited_rgb_from_jpeg(jpeg, edit, false)?;
-    let mut bytes = Cursor::new(Vec::new());
-    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality.clamp(30, 100));
-    if let Some(icc) = out_icc {
-        encoder.set_icc_profile(icc)?;
-    }
-    encoder.encode_image(&edited_rgb)?;
-    Ok((bytes.into_inner(), edited_rgb.width(), edited_rgb.height()))
+    let jpeg = encode_preview_rgb(&edited_rgb, quality, out_icc)?;
+    Ok((jpeg, edited_rgb.width(), edited_rgb.height()))
 }
 
 /// Renders an AI Vision Proxy from an already-fetched JPEG (for remote assets).
@@ -1855,15 +1924,9 @@ fn encode_preview_custom_cap(
     max_edge: u32,
     quality: u8,
 ) -> Result<PreviewImage> {
-    let image = downsample(frame.image, max_edge);
-    let mut bytes = Cursor::new(Vec::new());
-    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality);
-    if let Some(icc) = frame.icc {
-        encoder.set_icc_profile(icc)?;
-    }
-    encoder.encode_image(&image.to_rgb8())?;
+    let image = downsample(frame.image, max_edge).into_rgb8();
     Ok(PreviewImage {
-        jpeg: bytes.into_inner(),
+        jpeg: encode_preview_rgb(&image, quality, frame.icc)?,
         width: image.width(),
         height: image.height(),
         source: frame.source.to_owned(),
@@ -1873,15 +1936,21 @@ fn encode_preview_custom_cap(
 }
 
 fn encode_preview_tier(frame: &RenderedFrame, tier: PreviewTier) -> Result<PreviewImage> {
-    let image = downsample(frame.image.clone(), tier.pixels());
-    let mut bytes = Cursor::new(Vec::new());
-    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, tier.jpeg_quality());
-    if let Some(icc) = &frame.icc {
-        encoder.set_icc_profile(icc.clone())?;
-    }
-    encoder.encode_image(&image.to_rgb8())?;
+    // Range/stream may emit both a grid tier and P2560 from the same
+    // frame. Only allocate a new buffer for a resize or pixel conversion.
+    let cap = tier.pixels();
+    let converted;
+    let image = if frame.image.width().max(frame.image.height()) > cap {
+        converted = frame.image.thumbnail(cap, cap).into_rgb8();
+        &converted
+    } else if let Some(rgb) = frame.image.as_rgb8() {
+        rgb
+    } else {
+        converted = frame.image.to_rgb8();
+        &converted
+    };
     Ok(PreviewImage {
-        jpeg: bytes.into_inner(),
+        jpeg: encode_preview_rgb(image, tier.jpeg_quality(), frame.icc.clone())?,
         width: image.width(),
         height: image.height(),
         source: frame.source.to_owned(),
@@ -1910,14 +1979,9 @@ pub fn downsample_preview(higher: &PreviewImage, tier: PreviewTier) -> Result<Pr
         .context("E_DECODE: Failed to decode higher-tier preview")?;
     let mut scaled = downsample(decoded, tier.pixels());
     scaled.apply_orientation(orientation);
-    let mut bytes = Cursor::new(Vec::new());
-    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, tier.jpeg_quality());
-    if let Some(icc) = icc {
-        encoder.set_icc_profile(icc)?;
-    }
-    encoder.encode_image(&scaled.to_rgb8())?;
+    let scaled = scaled.into_rgb8();
     Ok(PreviewImage {
-        jpeg: bytes.into_inner(),
+        jpeg: encode_preview_rgb(&scaled, tier.jpeg_quality(), icc)?,
         width: scaled.width(),
         height: scaled.height(),
         source: higher.source.clone(),
@@ -1928,7 +1992,7 @@ pub fn downsample_preview(higher: &PreviewImage, tier: PreviewTier) -> Result<Pr
 
 pub fn histogram(path: &Path, crop: Option<Crop>) -> Result<Value> {
     let (image, source) = render(path, crop, Some(2048))?;
-    histogram_image(image, source)
+    histogram_image(&image, source)
 }
 
 pub fn histogram_with_edit(path: &Path, edit: Option<&EditRecipe>) -> Result<Value> {
@@ -1941,8 +2005,9 @@ pub fn histogram_with_edit(path: &Path, edit: Option<&EditRecipe>) -> Result<Val
     let frame = render_frame(path, None, Some(2048), true, false)?;
     let src_gamut =
         crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
-    let edited = pipeline::apply_edit_recipe(&frame.image.to_rgb8(), recipe, src_gamut, src_gamut);
-    histogram_image(DynamicImage::ImageRgb8(edited), frame.source)
+    let edited =
+        pipeline::apply_edit_recipe(&frame.image.into_rgb8(), recipe, src_gamut, src_gamut);
+    histogram_image(&DynamicImage::ImageRgb8(edited), frame.source)
 }
 
 /// Histogram of an already rendered preview JPEG, so a cached tier answers
@@ -1950,33 +2015,35 @@ pub fn histogram_with_edit(path: &Path, edit: Option<&EditRecipe>) -> Result<Val
 pub fn histogram_from_jpeg(jpeg: &[u8], source: &str) -> Result<Value> {
     let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
         .context("E_DECODE: Cached preview is not a readable JPEG")?;
-    histogram_image(image, source)
+    histogram_image(&image, source)
 }
 
-fn histogram_image(image: DynamicImage, source: &str) -> Result<Value> {
-    let rgb = image.to_rgb8();
-    let width = rgb.width() as usize;
-    let height = rgb.height() as usize;
+fn histogram_image(image: &DynamicImage, source: &str) -> Result<Value> {
+    use image::GenericImageView;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
     let max_dim = width.max(height);
     let step = if max_dim > 2048 {
         max_dim.div_ceil(2048)
     } else {
         1
     };
-    let raw = rgb.as_raw();
-    let row_bytes = width * 3;
+    // Borrow RGB storage. On other formats convert only sampled pixels,
+    // without materializing another full-resolution RGB frame.
+    let rgb = image.as_rgb8();
     let mut red = vec![0_u64; 256];
     let mut green = vec![0_u64; 256];
     let mut blue = vec![0_u64; 256];
     let mut luminance = vec![0_u64; 256];
     let mut pixels = 0_u64;
     for y in (0..height).step_by(step) {
-        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
         for x in (0..width).step_by(step) {
-            let off = x * 3;
-            let r = row[off];
-            let g = row[off + 1];
-            let b = row[off + 2];
+            let [r, g, b] = if let Some(rgb) = rgb {
+                rgb.get_pixel(x as u32, y as u32).0
+            } else {
+                let [r, g, b, _] = image.get_pixel(x as u32, y as u32).0;
+                [r, g, b]
+            };
             red[r as usize] += 1;
             green[g as usize] += 1;
             blue[b as usize] += 1;
@@ -2058,14 +2125,16 @@ pub fn remote_preview_bundle<R: Read + Seek>(
             jpg.full_width.max(jpg.full_height),
         );
         let can_emit_p2560 = tier.is_grid() && jpg.embedded_long_side >= p2560_min;
-        let frame = finish_frame(
+        let frame = finish_frame_with_full_dims(
             jpg.image,
+            jpg.full_width,
+            jpg.full_height,
             "remote_embedded_jpeg",
             jpg.orientation,
             crop,
             jpg.icc,
         )?;
-        let histogram = histogram_image(frame.image.clone(), frame.source)?;
+        let histogram = histogram_image(&frame.image, frame.source)?;
         let inspection =
             json!({"width": jpg.full_width, "height": jpg.full_height, "metadata": metadata});
         let mut primary = encode_preview_tier(&frame, tier)?;
@@ -2103,17 +2172,19 @@ pub fn remote_preview_bundle<R: Read + Seek>(
     }
     metadata.insert("Preview Source".into(), "remote_embedded_jpeg".into());
     metadata.insert("Decoder".into(), "相机内嵌预览".into());
-    let width = embedded.image.width();
-    let height = embedded.image.height();
-    let emb_long = width.max(height);
-    let frame = finish_frame(
+    let width = embedded.full_width;
+    let height = embedded.full_height;
+    let emb_long = embedded.image.width().max(embedded.image.height());
+    let frame = finish_frame_with_full_dims(
         embedded.image,
+        width,
+        height,
         "remote_embedded_jpeg",
         embedded.orientation,
         crop,
         icc,
     )?;
-    let histogram = histogram_image(frame.image.clone(), frame.source)?;
+    let histogram = histogram_image(&frame.image, frame.source)?;
     let inspection = json!({"width": width, "height": height, "metadata": metadata});
     let mut preview = encode_preview_tier(&frame, tier)?;
     preview
@@ -2259,15 +2330,16 @@ pub fn stream_preview_from_bytes(
             if ext == "cr3" {
                 bail!("E_UNSUPPORTED_CODEC: Canon CR3 decoding is not available in this build");
             }
-            let raw = if modern_nikon {
+            let (raw, meter) = if modern_nikon {
                 crate::nikon_raw::decode_bytes(bytes, parsed_exif.as_ref().unwrap(), false)?
             } else {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let sensor = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut reader = Cursor::new(bytes);
                     rawloader::decode(&mut reader)
                 }))
                 .map_err(|_| anyhow!("E_DECODE: RAW sensor decoder rejected streamed file"))?
-                .context("E_UNSUPPORTED_CODEC: Streamed RAW decoding failed")?
+                .context("E_UNSUPPORTED_CODEC: Streamed RAW decoding failed")?;
+                (sensor, None)
             };
             let (mut fw, mut fh) = raw_dimensions(&raw)?;
             let orient_enum = Orientation::from_exif(raw.orientation.to_u16() as u8)
@@ -2281,7 +2353,12 @@ pub fn stream_preview_from_bytes(
             ) {
                 std::mem::swap(&mut fw, &mut fh);
             }
-            Ok((develop_raw(&raw, limit)?, orient_enum.to_exif(), fw, fh))
+            Ok((
+                develop_raw(&raw, limit, meter.as_ref())?,
+                orient_enum.to_exif(),
+                fw,
+                fh,
+            ))
         };
 
         if prefer_raw {
@@ -2299,8 +2376,8 @@ pub fn stream_preview_from_bytes(
             let icc = emb
                 .icc
                 .or_else(|| adobe_rgb.then(crate::icc::adobe_rgb_1998_icc));
-            let fw = emb.image.width();
-            let fh = emb.image.height();
+            let fw = emb.full_width;
+            let fh = emb.full_height;
             metadata.insert("Preview Source".into(), "embedded_jpeg".into());
             metadata.insert("Decoder".into(), "相机内嵌预览".into());
             if modern_nikon {
@@ -2316,7 +2393,15 @@ pub fn stream_preview_from_bytes(
             (
                 fw,
                 fh,
-                finish_frame(emb.image, "embedded_jpeg", emb.orientation, crop, icc)?,
+                finish_frame_with_full_dims(
+                    emb.image,
+                    fw,
+                    fh,
+                    "embedded_jpeg",
+                    emb.orientation,
+                    crop,
+                    icc,
+                )?,
             )
         } else {
             let (img, orient, fw, fh) = render_mem_sensor(raw_limit)?;
@@ -2349,8 +2434,9 @@ pub fn stream_preview_from_bytes(
             ) {
                 std::mem::swap(&mut fw, &mut fh);
             }
-            let frame = finish_frame(image, "raster", orientation, crop, icc)?;
-            let histogram = histogram_image(frame.image.clone(), frame.source)?;
+            let frame =
+                finish_frame_with_full_dims(image, fw, fh, "raster", orientation, crop, icc)?;
+            let histogram = histogram_image(&frame.image, frame.source)?;
             let inspection = json!({"width": fw, "height": fh, "metadata": metadata});
             let mut primary = encode_preview_tier(&frame, tier)?;
             primary
@@ -2413,7 +2499,7 @@ pub fn stream_preview_from_bytes(
         )
     };
 
-    let histogram = histogram_image(frame.image.clone(), frame.source)?;
+    let histogram = histogram_image(&frame.image, frame.source)?;
     let inspection = json!({"width": full_width, "height": full_height, "metadata": metadata});
     let mut primary = encode_preview_tier(&frame, tier)?;
     primary
@@ -2678,21 +2764,17 @@ pub fn export_with_edit_ai(
             "E_INVALID: Export max_edge must be between 256 and 16384"
         );
     }
-    ensure!(
-        !destination.exists(),
-        "E_EXISTS: Export destination already exists; originals and previous exports are never overwritten"
-    );
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if options.create_parent_dir && !parent.exists() && parent.parent().is_some_and(Path::is_dir) {
-        if let Err(err) = std::fs::create_dir(parent) {
-            if err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(err).context("E_IO: Cannot create export subfolder");
-            }
-        }
-    }
+    let parent = export_sink::parent(destination)?;
+    let automatic = options
+        .create_parent_dir
+        .then(|| export_folder::AutoFolder::prepare(parent))
+        .transpose()?;
+    let check_folder = || {
+        automatic
+            .as_ref()
+            .map_or(Ok(()), export_folder::AutoFolder::check)
+    };
+    export_sink::check_name(destination)?;
     ensure!(
         parent.is_dir(),
         "E_NOT_FOUND: Export destination folder does not exist"
@@ -2710,22 +2792,22 @@ pub fn export_with_edit_ai(
 
     let width = rgb.width();
     let height = rgb.height();
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut encoder = JpegEncoder::new_with_quality(temp.as_file_mut(), options.quality);
-    if let Some(icc) = out_icc {
-        encoder.set_icc_profile(icc)?;
+    check_folder()?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).context("E_IO: Cannot stage export")?;
+    {
+        // The encoder emits small writes. Finish and check the buffer while
+        // the output is still a private temporary file, before publication.
+        let mut writer = BufWriter::with_capacity(256 * 1024, temp.as_file_mut());
+        let mut encoder = JpegEncoder::new_with_quality(&mut writer, options.quality);
+        if let Some(icc) = out_icc {
+            encoder.set_icc_profile(icc)?;
+        }
+        encoder
+            .encode_image(&rgb)
+            .context("E_IO: Cannot encode JPEG export")?;
+        writer.flush().context("E_IO: Cannot flush JPEG export")?;
     }
-    encoder.encode_image(&rgb)?;
-    temp.as_file().sync_all()?;
-    // This atomic no-clobber commit also closes the check-then-write race above.
-    temp.persist_noclobber(destination).map_err(|e| {
-        anyhow!(
-            "E_EXISTS_OR_IO: Cannot commit export without replacing an existing file: {}",
-            e.error
-        )
-    })?;
-    let display_path =
-        dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let display_path = export_sink::commit(temp, destination, check_folder)?;
     Ok(json!({
         "path": display_path.to_string_lossy(),
         "width": width,
@@ -2735,67 +2817,32 @@ pub fn export_with_edit_ai(
     }))
 }
 
-pub fn export_original_file(source: &Path, destination: &Path) -> Result<Value> {
-    let meta =
-        std::fs::metadata(source).context("E_NOT_FOUND: Original image file is unavailable")?;
-    ensure!(meta.is_file(), "E_INVALID: Original source is not a file");
-    if destination.exists() {
-        bail!(
-            "E_EXISTS: Export destination already exists; originals and previous exports are never overwritten"
-        );
-    }
-    let file = File::open(source).context("E_IO: Cannot open original image file")?;
-    export_original_from_reader(file, Some(meta.len()), destination)
-}
-
-pub fn export_original_from_reader(
-    mut reader: impl Read,
-    expected_size: Option<u64>,
-    destination: &Path,
-) -> Result<Value> {
-    ensure!(
-        !destination.as_os_str().is_empty(),
-        "E_INVALID: Export destination is required"
-    );
-    ensure!(
-        !destination.exists(),
-        "E_EXISTS: Export destination already exists; originals and previous exports are never overwritten"
-    );
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure!(
-        parent.is_dir(),
-        "E_NOT_FOUND: Export destination folder does not exist"
-    );
-
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    let copied = std::io::copy(&mut reader, temp.as_file_mut())?;
-    if let Some(expected) = expected_size.filter(|size| *size > 0) {
-        ensure!(
-            copied == expected,
-            "E_CONFLICT: Original size changed during export; rescan the library before retrying"
-        );
-    }
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(destination).map_err(|e| {
-        anyhow!(
-            "E_EXISTS: Cannot commit export without replacing an existing file: {}",
-            e.error
-        )
-    })?;
-    let display_path =
-        dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
-    Ok(json!({
-        "path": display_path.to_string_lossy(),
-        "bytes": copied,
-    }))
-}
-
 #[cfg(test)]
 mod coordinate_tests {
     use super::*;
+
+    #[test]
+    fn full_preview_accepts_crop_and_tone_in_the_same_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("edited.png");
+        RgbImage::from_pixel(100, 80, Rgb([40, 90, 120]))
+            .save(&path)
+            .unwrap();
+        let mut edit = EditRecipe::default();
+        edit.tone.exposure = 0.5;
+        edit.geometry.crop = Some(Crop {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        });
+        let meta = preview_with_edit(&path, Some(&edit), PreviewTier::Full, false)
+            .unwrap()
+            .meta();
+        assert_eq!(meta["width"], 50);
+        assert_eq!(meta["height"], 40);
+        assert_eq!(meta["coordinate_mapping"]["full_width"], 100);
+    }
 
     #[test]
     fn preview_reports_actual_crop_rounding_and_full_frame_before_downsample() {
@@ -2864,6 +2911,27 @@ mod coordinate_tests {
         assert_eq!(mapping["orientation"], 6);
         assert_eq!(mapping["full_width"], 200);
         assert_eq!(mapping["full_height"], 400);
+
+        // A cached JPEG may still carry EXIF rotation. Bake it once, then
+        // retain the same original space as direct local development.
+        let mut recipe = EditRecipe::default();
+        recipe.tone.exposure = 0.5;
+        recipe.geometry.crop = Some(Crop {
+            x: 0.25,
+            y: 0.0,
+            width: 0.5,
+            height: 0.25,
+        });
+        let direct = preview_with_edit(&path, Some(&recipe), PreviewTier::T256, false).unwrap();
+        let edited = p2560.with_edit(&recipe, PreviewTier::T256).unwrap();
+        assert_eq!((edited.width, edited.height), (100, 100));
+        assert_eq!(edited.coordinate_mapping, direct.coordinate_mapping);
+        let mut legacy = p2560.clone();
+        legacy.coordinate_mapping = None;
+        assert_eq!(
+            legacy.with_edit(&recipe, PreviewTier::T256).unwrap(),
+            edited
+        );
 
         // Cascading P2560 -> T256 must apply EXIF orientation so the re-encoded thumbnail is upright.
         let thumb = downsample_preview(&p2560, PreviewTier::T256).unwrap();

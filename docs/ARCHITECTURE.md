@@ -19,6 +19,7 @@ flowchart TD
   STORAGE --> S3[S3]
   INGEST --> JOURNAL[作业记录]
   INGEST --> LOCAL
+  INGEST --> STORAGE
 ```
 
 | 模块          | 职责                                                           |
@@ -37,7 +38,9 @@ flowchart TD
 
 SQLite 保存图库、来源绑定、资产和编辑配方。图库绑定本地目录或远端来源前缀；一个存储源可提供多个图库。资产用稳定 ID 关联评级和裁剪，远端 `source_key` 保留原始键，与缓存路径分开。
 
-schema 创建和迁移在同一个 IMMEDIATE 事务内检查版本，防止并发初始化产生重复或错误迁移。当前数据库结构版本为 v14：v14 新增 `assets.color_label`（`none`/`red`/`yellow`/`green`/`blue`）色标列与复合索引、`collections` 与 `collection_items` 虚拟精选集及动态规则智能精选集表、`keywords` 与 `asset_keywords` 层级关键词表（`>` / `|` 路径树前缀查询），并在成员与关键词变更时维护 `catalog_revision`。此前 v13 为 FTS5 触发器增加 `WHEN` 列变更守卫（仅 `filename`/`path`/`metadata_json` 变化时重建全文索引，高频打星/打旗/裁剪零 FTS5 写放大），新增虚拟生成列 `exif_camera`、`exif_lens`、`exif_focal_mm`、`exif_iso` 及其复合索引（替代每次查询解析 JSON），新增 `catalog_revision.structural_value` 以便纯标记更新在不改变筛选/排序命中集时复用已缓存的有序 ID 列表，并将本地扫描拆分为锁外无 SQL 预检快照 + 每 250 项短事务批量提交。此前 v11/v12 引入 `trashed_at` 废纸篓记录与预览分支表汇合；v10 新增单行表 `catalog_revision`，由 `assets` 与 `libraries` 上的触发器在任何增删改（包括其他进程，如 CLI）时递增；`asset.list` 与 `asset.ids` 把同一筛选与排序下按配对折叠后的有序 ID 列表按修订计数缓存，翻页只读取当页行。此前 v9 新增 `assets.quick_hash`（文件首尾各 64 KiB 加文件大小的 SHA-256，小于 128 KiB 的文件取全文），只用于扫描时识别移动和改名，导入去重仍用完整 `sha256`；升级不读原件，旧资产在下次扫描遇到未变化的文件时补算。此前 v8 新增 `volume_identities`（卷身份，存储卡与外接库盘共用）、`cards`、`import_presets`、`import_batches`；此前 v7：v7 新增 `locations` 表（只存非秘密字段，id 与原存储源一致，凭据作用域不变）、`libraries.location_id` 与位置相对的 `assets.key`；直接选目录的本地库自动获得隐式位置，迁移只读 SQLite 内已有字段，旧 `root`/`storage_id` 列继续使用。此前 v5 增加独立拍摄时间索引及检查状态，v6 增加选图旗标 `flag`（none/pick/reject）及为导入批次与内容指纹预留的 `import_batch_id`、`sha256` 列；升级只从已有有效元数据迁移，不隐式访问远端。
+schema 创建和迁移在同一个 IMMEDIATE 事务内检查版本，防止并发初始化产生重复或错误迁移。当前为 v15。无损暗房使用稀疏的 `assets.edit_json` 配方、`edit_snapshots`、`edit_presets` 和可撤销的 `edit_batches`。本轮候选不增加数据库版本。
+
+v14 新增 `assets.color_label`（`none`/`red`/`yellow`/`green`/`blue`）色标列与复合索引、`collections` 与 `collection_items` 虚拟精选集及动态规则智能精选集表、`keywords` 与 `asset_keywords` 层级关键词表（`>` / `|` 路径树前缀查询），并在成员与关键词变更时维护 `catalog_revision`。此前 v13 为 FTS5 触发器增加 `WHEN` 列变更守卫（仅 `filename`/`path`/`metadata_json` 变化时重建全文索引，高频打星/打旗/裁剪零 FTS5 写放大），新增虚拟生成列 `exif_camera`、`exif_lens`、`exif_focal_mm`、`exif_iso` 及其复合索引（替代每次查询解析 JSON），新增 `catalog_revision.structural_value` 以便纯标记更新在不改变筛选/排序命中集时复用已缓存的有序 ID 列表，并将本地扫描拆分为锁外无 SQL 预检快照 + 每 250 项短事务批量提交。此前 v11/v12 引入 `trashed_at` 废纸篓记录与预览分支表汇合；v10 新增单行表 `catalog_revision`，由 `assets` 与 `libraries` 上的触发器在任何增删改（包括其他进程，如 CLI）时递增；`asset.list` 与 `asset.ids` 把同一筛选与排序下按配对折叠后的有序 ID 列表按修订计数缓存，翻页只读取当页行。此前 v9 新增 `assets.quick_hash`（文件首尾各 64 KiB 加文件大小的 SHA-256，小于 128 KiB 的文件取全文），用于扫描移动识别和移除前的辅助核验，不能替代完整内容校验。导入判重使用完整 `sha256`；升级不读原件，旧资产在下次扫描遇到未变化的文件时补算。此前 v8 新增 `volume_identities`（卷身份，存储卡与外接库盘共用）、`cards`、`import_presets`、`import_batches`；此前 v7：v7 新增 `locations` 表（只存非秘密字段，id 与原存储源一致，凭据作用域不变）、`libraries.location_id` 与位置相对的 `assets.key`；直接选目录的本地库自动获得隐式位置，迁移只读 SQLite 内已有字段，旧 `root`/`storage_id` 列继续使用。此前 v5 增加独立拍摄时间索引及检查状态，v6 增加选图旗标 `flag`（none/pick/reject）及为导入批次与内容指纹预留的 `import_batch_id`、`sha256` 列；升级只从已有有效元数据迁移，不隐式访问远端。
 
 文件创建、修改和 EXIF 拍摄时间分别保存。拍摄时间来自 DateTimeOriginal，按相机记录的日期、时间和子秒排序；保留已有时区但不推断缺失时区，不用文件或缓存时间补值。未知值在两个排序方向下均置后。
 
@@ -54,7 +57,7 @@ schema 创建和迁移在同一个 IMMEDIATE 事务内检查版本，防止并�
 
 预览分为五档：网格 `t256`/`t512`/`t1024`，查看器默认 `p2560`（最长边 2560px），查焦放大超过 `p2560` 时后台按需请求 `full`（最长边 9600px，不闪烁替换）。读取 RAW 时各档默认优先使用相机内嵌全尺寸 JPEG 以获得即时响应与相机直出影调；若内嵌预览远小于传感器分辨率则自动回退传感器显影，用户也可在查看器中按 `R` 手动切换 `prefer_raw` 传感器显影。
 
-像素与元数据分路：`asset.preview` 经 IPC 只返回尺寸、来源、坐标映射和资产元数据；JPEG 字节由 `neb-app` 的 `neb` 自定义协议从 `Service::preview_image` 直接返回（路径支持可选 `/raw` 段区分传感器显影），以 ETag/304 复验，不再经 JSON 传 base64。CLI `neb preview` 走同一路径。
+像素与元数据分路：`asset.preview` 经 IPC 只返回尺寸、来源、坐标映射和资产元数据；JPEG 字节由 `neb-app` 的 `neb` 自定义协议从 `Service::preview_image` 直接返回（路径支持可选 `/raw` 段区分传感器显影），以 ETag/304 复验，不再经 JSON 传 base64。CLI `lumen-cli preview` 使用同一服务。恢复远端图库工作区时，网格与检查器只走缓存读取路径 `/cached`，未命中时报告 `E_CACHE_MISS`，不自动回退到网络。预览网络授权与图库、存储源版本和对象前缀关联。
 
 持久预览缓存键为 `preview-v3:`（资产、文件版本、尺寸、裁剪配方、档位与可选 `:raw` 模式）。v3 起预览与导出的 JPEG 内嵌源文件的 ICC 色彩配置（含栅格图、macOS `ImageIO` 解码的 `HEIC/HEIF/AVIF` Display P3，以及相机内嵌 JPEG 自带 ICC；若源文件/相机内嵌预览未带 ICC 但 EXIF 标注 `ColorSpace=2` / `InteropIndex=R03` 则合成标准 `Adobe RGB (1998)` ICC v2.1），由 WebView 做色彩管理，广色域照片不再偏色发灰；RAW 传感器显影仍按 sRGB 输出。旧 `preview-v1:`、`preview-v2:` 条目不转换，由常规回收淘汰。磁盘条目为二进制信封：`NPV2`、小端 `u32` 元数据长度、UTF-8 元数据 JSON、JPEG 字节；格式不符即报 `E_CACHE: Invalid preview cache`。Service 内另有本地/远端共享的内存 LRU，最多 256 项、128 MiB JPEG 字节，命中直接共享 `Arc<PreviewImage>`，不复制字节。
 
@@ -68,7 +71,9 @@ schema 创建和迁移在同一个 IMMEDIATE 事务内检查版本，防止并�
 
 凭据默认保存在 Windows Credential Manager、macOS Keychain 或 Linux Secret Service，按配置和来源位置隔离，也支持显式会话凭据。启动时不连接远端，首次操作按需恢复凭据；凭据库不可用时明确报错，不降级为明文保存。配置、SQLite、日志及 UI 响应不包含秘密。
 
-本地扫描结束时，本次未找到的旧资产标为 missing。若某个 missing 资产与本次扫描新索引的唯一一个文件大小和 `quick_hash` 都相同，视为移动或改名：保留原资产 id、评级、旗标、裁剪与导入批次，改指新路径，并删除新建的那条记录，同一事务完成。出现多个相同副本时无法判断，保持原状不合并；内容已变的文件按新照片处理。远端库不做此判断。
+远端配置保存在图库数据目录的 `storage.json`。每次修改都会生成位置版本。桌面端与 CLI 通过同目录的 `storage.lock` 协调重读、变更和发布，更新前核对调用方所见的版本。账号变更检测值只保留在配置文件，不返回给界面。绑定到旧连接版本的导入、写入验证和远端 XMP 不会随账户修改自动改投其他位置。
+
+本地目录完整扫描结束后，本次未找到的旧资产才可标为 missing。若某个 missing 资产与本次扫描新索引的唯一一个文件大小和 `quick_hash` 都相同，视为移动或改名：保留原资产 id、评级、旗标、裁剪与导入批次，改指新路径，并删除新建的那条记录，同一事务完成。出现多个相同副本时无法判断，保持原状不合并；内容已变的文件按新照片处理。远端库不做此判断。
 
 远端扫描只枚举并索引属性，不下载图片正文。列举受条目、目录和页数上限约束，不完整结果不标记资产丢失。当前同路径同大小的远端内容替换需显式重新读取原图。
 
@@ -84,7 +89,7 @@ schema 创建和迁移在同一个 IMMEDIATE 事务内检查版本，防止并�
 
 ## 窗口与并发
 
-管理界面分为图片库、存储源、存储卡和设置。独立查看窗口与管理窗口共享 Service，窗口上下文不放入 URL。单文件入口只索引指定文件，隐藏库不出现在管理列表；单实例适配接收后续文件请求。
+管理界面分为图片库、导入、位置和设置。按首次访问加载工作区，切换页面保留导入计划和进度。独立查看窗口与管理窗口共享 Service，窗口上下文不放入 URL。单文件入口只索引指定文件，隐藏库不出现在管理列表；单实例适配接收后续文件请求。
 
 Tauri 使用受控 CSP 和最小窗口权限。长任务在后台执行，前端按本地/远端、当前图/缩略图拆分调度，取消尚未发出的离屏请求。已开始的网络读取不即时中断。
 
@@ -92,10 +97,12 @@ Tauri 使用受控 CSP 和最小窗口权限。长任务在后台执行，前端
 
 跨窗口事件按资产协调：评级或元数据更新不使无关预览失效，裁剪和原图刷新只更新对应资源；需要重算筛选或排序时保留已加载窗口、选择及滚动位置。
 
+同一窗口的网格与内嵌查看器共用撤销历史，独立窗口各自维护历史并按事件同步已提交的标记。批量打标按每份文件的已提交差异撤回。移到废纸篓时先保留撤销位置，再根据实际成功的操作标识恢复。完成选片时逐组核对所确认的文件清单，并在移动每个文件前复查组内旗标。详见[图库复核](CATALOG-REVIEW.md)。
+
 ## 导入安全
 
 导入按发现、计划、复制、校验和发布执行。计划冻结来源、目标、相对路径、大小和组织策略，执行时检查源是否变化。目标先写临时文件并同步，读回计算 SHA-256 后无覆盖发布。
 
 内容冲突可跳过或按规则另存，不能覆盖不同内容。重试以实际目标内容为依据，不仅信任旧日志。RAW/JPEG/XMP 伴随组预检和失败停止不等于组级事务，成功成员保留。源文件始终不删除或修改。
 
-来源可为任意挂载目录；目标当前限于具备安全硬链接发布能力的本地图库。完整行为和限制见[交互说明](INTERACTION.md)、[API](API.md)及[测试策略](TESTING.md)。
+来源为挂载目录。本地优先使用硬链接发布，文件系统不支持硬链接时尝试系统的无覆盖原子改名。无法保证不覆盖时停止。WebDAV 和 S3 需要在当前连接版本和目标前缀验证写入能力。副盘为独立的本地目录，按文件校验并记录失败。详见[导入复核](IMPORT-REVIEW.md)。完整行为和限制见[交互说明](INTERACTION.md)、[API](API.md)及[测试策略](TESTING.md)。

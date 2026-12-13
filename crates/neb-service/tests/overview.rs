@@ -180,6 +180,37 @@ fn folders_counts_filters_and_stats_match_the_grid() {
     assert_eq!(scoped["photos"], 1);
     assert_eq!(scoped["days"].as_array().unwrap().len(), 0);
     assert_eq!(scoped["undated"], 1);
+
+    // The workflow's folder includes descendants. Verify that a paired RAW
+    // without EXIF cannot hide the JPEG's focal length or widen a bar click.
+    let work = svc
+        .execute(
+            "workflow.create",
+            json!({"name":"相册","library_id":id,"folder":"Kyoto","stages":["选片"]}),
+        )
+        .unwrap();
+    let scope = json!({"library_id":id, "workflow_id":work["id"], "folder":"Kyoto"});
+    let stats = svc.execute("asset.stats", scope.clone()).unwrap();
+    assert_eq!(stats["photos"], 2);
+    let mut found = Vec::new();
+    for bin in stats["focal"].as_array().unwrap() {
+        if bin["count"] == 0 {
+            continue;
+        }
+        let mut query = scope.clone();
+        query["focal_min"] = bin["min"].clone();
+        query["focal_max"] = bin["max"].clone();
+        let list = svc.execute("asset.list", query).unwrap();
+        assert_eq!(list["total"], bin["count"]);
+        found.push((bin["label"].as_str().unwrap(), names(&list)));
+    }
+    assert_eq!(
+        found,
+        [
+            ("24–35", vec!["A.jpg".to_owned()]),
+            ("51–85", vec!["B.jpg".to_owned()])
+        ]
+    );
 }
 
 #[test]

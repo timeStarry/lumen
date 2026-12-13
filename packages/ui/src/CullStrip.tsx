@@ -1,5 +1,5 @@
 import { For, Show, createEffect, on } from 'solid-js';
-import { Thumbnail } from './PhotoView';
+import { Thumbnail } from './Thumbnail';
 import type { Asset } from './model';
 
 /** The queue as a strip: a green or red line marks the flag, photos already seen are brighter. */

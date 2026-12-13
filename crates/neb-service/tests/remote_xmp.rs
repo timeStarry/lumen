@@ -8,8 +8,8 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -21,6 +21,51 @@ struct MockServer {
     endpoint: String,
     store: Store,
     read_only: Arc<AtomicBool>,
+    listings: Arc<Listings>,
+}
+
+struct Pause {
+    method: &'static str,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+#[derive(Default)]
+struct Listings {
+    count: AtomicUsize,
+    denied: AtomicBool,
+    repeated_cursor: AtomicBool,
+    requests: AtomicUsize,
+    pause: Mutex<Option<Pause>>,
+}
+
+impl Listings {
+    fn pause_once(&self, method: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, waiting) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        *self.pause.lock().unwrap() = Some(Pause {
+            method,
+            entered,
+            release,
+        });
+        (waiting, resume)
+    }
+
+    fn before_request(&self, method: &str) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let paused = {
+            let mut guard = self.pause.lock().unwrap();
+            if guard.as_ref().is_some_and(|pause| pause.method == method) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = paused {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv_timeout(Duration::from_secs(20));
+        }
+    }
 }
 
 fn hex_sha(bytes: &[u8]) -> String {
@@ -34,17 +79,21 @@ fn serve(kind: &'static str) -> MockServer {
     let read_only = Arc::new(AtomicBool::new(false));
     let shared_store = store.clone();
     let shared_ro = read_only.clone();
+    let listings = Arc::new(Listings::default());
+    let shared_listings = listings.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let store = shared_store.clone();
             let ro = shared_ro.clone();
-            thread::spawn(move || handle(stream, &store, &ro, kind));
+            let listings = shared_listings.clone();
+            thread::spawn(move || handle(stream, &store, &ro, kind, &listings));
         }
     });
     MockServer {
         endpoint: format!("http://127.0.0.1:{port}"),
         store,
         read_only,
+        listings,
     }
 }
 
@@ -55,7 +104,13 @@ fn xml_escape(input: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn handle(mut stream: TcpStream, store: &Store, read_only: &AtomicBool, kind: &str) {
+fn handle(
+    mut stream: TcpStream,
+    store: &Store,
+    read_only: &AtomicBool,
+    kind: &str,
+    listings: &Listings,
+) {
     let mut data = Vec::new();
     let mut buffer = [0u8; 8192];
     let header_end = loop {
@@ -94,11 +149,17 @@ fn handle(mut stream: TcpStream, store: &Store, read_only: &AtomicBool, kind: &s
         body.extend_from_slice(&buffer[..count]);
     }
 
+    listings.before_request(&method);
     let files = store.lock().unwrap();
     let mut etag_out: Option<String> = None;
     let mut content_type = "application/octet-stream";
 
+    let listing = method == "PROPFIND" || (kind == "s3" && query.contains("list-type=2"));
+    if listing {
+        listings.count.fetch_add(1, Ordering::SeqCst);
+    }
     let (status, reply): (&str, Vec<u8>) = match method.as_str() {
+        _ if listing && listings.denied.load(Ordering::SeqCst) => ("403 Forbidden", vec![]),
         "PROPFIND" => {
             content_type = "application/xml";
             let prefix = path.trim_end_matches('/');
@@ -150,9 +211,12 @@ fn handle(mut stream: TcpStream, store: &Store, read_only: &AtomicBool, kind: &s
                     xml_escape(obj_key)
                 ));
             }
-            let xml = format!(
-                "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
-            );
+            let pagination = if listings.repeated_cursor.load(Ordering::SeqCst) {
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>again</NextContinuationToken>"
+            } else {
+                "<IsTruncated>false</IsTruncated>"
+            };
+            let xml = format!("<ListBucketResult>{pagination}{contents}</ListBucketResult>");
             ("200 OK", xml.into_bytes())
         }
         "HEAD" => (
@@ -232,6 +296,336 @@ fn handle(mut stream: TcpStream, store: &Store, read_only: &AtomicBool, kind: &s
         reply.len()
     );
     let _ = stream.write_all(&reply);
+}
+
+fn register_photo(svc: &Service, server: &MockServer, name: &str) -> (serde_json::Value, String) {
+    server
+        .store
+        .lock()
+        .unwrap()
+        .insert("/album/shot.NEF".into(), b"photo".to_vec());
+    let source = svc
+        .execute(
+            "storage.add",
+            json!({
+                "kind":"webdav", "name":name, "endpoint":server.endpoint,
+                "username":"first", "password":"initial", "remember_credentials":false
+            }),
+        )
+        .unwrap();
+    let library = svc
+        .execute(
+            "library.add",
+            json!({
+                "name":name, "storage_id":source["id"], "prefix":"album"
+            }),
+        )
+        .unwrap();
+    let params = json!({"library_id":library["id"]});
+    let scan = svc.execute("library.scan", params.clone()).unwrap();
+    assert_eq!(scan["indexed"], 1, "{scan}");
+    let assets = svc.execute("asset.list", params).unwrap();
+    let id = assets["items"][0]["id"].as_str().unwrap().to_owned();
+    (source, id)
+}
+
+fn reconnect_request(source: &serde_json::Value, user: &str) -> serde_json::Value {
+    json!({
+        "kind":"webdav", "name":source["name"], "endpoint":source["endpoint"],
+        "expected_id":source["id"], "expected_revision":source["revision"],
+        "username":user, "password":"replacement", "remember_credentials":false
+    })
+}
+
+// An independent registry models a settings writer without a catalog lease
+// (including older clients). Only ephemeral loopback credentials are used.
+fn reconnect_elsewhere(
+    data: &std::path::Path,
+    source: &serde_json::Value,
+    user: &str,
+) -> serde_json::Value {
+    let mut other = neb_storage::StorageRegistry::open(data.join("storage")).unwrap();
+    let changed = other
+        .add(serde_json::from_value(reconnect_request(source, user)).unwrap())
+        .unwrap();
+    let changed = serde_json::to_value(changed).unwrap();
+    assert_eq!(source["id"], changed["id"]);
+    assert_ne!(source["revision"], changed["revision"]);
+    changed
+}
+
+#[test]
+fn auto_queue_does_not_retarget_after_reconnect() {
+    let data = tempfile::tempdir().unwrap();
+    let svc = Service::open(data.path()).unwrap();
+    let busy = serve("webdav");
+    let target = serve("webdav");
+    let (busy_source, first) = register_photo(&svc, &busy, "Busy");
+    let (source, id) = register_photo(&svc, &target, "Target");
+    svc.execute(
+        "xmp.policy.set",
+        json!({"auto_write":true, "remote_auto_write":true}),
+    )
+    .unwrap();
+
+    // Occupy the single worker on a different connection, so it cannot have
+    // opened a writer for the target by the time that account changes.
+    let (waiting, resume) = busy.listings.pause_once("PROPFIND");
+    svc.execute("asset.rate", json!({"id":first,"rating":5}))
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before = target.listings.requests.load(Ordering::SeqCst);
+    svc.execute("asset.rate", json!({"id":id,"rating":4}))
+        .unwrap();
+    let changed = reconnect_elsewhere(data.path(), &source, "second");
+    svc.execute("storage.list", json!({})).unwrap();
+    svc.execute("storage.add", reconnect_request(&changed, "second"))
+        .unwrap();
+    // The already-open writer on the first connection must also stop:
+    // no PUT may follow that in-flight listing after a password rotation.
+    let listed = busy.listings.requests.load(Ordering::SeqCst);
+    svc.execute("storage.add", reconnect_request(&busy_source, "first"))
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(svc.flush_remote_xmp(Duration::from_secs(10)));
+    assert_eq!(listed, busy.listings.requests.load(Ordering::SeqCst));
+    assert!(!busy.store.lock().unwrap().contains_key("/album/shot.xmp"));
+
+    assert_eq!(before, target.listings.requests.load(Ordering::SeqCst));
+    assert!(!target.store.lock().unwrap().contains_key("/album/shot.xmp"));
+    assert_eq!(
+        svc.execute("asset.get", json!({"id":id})).unwrap()["rating"],
+        4
+    );
+    // A new edit after reconnect can sync normally.
+    svc.execute("asset.rate", json!({"id":id,"rating":3}))
+        .unwrap();
+    assert!(svc.flush_remote_xmp(Duration::from_secs(10)));
+    let store = target.store.lock().unwrap();
+    assert_eq!(
+        xmp::parse_xmp_bytes(&store["/album/shot.xmp"])
+            .unwrap()
+            .rating,
+        Some(3)
+    );
+    assert_eq!(&store["/album/shot.NEF"], b"photo");
+}
+
+#[test]
+fn manual_xmp_rejects_stale_storage_snapshots() {
+    for command in ["asset.xmp.read", "asset.xmp.write"] {
+        for during_get in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            let svc = Service::open(data.path()).unwrap();
+            let server = serve("webdav");
+            let (source, id) = register_photo(&svc, &server, "Target");
+            let sidecar = xmp::prepare_sidecar_bytes(None, 2, "none", None, None, None)
+                .unwrap()
+                .unwrap();
+            server
+                .store
+                .lock()
+                .unwrap()
+                .insert("/album/shot.xmp".into(), sidecar.clone());
+            svc.execute("asset.rate", json!({"id":id, "rating":5}))
+                .unwrap();
+            let before = server.listings.requests.load(Ordering::SeqCst);
+            let sync = || svc.execute(command, json!({"ids":[id]})).unwrap();
+            let result = if during_get {
+                // Rotating the password must not wait on the GET. Its response
+                // belongs to the old revision and cannot authorize a PUT or a
+                // local metadata commit against the replacement connection.
+                let (waiting, resume) = server.listings.pause_once("GET");
+                thread::scope(|scope| {
+                    let handle = scope.spawn(sync);
+                    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+                    reconnect_elsewhere(data.path(), &source, "first");
+                    resume.send(()).unwrap();
+                    handle.join().unwrap()
+                })
+            } else {
+                reconnect_elsewhere(data.path(), &source, "first");
+                let result = sync();
+                assert_eq!(before, server.listings.requests.load(Ordering::SeqCst));
+                result
+            };
+            assert_eq!(result["errors"].as_array().unwrap().len(), 1, "{result}");
+            assert!(
+                result["errors"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("E_CONFLICT"),
+                "{result}"
+            );
+            assert_eq!(
+                svc.execute("asset.get", json!({"id":id})).unwrap()["rating"],
+                5
+            );
+            assert_eq!(server.store.lock().unwrap()["/album/shot.xmp"], sidecar);
+        }
+    }
+}
+
+#[test]
+fn remote_sidecars_respect_case_ambiguity_and_listing_permissions() {
+    for kind in ["webdav", "s3"] {
+        let server = serve(kind);
+        let root = if kind == "s3" {
+            "/bucket/case"
+        } else {
+            "/case"
+        };
+        let key = |name: &str| format!("{root}/{name}");
+        let sidecar = |rating| {
+            xmp::prepare_sidecar_bytes(None, rating, "none", None, None, None)
+                .unwrap()
+                .unwrap()
+        };
+        let other = sidecar(2);
+        let ambiguous = [sidecar(5), sidecar(4)];
+        {
+            let mut store = server.store.lock().unwrap();
+            for name in ["A.NEF", "a.NEF", "B.NEF", "C.NEF"] {
+                store.insert(key(name), name.as_bytes().to_vec());
+            }
+            store.insert(key("a.XmP"), other.clone());
+            store.insert(key("B.xmp"), ambiguous[0].clone());
+            store.insert(key("B.XMP"), ambiguous[1].clone());
+        }
+        let data = tempfile::tempdir().unwrap();
+        let svc = Service::open(data.path()).unwrap();
+        let source = svc
+            .execute(
+                "storage.add",
+                json!({
+                    "name":"Test", "kind":kind, "endpoint":server.endpoint,
+                    "bucket":if kind == "s3" {Some("bucket")} else {None},
+                    "access_key":"ak", "secret_key":"sk","username":"u","password":"p",
+                    "remember_credentials":false
+                }),
+            )
+            .unwrap();
+        let library = svc
+            .execute(
+                "library.add",
+                json!({
+                    "name":"Case", "storage_id":source["id"], "prefix":"case", "pair_raw_jpeg":true
+                }),
+            )
+            .unwrap();
+        let params = json!({"library_id":library["id"]});
+        let scan = svc.execute("library.scan", params.clone()).unwrap();
+        assert_eq!(scan["indexed"], 4, "{scan}");
+        assert_eq!(scan["errors"].as_array().unwrap().len(), 1, "{scan}");
+        assert_eq!(scan["errors"][0]["path"], "case/B.NEF");
+        let list = svc.execute("asset.list", params).unwrap();
+        let id = |name: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|asset| asset["filename"] == name)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (upper, lower, conflict, third) = (id("A.NEF"), id("a.NEF"), id("B.NEF"), id("C.NEF"));
+        let rating =
+            |asset: &str| svc.execute("asset.get", json!({"id":asset})).unwrap()["rating"].clone();
+        assert_eq!(rating(&upper), 0);
+        assert_eq!(rating(&lower), 2);
+        assert_eq!(rating(&conflict), 0);
+
+        svc.execute("asset.mark_batch", json!({"ids":[upper,third],"rating":5}))
+            .unwrap();
+        let before = server.listings.count.load(Ordering::SeqCst);
+        let write = svc
+            .execute("asset.xmp.write", json!({"ids":[upper,third]}))
+            .unwrap();
+        assert_eq!(write["written"], 2, "{write}");
+        assert_eq!(server.listings.count.load(Ordering::SeqCst), before + 1);
+        {
+            let mut store = server.store.lock().unwrap();
+            assert_eq!(store[&key("a.XmP")], other);
+            assert_eq!(
+                xmp::parse_xmp_bytes(&store[&key("A.xmp")]).unwrap().rating,
+                Some(5)
+            );
+            store.insert(key("A.xmp"), sidecar(1));
+            store.insert(key("a.XmP"), sidecar(4));
+        }
+        let read = svc
+            .execute("asset.xmp.read", json!({"ids":[upper,lower]}))
+            .unwrap();
+        assert_eq!(read["updated"], 2, "{read}");
+        assert_eq!(rating(&upper), 1);
+        assert_eq!(rating(&lower), 4);
+        for command in ["asset.xmp.read", "asset.xmp.write"] {
+            let result = svc.execute(command, json!({"ids":[conflict]})).unwrap();
+            assert!(
+                result["errors"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("E_CONFLICT"),
+                "{result}"
+            );
+        }
+        svc.execute(
+            "xmp.policy.set",
+            json!({"auto_write":true,"remote_auto_write":true}),
+        )
+        .unwrap();
+        svc.execute(
+            "asset.mark_batch",
+            json!({"ids":[upper,lower,conflict],"rating":3}),
+        )
+        .unwrap();
+        assert!(svc.flush_remote_xmp(Duration::from_secs(10)));
+        {
+            let store = server.store.lock().unwrap();
+            for name in ["A.xmp", "a.XmP"] {
+                assert_eq!(
+                    xmp::parse_xmp_bytes(&store[&key(name)]).unwrap().rating,
+                    Some(3)
+                );
+            }
+            assert!(!store.contains_key(&key("a.xmp")));
+            assert_eq!(store[&key("B.xmp")], ambiguous[0]);
+            assert_eq!(store[&key("B.XMP")], ambiguous[1]);
+        }
+
+        svc.execute("xmp.policy.set", json!({"auto_write":false}))
+            .unwrap();
+        svc.execute("asset.rate", json!({"id":upper,"rating":5}))
+            .unwrap();
+        let before = server.store.lock().unwrap().clone();
+        server.listings.denied.store(true, Ordering::SeqCst);
+        for command in ["asset.xmp.read", "asset.xmp.write"] {
+            let result = svc.execute(command, json!({"ids":[upper]})).unwrap();
+            assert!(
+                result["errors"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("E_REMOTE"),
+                "{result}"
+            );
+        }
+        if kind == "s3" {
+            server.listings.denied.store(false, Ordering::SeqCst);
+            server
+                .listings
+                .repeated_cursor
+                .store(true, Ordering::SeqCst);
+            let write = svc
+                .execute("asset.xmp.write", json!({"ids":[upper]}))
+                .unwrap();
+            assert_eq!(write["written"], 0, "{write}");
+            assert_eq!(write["errors"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(rating(&upper), 5);
+        assert_eq!(*server.store.lock().unwrap(), before);
+    }
 }
 
 #[test]
@@ -316,6 +710,32 @@ fn remote_webdav_and_s3_libraries_sync_xmp_on_scan_auto_write_and_manual_command
         assert_eq!(a100["rating"], 3);
         assert_eq!(a100["color_label"], "red");
 
+        // A new catalog is local-only until the user explicitly opts in.
+        let policy = || svc.execute("xmp.policy.get", json!({})).unwrap();
+        assert_eq!(
+            policy(),
+            json!({"auto_write":true,"remote_auto_write":false})
+        );
+        svc.execute("asset.rate", json!({"id":id_200, "rating":1}))
+            .unwrap();
+        assert!(svc.flush_remote_xmp(Duration::from_secs(5)));
+        assert!(!server
+            .store
+            .lock()
+            .unwrap()
+            .contains_key(&key_plain_sidecar));
+        for enabled in [false, true] {
+            svc.execute("xmp.policy.set", json!({"auto_write":enabled}))
+                .unwrap();
+            assert_eq!(policy()["remote_auto_write"], false);
+        }
+        svc.execute(
+            "xmp.policy.set",
+            json!({"auto_write":true, "remote_auto_write":true}),
+        )
+        .unwrap();
+        assert_eq!(policy()["remote_auto_write"], true);
+
         // 2. Automatic `.xmp` sync on rating, flag, crop, keywords, and batch mark.
         svc.execute("asset.rate", json!({"id": id_100, "rating": 5}))
             .unwrap();
@@ -365,6 +785,32 @@ fn remote_webdav_and_s3_libraries_sync_xmp_on_scan_auto_write_and_manual_command
             assert_eq!(parsed_200.rating, Some(4));
             assert_eq!(parsed_200.flag.as_deref(), Some("reject"));
             assert_eq!(parsed_200.color_label.as_deref(), Some("blue"));
+        }
+
+        // Restore queues the exact remote members too. Both operations must
+        // flush before inspecting the test server's sidecar.
+        let changes = svc
+            .execute(
+                "asset.mark_batch",
+                json!({"ids":[id_200],"rating_delta":1,"return_changes":true}),
+            )
+            .unwrap();
+        for expected in [5, 4] {
+            if expected == 4 {
+                svc.execute(
+                    "asset.mark_batch",
+                    json!({"ids":[id_200],"restore":changes["changes"]}),
+                )
+                .unwrap();
+            }
+            assert!(svc.flush_remote_xmp(Duration::from_secs(10)));
+            let store = server.store.lock().unwrap();
+            let parsed =
+                xmp::parse_xmp_str(std::str::from_utf8(&store[&key_plain_sidecar]).unwrap())
+                    .unwrap();
+            assert_eq!(parsed.rating, Some(expected));
+            assert_eq!(parsed.flag.as_deref(), Some("reject"));
+            assert_eq!(&store[&key_plain], b"raw-200");
         }
 
         // 3. Auto-write OFF + manual `asset.xmp.read` & `asset.xmp.write` on remote library.
@@ -438,7 +884,7 @@ fn remote_webdav_and_s3_libraries_sync_xmp_on_scan_auto_write_and_manual_command
         let pair_jpg = format!("{prefix_root}/paired/DSC_0888.JPG");
         let pair_xmp = format!("{prefix_root}/paired/DSC_0888.xmp");
         let mixed_nef = format!("{prefix_root}/paired/DSC_0900.NEF");
-        let mixed_xmp = format!("{prefix_root}/paired/dsc_0900.Xmp");
+        let mixed_xmp = format!("{prefix_root}/paired/DSC_0900.Xmp");
         {
             let mut store = server.store.lock().unwrap();
             store.insert(pair_nef.clone(), b"pair-raw".to_vec());
@@ -499,7 +945,7 @@ fn remote_webdav_and_s3_libraries_sync_xmp_on_scan_auto_write_and_manual_command
                 xmp::parse_xmp_str(std::str::from_utf8(&store[&pair_xmp]).unwrap()).unwrap();
             assert_eq!(parsed_pair.rating, Some(5));
             assert!(parsed_pair.crop.flatten().is_some());
-            // Mixed-case `dsc_0900.Xmp` must be updated in place rather than duplicated as `DSC_0900.xmp`.
+            // A mixed-case suffix with the exact stem must be updated in place.
             assert!(store.contains_key(&mixed_xmp));
             assert!(!store.contains_key(&format!("{prefix_root}/paired/DSC_0900.xmp")));
         }

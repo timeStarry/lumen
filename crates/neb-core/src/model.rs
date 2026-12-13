@@ -154,6 +154,8 @@ pub struct Collection {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_error: Option<String>,
     pub item_count: usize,
     pub created_at: String,
 }

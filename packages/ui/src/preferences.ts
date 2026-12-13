@@ -275,11 +275,13 @@ export function isLibrarySyncPolicy(value: unknown): value is LibrarySyncPolicy 
 export function readLibrarySyncPolicy(
   libraryId: string,
   storage?: Pick<Storage, 'getItem'> | null,
+  remote = false,
 ): LibrarySyncPolicy {
-  if (!libraryId) return 'auto';
+  const fallback = remote ? 'manual' : 'auto';
+  if (!libraryId) return fallback;
   const all = readJsonRecord<string>(LIBRARY_SYNC_POLICY_KEY, storage);
   const raw = all[libraryId];
-  return isLibrarySyncPolicy(raw) ? raw : 'auto';
+  return isLibrarySyncPolicy(raw) ? raw : fallback;
 }
 
 export function writeLibrarySyncPolicy(

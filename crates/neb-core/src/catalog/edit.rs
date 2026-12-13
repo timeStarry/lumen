@@ -9,19 +9,6 @@ use crate::{Crop, EditBatchSummary, EditPreset, EditRecipe, EditSnapshot};
 
 use super::{id, parse, Core};
 
-const VALID_SECTIONS: &[&str] = &[
-    "all",
-    "geometry",
-    "optics",
-    "wb",
-    "tone",
-    "curve",
-    "color",
-    "hsl",
-    "masks",
-    "detail",
-    "super_res",
-];
 const DEFAULT_PRESET_SECTIONS: &[&str] = &["wb", "tone", "curve", "color", "hsl", "detail"];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,7 +31,7 @@ fn validate_source(source: &str) -> Result<()> {
 fn validate_sections(sections: &[String]) -> Result<()> {
     for section in sections {
         ensure!(
-            VALID_SECTIONS.contains(&section.as_str()),
+            section == "all" || crate::edit::EDIT_SECTIONS.contains(&section.as_str()),
             "E_INVALID: Unknown edit section {section}"
         );
     }
@@ -100,37 +87,40 @@ fn serialize_synced_edit(recipe: Option<EditRecipe>) -> Result<(Option<String>, 
     }
 }
 
+/// A paired RAW becoming edited (or unedited) changes the representative even
+/// when no file or mark changed. All writers, including XMP, must invalidate
+/// the same structural revision in the transaction that writes the recipe.
+pub(super) fn invalidate_pair_edit_change(
+    tx: &Transaction<'_>,
+    asset_id: &str,
+    will_have_edits: bool,
+) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE catalog_revision SET structural_value=structural_value+1
+         WHERE id=1 AND EXISTS(
+            SELECT 1 FROM assets a JOIN libraries l ON l.id=a.library_id
+            WHERE a.id=?1 AND l.pair_raw_jpeg=1
+            AND (a.kind='raw' OR lower(a.extension) IN ('jpg','jpeg'))
+            AND (a.edit_json IS NOT NULL OR a.crop_json IS NOT NULL) <> ?2
+         )",
+    )?
+    .execute(params![asset_id, will_have_edits])?;
+    Ok(())
+}
+
 fn persist_asset_edit_tx(
     tx: &Transaction<'_>,
     asset_id: &str,
     edit_json: Option<&str>,
     crop_json: Option<&str>,
 ) -> Result<()> {
-    let prev: Option<(bool, bool)> = tx
-        .query_row(
-            "SELECT (a.edit_json IS NOT NULL OR a.crop_json IS NOT NULL), \
-                    (COALESCE(l.pair_raw_jpeg, 0) = 1 AND (a.kind = 'raw' OR lower(a.extension) IN ('jpg', 'jpeg'))) \
-             FROM assets a LEFT JOIN libraries l ON l.id = a.library_id \
-             WHERE a.id=?1",
-            [asset_id],
-            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)),
-        )
-        .optional()?;
-    let Some((was_edited, is_pair_member)) = prev else {
-        bail!("E_NOT_FOUND: Asset does not exist");
-    };
-    let changed = tx.execute(
-        "UPDATE assets SET edit_json=?1, crop_json=?2 WHERE id=?3",
-        params![edit_json, crop_json, asset_id],
-    )?;
+    invalidate_pair_edit_change(tx, asset_id, edit_json.is_some() || crop_json.is_some())?;
+    let changed = tx
+        .prepare_cached(
+            "UPDATE assets SET edit_json=?1, crop_json=?2 WHERE id=?3 AND trashed_at IS NULL",
+        )?
+        .execute(params![edit_json, crop_json, asset_id])?;
     ensure!(changed == 1, "E_NOT_FOUND: Asset does not exist");
-    let now_edited = edit_json.is_some() || crop_json.is_some();
-    if is_pair_member && was_edited != now_edited {
-        tx.execute(
-            "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
-            [],
-        )?;
-    }
     Ok(())
 }
 
@@ -330,7 +320,7 @@ impl Core {
             for (asset_id, next_recipe) in entries {
                 let row: Option<(Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT crop_json, edit_json FROM assets WHERE id=?1",
+                        "SELECT crop_json, edit_json FROM assets WHERE id=?1 AND trashed_at IS NULL",
                         [asset_id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
@@ -464,9 +454,7 @@ impl Core {
             if recipe_val.is_null() {
                 None
             } else {
-                let parsed: EditRecipe = serde_json::from_value(recipe_val.clone())
-                    .context("E_INVALID: Invalid EditRecipe payload")?;
-                parsed.into_non_identity()?
+                EditRecipe::from_input(recipe_val.clone())?.into_non_identity()?
             }
         } else {
             let patch = params.get("patch").expect("checked above");
@@ -572,10 +560,7 @@ impl Core {
             match (recipe, patch) {
                 (Some(v), _) if v.is_null() => Ok(ResolvedTargetSpec::Reset),
                 (Some(v), _) => {
-                    let mut r: EditRecipe = serde_json::from_value(v.clone())
-                        .context("E_INVALID: Invalid EditRecipe payload")?;
-                    r.canonicalize();
-                    r.validate()?;
+                    let r = EditRecipe::from_input(v.clone())?;
                     Ok(ResolvedTargetSpec::Recipe(Box::new(r)))
                 }
                 (None, Some(p)) => {
@@ -671,7 +656,7 @@ impl Core {
                 let asset_id = &entry.asset_id;
                 let row: Option<(String, Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT kind, crop_json, edit_json FROM assets WHERE id=?1",
+                        "SELECT kind, crop_json, edit_json FROM assets WHERE id=?1 AND trashed_at IS NULL",
                         [asset_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
@@ -779,22 +764,50 @@ impl Core {
             };
             ensure!(!undone, "E_CONFLICT: Edit batch has already been undone");
             let items: Vec<BatchEditItem> = serde_json::from_str(&items_json)?;
-            for item in &items {
-                if persist_asset_edit_tx(
+            // An older batch must never overwrite a later edit, including a crop
+            // made in a different window or process. Compare the exact columns
+            // this batch wrote (including NULLs), not unrelated marks or EXIF.
+            {
+                let mut check = tx.prepare(
+                    "SELECT edit_json IS ?2 AND crop_json IS ?3 FROM assets WHERE id=?1 AND trashed_at IS NULL",
+                )?;
+                for item in &items {
+                    let matches: bool = check
+                        .query_row(
+                            params![item.asset_id, item.after_edit_json, item.after_crop_json],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .with_context(|| {
+                            format!(
+                                "E_NOT_FOUND: 照片 {} 已不在图库中，整批编辑未撤销。",
+                                item.asset_id
+                            )
+                        })?;
+                    ensure!(
+                        matches,
+                        "E_CONFLICT: 照片 {} 在批量编辑后又被修改。请先撤销后续编辑，再重试整批撤销。",
+                        item.asset_id
+                    );
+                }
+            }
+            for item in items {
+                persist_asset_edit_tx(
                     &tx,
                     &item.asset_id,
                     item.before_edit_json.as_deref(),
                     item.before_crop_json.as_deref(),
-                )
-                .is_ok()
-                {
-                    restored_ids.push(item.asset_id.clone());
-                }
+                )?;
+                restored_ids.push(item.asset_id);
             }
-            tx.execute(
-                "UPDATE edit_batches SET undone=1 WHERE id=?1",
+            let changed = tx.execute(
+                "UPDATE edit_batches SET undone=1 WHERE id=?1 AND undone=0",
                 [&args.batch_id],
             )?;
+            ensure!(
+                changed == 1,
+                "E_CONFLICT: Edit batch history changed during undo"
+            );
             tx.commit()?;
         }
 
@@ -1020,11 +1033,11 @@ impl Core {
             name: String,
             #[serde(default)]
             category: Option<String>,
-            recipe: EditRecipe,
+            recipe: Value,
             #[serde(default)]
             sections: Vec<String>,
         }
-        let mut args: Args = parse(params)?;
+        let args: Args = parse(params)?;
         let name = args.name.trim().to_owned();
         ensure!(
             !name.is_empty() && name.chars().count() <= 120,
@@ -1050,9 +1063,7 @@ impl Core {
             validate_sections(&args.sections)?;
             args.sections
         };
-        args.recipe.canonicalize();
-        args.recipe.validate()?;
-        let extracted = args.recipe.extract_sections(&sections)?;
+        let extracted = EditRecipe::from_input(args.recipe)?.extract_sections(&sections)?;
         let now = Utc::now().to_rfc3339();
         let edit_json = serde_json::to_string(&extracted)?;
         let sections_json = serde_json::to_string(&sections)?;

@@ -25,14 +25,20 @@ export function chunkIds(ids: readonly string[], size = MARK_BATCH_CHUNK): strin
 export function createSelection(loadedIds: () => readonly string[]) {
   const [selectedId, setSelectedId] = createSignal<string>();
   const [picked, setPicked] = createSignal<ReadonlySet<string>>(new Set());
-  const [fullOrder, setFullOrder] = createSignal<readonly string[]>();
+  const [snapshot, setSnapshot] = createSignal<{
+    order: readonly string[];
+    companions: ReadonlyMap<string, string>;
+  }>();
+  const fullOrder = () => snapshot()?.order;
+  // A roving keyboard destination is not a request for the single-photo action bar.
+  const [showActions, setShowActions] = createSignal(false);
   let anchor: string | undefined;
 
   /** Ordered selected IDs across both loaded pages and full-filter `⌘A` snapshots. */
   const selectedIds = (): string[] => {
     const pickedSet = picked();
     const current = selectedId();
-    if (!pickedSet.size && !current) return [];
+    if (!pickedSet.size) return current ? [current] : [];
     const wanted = new Set(pickedSet);
     if (current) wanted.add(current);
 
@@ -48,7 +54,7 @@ export function createSelection(loadedIds: () => readonly string[]) {
       }
     }
     // Include any loaded IDs that arrived after `fullOrder` or vice versa.
-    for (const id of loaded) {
+    if (catalog) for (const id of loaded) {
       if (wanted.has(id) && !seen.has(id)) {
         seen.add(id);
         ordered.push(id);
@@ -67,15 +73,16 @@ export function createSelection(loadedIds: () => readonly string[]) {
 
   function clearPicked() {
     if (picked().size) setPicked(new Set<string>());
-    if (fullOrder()) setFullOrder(undefined);
+    if (snapshot()) setSnapshot(undefined);
     const current = selectedId();
-    const loaded = loadedIds();
-    if (current && loaded.length > 0 && !loaded.includes(current)) {
-      setSelectedId(loaded[0]);
+    if (current) {
+      const loaded = loadedIds();
+      if (loaded.length > 0 && !loaded.includes(current)) setSelectedId(loaded[0]);
     }
   }
 
   function reset(nextSelectedId?: string) {
+    setShowActions(false);
     clearPicked();
     anchor = nextSelectedId;
     setSelectedId(nextSelectedId);
@@ -90,8 +97,9 @@ export function createSelection(loadedIds: () => readonly string[]) {
   }
 
   function select(id: string, event?: SelectionModifier) {
-    const order = fullOrder() ?? loadedIds();
+    setShowActions(true);
     if (event?.shiftKey && (anchor ?? selectedId())) {
+      const order = fullOrder() ?? loadedIds();
       const fromId = anchor ?? selectedId()!;
       const from = order.indexOf(fromId);
       const to = order.indexOf(id);
@@ -116,7 +124,8 @@ export function createSelection(loadedIds: () => readonly string[]) {
       anchor = id;
       return;
     }
-    clearPicked();
+    if (picked().size) setPicked(new Set<string>());
+    if (snapshot()) setSnapshot(undefined);
     anchor = id;
     setSelectedId(id);
   }
@@ -125,9 +134,12 @@ export function createSelection(loadedIds: () => readonly string[]) {
    * Adopts a full-filter ID list (from `asset.ids`, or loaded IDs as fallback)
    * so `⌘A` selects every matching photo in the library rather than just page 1.
    */
-  function selectAll(allIds: readonly string[]) {
+  function selectAll(
+    allIds: readonly string[],
+    companions: ReadonlyMap<string, string> = new Map(),
+  ) {
     if (!allIds.length) return;
-    setFullOrder(allIds);
+    setSnapshot({ order: allIds, companions });
     setPicked(new Set(allIds));
     const current = selectedId();
     const keep = current && allIds.includes(current) ? current : allIds[0];
@@ -143,15 +155,25 @@ export function createSelection(loadedIds: () => readonly string[]) {
       const kept = new Set([...prev].filter((id) => validIds.has(id)));
       if (kept.size !== prev.size) setPicked(kept);
     }
-    if (!prev.size && fullOrder()) setFullOrder(undefined);
+    const current = selectedId();
+    const next = picked();
+    if (current && !validIds.has(current))
+      setSelectedId(next.values().next().value ?? loadedIds().find((id) => validIds.has(id)));
+    if (anchor && !validIds.has(anchor)) anchor = selectedId();
+    const all = snapshot();
+    if (all)
+      setSnapshot(next.size ? { ...all, order: all.order.filter((id) => validIds.has(id)) } : undefined);
   }
 
   return {
     selectedId,
     setSelectedId,
+    showActions,
+    dismissActions: () => setShowActions(false),
     picked,
     setPicked,
     hasFullOrder: () => !!fullOrder(),
+    fullCompanions: () => snapshot()?.companions,
     selectedIds,
     isSelected,
     clearPicked,

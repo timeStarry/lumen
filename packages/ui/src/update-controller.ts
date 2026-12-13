@@ -1,3 +1,11 @@
+import {
+  assertPrepared,
+  installationBlocker,
+  preparationTicket,
+  updateError,
+  type WorkspaceActivity,
+} from './update-safety';
+
 export type UnsupportedReason = 'portable' | 'development' | 'unsupported_platform' | 'browser';
 
 export type UpdateState =
@@ -11,6 +19,7 @@ export type UpdateState =
       notes: string;
       date?: string;
       error?: string;
+      restartOnly?: boolean;
       dismissed?: boolean;
     }
   | { kind: 'downloading'; version: string; received: number; total?: number }
@@ -28,12 +37,14 @@ export interface AvailableUpdate {
   date?: string;
   download(onEvent: (e: DownloadEvent) => void): Promise<void>;
   install(): Promise<void>;
+  close?(): Promise<void>;
 }
 
 export interface UpdateEffects {
   support(): Promise<{ supported: boolean; kind: string }>;
   check(): Promise<AvailableUpdate | null>;
   prepare(): Promise<unknown>;
+  resume(ticket: string): Promise<unknown>;
   relaunch(): Promise<void>;
   now(): number;
   setTimer(fn: () => void, ms: number): () => void;
@@ -57,9 +68,8 @@ function unsupportedReason(kind: string): UnsupportedReason {
     : 'unsupported_platform';
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return typeof error === 'string' ? error : String(error);
+function releaseUpdate(update: AvailableUpdate | null) {
+  void update?.close?.().catch(() => {});
 }
 
 function isBusy(state: UpdateState): boolean {
@@ -72,6 +82,15 @@ export function createUpdateController(effects: UpdateEffects) {
   let disposed = false;
   let lastCheckedAt: number | null = null;
   let pending: AvailableUpdate | null = null;
+  let downloaded = false;
+  let installed = false;
+  let activity: WorkspaceActivity | undefined;
+  function replaceUpdate(next: AvailableUpdate | null) {
+    if (pending !== next) releaseUpdate(pending);
+    pending = next;
+    downloaded = false;
+    installed = false;
+  }
   let cancelTimer: (() => void) | null = null;
   const listeners = new Set<(state: UpdateState) => void>();
 
@@ -96,13 +115,13 @@ export function createUpdateController(effects: UpdateEffects) {
   }
 
   async function runCheck() {
-    if (disposed || !supported || isBusy(current)) return;
+    if (disposed || !supported || isBusy(current) || installed) return;
     set({ kind: 'checking' });
     try {
       const update = await effects.check();
-      if (disposed) return;
+      if (disposed) return releaseUpdate(update);
       lastCheckedAt = effects.now();
-      pending = update;
+      replaceUpdate(update);
       if (update) {
         set({
           kind: 'available',
@@ -116,8 +135,8 @@ export function createUpdateController(effects: UpdateEffects) {
     } catch (error) {
       if (disposed) return;
       lastCheckedAt = effects.now();
-      pending = null;
-      set({ kind: 'failed', checkedAt: lastCheckedAt, message: errorMessage(error) });
+      replaceUpdate(null);
+      set({ kind: 'failed', checkedAt: lastCheckedAt, message: updateError(error) });
     }
   }
 
@@ -127,6 +146,12 @@ export function createUpdateController(effects: UpdateEffects) {
   }
 
   return {
+    watchActivity(value: WorkspaceActivity) {
+      activity = value;
+      return () => {
+        if (activity === value) activity = undefined;
+      };
+    },
     state(): UpdateState {
       return current;
     },
@@ -169,42 +194,70 @@ export function createUpdateController(effects: UpdateEffects) {
       const version = update.version;
       const notes = current.notes;
       const date = current.date;
-      let received = 0;
-      let total: number | undefined;
-      set({ kind: 'downloading', version, received, total });
+      const retry = (error: unknown) => {
+        if (!disposed)
+          set({
+            kind: 'available',
+            version,
+            notes,
+            date,
+            error: updateError(error),
+            ...(installed ? { restartOnly: true } : {}),
+          });
+      };
+      const reason = installationBlocker(activity);
+      if (reason) return retry(reason);
+      let ticket: string | undefined;
+      let failure: string | undefined;
+      let phase: 'download' | 'prepare' | 'install' = 'prepare';
       try {
-        await update.download((e) => {
-          if (disposed) return;
-          if (e.event === 'Started') total = e.data.contentLength;
-          else if (e.event === 'Progress') received += e.data.chunkLength;
+        if (!downloaded && !installed) {
+          phase = 'download';
+          let received = 0;
+          let total: number | undefined;
           set({ kind: 'downloading', version, received, total });
-        });
+          await update.download((e) => {
+            if (disposed || current.kind !== 'downloading') return;
+            if (e.event === 'Started') total = e.data.contentLength;
+            else if (e.event === 'Progress') received += e.data.chunkLength;
+            set({ kind: 'downloading', version, received, total });
+          });
+          downloaded = true;
+          phase = 'prepare';
+        }
+        if (disposed) return;
+        // Windows exits from inside install(). Recheck both the UI's batch
+        // scope and the service's pending writes after the download.
+        const blocked = installationBlocker(activity);
+        if (blocked) throw new Error(blocked);
+        set({ kind: 'installing', version });
+        const report = await effects.prepare();
+        ticket = preparationTicket(report);
+        assertPrepared(report);
+        if (disposed) return;
+        const changed = installationBlocker(activity);
+        if (changed) throw new Error(changed);
+        if (!installed) {
+          // The updater can consume the native byte handle even on failure.
+          downloaded = false;
+          phase = 'install';
+          await update.install();
+          installed = true;
+        }
+        if (!disposed) await effects.relaunch();
       } catch (error) {
-        if (!disposed) set({ kind: 'available', version, notes, date, error: errorMessage(error) });
-        return;
-      }
-      if (disposed) return;
-      try {
-        // Must run before install(): on Windows the plugin exits the process inside install.
-        // Quiesce is best effort: a failure or timed_out report must not block the install.
-        await effects.prepare();
-      } catch {
-        // ignored on purpose
-      }
-      if (disposed) return;
-      set({ kind: 'installing', version });
-      try {
-        await update.install();
-      } catch (error) {
-        if (!disposed) set({ kind: 'available', version, notes, date, error: errorMessage(error) });
-        return;
-      }
-      if (disposed) return;
-      try {
-        // Only reached on macOS/Linux; on Windows the process has already exited.
-        await effects.relaunch();
-      } catch (error) {
-        if (!disposed) set({ kind: 'available', version, notes, date, error: errorMessage(error) });
+        const detail = updateError(error);
+        if (installed) failure = '更新已经安装，自动重启失败。请重新启动应用。';
+        else if (phase === 'download') {
+          failure = /timeout|timed? ?out|deadline has elapsed/i.test(detail)
+            ? '更新下载超时，请检查网络后重试。'
+            : `更新下载失败，请重试。${detail}`;
+        } else if (phase === 'install') failure = `安装失败，请重试。${detail}`;
+        else failure = detail;
+      } finally {
+        if (ticket) await effects.resume(ticket).catch(() => {});
+        if (disposed) replaceUpdate(null);
+        else if (failure !== undefined) retry(failure);
       }
     },
     dismiss(): void {
@@ -224,6 +277,7 @@ export function createUpdateController(effects: UpdateEffects) {
     },
     dispose(): void {
       disposed = true;
+      if (!isBusy(current)) replaceUpdate(null);
       clearTimer();
       listeners.clear();
     },

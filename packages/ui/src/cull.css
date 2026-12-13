@@ -438,6 +438,26 @@
   justify-content: space-between;
   padding-bottom: var(--nl-s-4);
 }
+.cull-review-check {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: var(--nl-s-3);
+  text-align: center;
+  text-wrap: pretty;
+  font-variant-numeric: tabular-nums;
+}
+.cull-review-check p {
+  margin: 0;
+  max-width: 48ch;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.cull-review-head .review-note {
+  margin-top: var(--nl-s-1);
+  text-wrap: pretty;
+  font-variant-numeric: tabular-nums;
+}
 .cull-review-head h2 {
   margin: 0;
   font-size: var(--nl-t-18);

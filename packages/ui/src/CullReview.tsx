@@ -1,8 +1,9 @@
-import { For, Show, createSignal, onMount } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onMount } from 'solid-js';
 import Icon from './Icon';
 import { Button } from './ui';
-import { Thumbnail } from './PhotoView';
+import { Thumbnail } from './Thumbnail';
 import { formatBytes } from './photo-actions';
+import { trashReview, type TrashReview } from './library/trash-review';
 import type { Asset } from './model';
 
 const PREVIEW_LIMIT = 48;
@@ -12,6 +13,12 @@ const PREVIEW_LIMIT = 48;
  * Nothing happens to originals until the user presses the button in the reject column.
  */
 export default function CullReview(props: {
+  scope: string;
+  ready: boolean;
+  progress: string;
+  problem: string;
+  partial: boolean;
+  onRetry: () => void;
   picks: Asset[];
   rejects: Asset[];
   /** Network-storage photos cannot be moved to the Trash. */
@@ -20,17 +27,19 @@ export default function CullReview(props: {
   onBack: () => void;
   onExport: (ids: string[]) => void;
   onExportOriginal?: (ids: string[]) => void;
-  onTrash: (ids: string[]) => void;
+  onTrash: (review: TrashReview) => void;
 }) {
   let back!: HTMLButtonElement;
-  const [confirming, setConfirming] = createSignal(false);
+  const [confirmation, setConfirmation] = createSignal<string>();
+  // A second press authorizes only the same originals, even if another window
+  // changes flags while the review is open and the displayed count stays equal.
+  const review = createMemo(() => trashReview(props.rejects));
+  const targets = () => review().key;
+  createEffect(() => {
+    if (confirmation() && (!props.ready || confirmation() !== targets()))
+      setConfirmation(undefined);
+  });
   onMount(() => back.focus({ preventScroll: true }));
-  const extraFiles = () =>
-    props.rejects.reduce(
-      (sum, item) => sum + (item.variants?.length ? item.variants.length - 1 : 0),
-      0,
-    );
-  const rejectBytes = () => props.rejects.reduce((sum, item) => sum + (item.size || 0), 0);
   const Grid = (gridProps: { items: Asset[] }) => (
     <div class="review-grid">
       <For each={gridProps.items.slice(0, PREVIEW_LIMIT)}>
@@ -53,97 +62,123 @@ export default function CullReview(props: {
   return (
     <section class="cull-review" role="region" aria-label="完成选片">
       <header class="cull-review-head">
-        <h2>完成选片</h2>
+        <div>
+          <h2>完成选片</h2>
+          <div class="review-note">{props.scope}</div>
+          <Show when={props.partial}>
+            <span class="review-note">只核对当前文件夹中已载入的照片。</span>
+          </Show>
+        </div>
         <Button ref={back} icon="left" onClick={() => props.onBack()}>
           继续选片
         </Button>
       </header>
-      <div class="cull-review-cols">
-        <div class="review-col">
-          <h3 class="count-pick">
-            <Icon name="flag-check" size={16} />
-            留用 {props.picks.length} 张
-          </h3>
-          <p>按当前无损编辑与裁剪配方导出成片（JPEG），原片保持只读。</p>
-          <Show
-            when={props.picks.length}
-            fallback={<p class="review-empty">这一轮没有留用的照片。</p>}
-          >
-            <Grid items={props.picks} />
-          </Show>
-          <div class="review-actions">
-            <Show when={props.onExportOriginal}>
-              <Button
-                icon="download"
-                disabled={!props.picks.length || props.busy}
-                onClick={() => props.onExportOriginal!(props.picks.map((item) => item.id))}
-              >
-                导出原片…
-              </Button>
-            </Show>
-            <Button
-              variant="primary"
-              icon="export"
-              disabled={!props.picks.length || props.busy}
-              onClick={() => props.onExport(props.picks.map((item) => item.id))}
-            >
-              导出成片（JPEG）…
-            </Button>
-          </div>
-        </div>
-        <div class="review-col">
-          <h3 class="count-reject">
-            <Icon name="flag-x" size={16} />
-            淘汰 {props.rejects.length} 张
-          </h3>
-          <p>移到系统废纸篓，RAW 与同名 JPEG 一起移动。可以撤销，也可以在废纸篓里“放回原处”。</p>
-          <Show
-            when={props.rejects.length}
-            fallback={<p class="review-empty">这一轮没有淘汰的照片。</p>}
-          >
-            <Grid items={props.rejects} />
-          </Show>
-          <div class="review-actions">
+      <Show
+        when={props.ready}
+        fallback={
+          <div class="cull-review-check">
             <Show
-              when={props.canTrash}
-              fallback={<span class="review-note">网络存储上的照片不能移到废纸篓。</span>}
+              when={props.problem}
+              fallback={<p role="status">{props.progress || '正在核对本轮标记…'}</p>}
             >
-              <Show
-                when={confirming()}
-                fallback={
-                  <Button
-                    variant="danger"
-                    icon="trash"
-                    disabled={!props.rejects.length || props.busy}
-                    onClick={() => setConfirming(true)}
-                  >
-                    移到废纸篓…
-                  </Button>
-                }
-              >
+              <p role="alert">{props.problem}</p>
+              <Button onClick={props.onRetry}>重试核对</Button>
+            </Show>
+          </div>
+        }
+      >
+        <div class="cull-review-cols">
+          <div class="review-col">
+            <h3 class="count-pick">
+              <Icon name="flag-check" size={16} />
+              留用 {props.picks.length} 张
+            </h3>
+            <p>仅导出本轮留用的照片。导出 JPEG 会应用编辑与裁剪，原片保持只读。</p>
+            <Show
+              when={props.picks.length}
+              fallback={<p class="review-empty">这一轮没有留用的照片。</p>}
+            >
+              <Grid items={props.picks} />
+            </Show>
+            <div class="review-actions">
+              <Show when={props.onExportOriginal}>
                 <Button
-                  variant="danger"
-                  disabled={props.busy}
-                  onClick={() => {
-                    setConfirming(false);
-                    props.onTrash(props.rejects.map((item) => item.id));
-                  }}
+                  icon="download"
+                  disabled={!props.picks.length || props.busy}
+                  onClick={() => props.onExportOriginal!(props.picks.map((item) => item.id))}
                 >
-                  确认移走 {props.rejects.length + extraFiles()} 个文件
-                </Button>
-                <Button variant="ghost" onClick={() => setConfirming(false)}>
-                  取消
+                  导出原片…
                 </Button>
               </Show>
-              <span class="review-note">
-                {props.rejects.length + extraFiles()} 个文件
-                <Show when={rejectBytes()}>，{formatBytes(rejectBytes())}</Show>
-                <Show when={extraFiles()}>（含 {extraFiles()} 个同名 JPEG，未计入大小）</Show>
-              </span>
+              <Button
+                variant="primary"
+                icon="export"
+                disabled={!props.picks.length || props.busy}
+                onClick={() => props.onExport(props.picks.map((item) => item.id))}
+              >
+                导出成片（JPEG）…
+              </Button>
+            </div>
+          </div>
+          <div class="review-col">
+            <h3 class="count-reject">
+              <Icon name="flag-x" size={16} />
+              淘汰 {props.rejects.length} 张
+            </h3>
+            <p>
+              {props.canTrash
+                ? `仅移走本轮仍标为淘汰的文件。${review().paired ? '配对的 RAW 与 JPEG 一起移动。' : ''}移到系统废纸篓后可以撤销。`
+                : '淘汰标记保留在图片库，原片留在网络位置。'}
+            </p>
+            <Show
+              when={props.rejects.length}
+              fallback={<p class="review-empty">这一轮没有淘汰的照片。</p>}
+            >
+              <Grid items={props.rejects} />
             </Show>
+            <div class="review-actions">
+              <Show
+                when={props.canTrash}
+                fallback={<span class="review-note">网络存储上的照片不能移到废纸篓。</span>}
+              >
+                <Show
+                  when={confirmation() === targets() && props.rejects.length > 0}
+                  fallback={
+                    <Button
+                      variant="danger"
+                      icon="trash"
+                      disabled={!props.rejects.length || props.busy}
+                      onClick={() => setConfirmation(targets())}
+                    >
+                      移到废纸篓…
+                    </Button>
+                  }
+                >
+                  <Button
+                    variant="danger"
+                    disabled={props.busy}
+                    onClick={() => {
+                      if (confirmation() !== targets()) return;
+                      setConfirmation(undefined);
+                      props.onTrash(review());
+                    }}
+                  >
+                    确认移走 {review().files} 个文件
+                  </Button>
+                  <Button variant="ghost" onClick={() => setConfirmation(undefined)}>
+                    取消
+                  </Button>
+                </Show>
+                <span class="review-note">
+                  {review().files} 个文件
+                  <Show when={review().bytes}>，{formatBytes(review().bytes)}</Show>
+                  <Show when={review().unknown}>（另有 {review().unknown} 个文件大小未知）</Show>
+                </span>
+              </Show>
+            </div>
           </div>
         </div>
-      </div>
+      </Show>
     </section>
   );
 }

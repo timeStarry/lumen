@@ -1,7 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
 import { selectChoice, servePreviewImages } from './fixtures';
+import { pregenerateResult } from './pregenerate-fixture';
 import type { Asset, AssetListOptions, CaptureIndexStatus } from '../../src/model';
 import { browserAssetFacets, browserAssetList } from '../../src/workspace';
+import { browserCullMarks } from '../../src/library/cull-snapshot';
+import { applyBrowserMarks } from '../../src/library/marks';
 
 type Call = { command: string; params: Record<string, unknown> };
 async function fixture(
@@ -23,6 +26,7 @@ async function fixture(
         contentType: 'application/javascript',
         body: `
       export const desktop = false;
+      export const IMPORT_SOURCE_EVENT = 'lumen:import-source', takePendingImport = async()=>null;
       export const schedulePreview = (operation) => operation();
       export async function execute(command, params={}) {
         const body = await (await fetch('/__sync_rpc', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({command,params})})).json();
@@ -31,7 +35,7 @@ async function fixture(
       }
       export const chooseDirectory = async()=>null, chooseSave = async(path)=>path, chooseImage = async()=>null;
       export const openViewerWindow = async()=>'', viewerContext = async()=>({asset_ids:[]}), listVolumes=async()=>[];
-      export const readPregenerate = ()=>false, writePregenerate = ()=>{}, pregeneratePreviews = async()=>{};
+      export const readPregenerate = ()=>false, writePregenerate = ()=>{}, pregeneratePreviews = async()=>{}, cancelPregeneration = async()=>false;
       export const readWatchLibraries = ()=>false, writeWatchLibraries = ()=>{}, watchLibraries = async()=>[];
       export const revealInFolder = async()=>{}, openDataDirectory = async()=>{}, openProjectUrl = async()=>{}, openExternal = async()=>{}, chooseExternalApp = async()=>null, ejectVolume = async()=>{};
       export const AI_PACKS_CHANGED_EVENT = 'lumen-ai-packs-changed', AI_OPEN_SETTINGS_EVENT = 'lumen-open-ai-settings';
@@ -97,6 +101,9 @@ async function fixture(
     }
     let result: unknown;
     switch (call.command) {
+      case '$native/pregenerate_previews':
+        result = pregenerateResult(call.params);
+        break;
       case 'library.list':
         result = [
           {
@@ -126,6 +133,20 @@ async function fixture(
           paired,
         );
         result = { ids: listed.items.map((item) => item.id), total: listed.total };
+        break;
+      }
+      case 'asset.cull_marks': {
+        // Rebuild the live lookup after marks, trash or undo, without reapplying the grid filter.
+        const byId = new Map(assets.map((item) => [item.id, item]));
+        if (paired && call.params.include_items === true) {
+          const rows = browserAssetList(assets, { limit: assets.length }, true);
+          for (const row of rows.items) {
+            if (!row.variants) continue;
+            const variants = row.variants.map((file) => ({ ...file, size: byId.get(file.id)?.size }));
+            for (const { id } of variants) byId.set(id, { ...byId.get(id)!, variants });
+          }
+        }
+        result = browserCullMarks(byId, call.params);
         break;
       }
       case 'import.batches':
@@ -178,11 +199,13 @@ async function fixture(
       }
       case 'asset.mark_batch': {
         const ids = call.params.ids as string[];
-        for (const asset of assets.filter((a) => ids.includes(a.id))) {
-          if (call.params.rating !== undefined) asset.rating = Number(call.params.rating);
-          if (call.params.flag !== undefined) asset.flag = call.params.flag as Asset['flag'];
+        const selected = new Set(ids);
+        try {
+          result = applyBrowserMarks(assets.filter((a) => selected.has(a.id)), call.params);
+        } catch (error) {
+          await route.fulfill({json:{error:{code:'E_CONFLICT',message:String(error)}}});
+          return;
         }
-        result = { updated: ids.length };
         break;
       }
       case 'asset.trash': {
@@ -411,7 +434,7 @@ async function emit(
   );
 }
 async function settle(page: Page, calls: Call[]) {
-  await expect(page.locator('.thumbnail-fallback').filter({ hasText: '载入中' })).toHaveCount(0);
+  await expect(page.locator('.thumbnail[aria-busy="true"]')).toHaveCount(0);
   let count = calls.length;
   await expect
     .poll(async () => {
@@ -847,7 +870,7 @@ test('closing the browser overlay keeps its direct rating update without reloadi
   await page.locator('.thumbnail').first().dblclick();
   await expect(page.locator('.viewer .photo-stage')).toBeVisible();
   await page.keyboard.press('4');
-  await expect.poll(() => calls.filter((call) => call.command === 'asset.rate').length).toBe(1);
+  await expect.poll(() => calls.filter((call) => call.command === 'asset.mark_batch').length).toBe(1);
   await expect(page.locator('.photo-grid .thumbnail').first()).toHaveAttribute(
     'aria-label',
     'Photo-000.jpg，4 星',
@@ -960,7 +983,7 @@ test('select all marks every loaded photo and a plain click returns to one photo
   await expect(page.getByRole('toolbar', { name: '批量操作' })).toHaveCount(0);
   await page.keyboard.press('3');
   await expect
-    .poll(() => calls.find((call) => call.command === 'asset.rate')?.params.rating)
+    .poll(() => calls.find((call) => call.command === 'asset.mark_batch' && call.params.rating !== undefined)?.params.rating)
     .toBe(3);
 });
 
@@ -1059,7 +1082,15 @@ test('right-click opens a concise action menu for the photo or selection without
   await batchMenu.getByRole('menuitem', { name: '将所选 4 张移到废纸篓' }).click();
   await expect
     .poll(() => calls.find((call) => call.command === 'asset.trash')?.params)
-    .toEqual({ ids: ['photo-0', 'photo-1', 'photo-2', 'photo-3'] });
+    .toEqual({
+      ids: ['photo-0', 'photo-1', 'photo-2', 'photo-3'],
+      expected_members: {
+        'photo-0': ['photo-0'],
+        'photo-1': ['photo-1'],
+        'photo-2': ['photo-2'],
+        'photo-3': ['photo-3'],
+      },
+    });
 });
 
 test('the context menu opens from the keyboard, closes on Escape and returns focus', async ({
@@ -1456,38 +1487,38 @@ test('the overview counts the filtered library and every figure leads back to it
   await expect(page.locator('.collection-status')).toContainText('12 张');
   await page.getByRole('tab', { name: '概览' }).click();
   const overview = page.getByLabel('图片库概览');
-  await expect(overview).toContainText('12张照片');
-  await expect(overview).toContainText('17%留用率');
-  await expect(overview.getByRole('button', { name: '未处理 8 张' })).toBeVisible();
+  await expect(overview).toContainText('12 张照片');
+  await expect(overview.getByRole('button', { name: '留用 2 张' })).toContainText('16.7%');
+  await expect(overview.getByRole('button', { name: '未标记 8 张' })).toBeVisible();
   expect(calls.find((call) => call.command === 'asset.stats')?.params).toMatchObject({
     library_id: 'library',
   });
   // A segment of the culling bar becomes a filter on the photo wall.
-  await overview.getByRole('button', { name: '未处理 8 张' }).click();
+  await overview.getByRole('button', { name: '未标记 8 张' }).click();
   await expect(page.getByRole('tab', { name: '照片' })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('.filter-chip, .nl-chip').filter({ hasText: '未处理' })).toBeVisible();
+  await expect(page.locator('.filter-chip, .nl-chip').filter({ hasText: '未标记' })).toBeVisible();
   await expect
     .poll(() => calls.filter((call) => call.command === 'asset.list').at(-1)?.params)
-    .toMatchObject({ flag: 'none', rating_max: 0 });
+    .toMatchObject({ review_state: 'unmarked' });
   await expect(page.locator('.collection-status')).toContainText('8 张');
   // The overview then follows the same filter as the grid and hides grid-only presentation controls.
   await page.keyboard.press('Meta+3');
-  await expect(overview).toContainText('8张照片');
+  await expect(overview).toContainText('8 张照片');
   await expect(page.locator('.library-toolbar').getByLabel('排序字段')).toHaveCount(0);
   await expect(page.locator('.library-toolbar').getByLabel('缩略图大小')).toHaveCount(0);
   // Clearing the filter while staying on Overview immediately updates Overview back to full stats.
-  await page.getByRole('button', { name: '移除筛选：未处理' }).click();
+  await page.getByRole('button', { name: '移除筛选：未标记' }).click();
   await expect(page.locator('.collection-status')).toContainText('12 张');
-  await expect(overview).toContainText('12张照片');
-  await expect(overview).toContainText('17%留用率');
+  await expect(overview).toContainText('12 张照片');
+  await expect(overview.getByRole('button', { name: '留用 2 张' })).toContainText('16.7%');
   // Drilling into a camera syncs the first-class camera filter bar control, and Clear All restores Overview.
   await overview.getByRole('button', { name: /NIKON Z 30/ }).click();
   await expect(page.getByRole('tab', { name: '照片' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByLabel('机身筛选')).toHaveAttribute('data-value', 'NIKON Z 30');
   await page.keyboard.press('Meta+3');
-  await expect(overview).toContainText('2张照片');
+  await expect(overview).toContainText('2 张照片');
   await page.getByRole('button', { name: '清除全部' }).click();
-  await expect(overview).toContainText('12张照片');
+  await expect(overview).toContainText('12 张照片');
 });
 
 test('the library toolbar folds view controls into 显示选项 at narrow widths with zero overlap', async ({
@@ -1496,22 +1527,26 @@ test('the library toolbar folds view controls into 显示选项 at narrow widths
   await fixture(page, 8, 0, false, false, true);
   const toolbar = page.locator('.library-toolbar');
   const assertNoToolbarOverlap = async () => {
-    const boxes = await toolbar.evaluate((el) =>
-      [...el.children]
-        .filter((child) => {
-          const rect = child.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
-        })
-        .map((child) => {
-          const r = child.getBoundingClientRect();
-          return { left: r.left, right: r.right, tag: child.className || child.tagName };
-        }),
-    );
-    for (let i = 1; i < boxes.length; i++) {
-      expect(boxes[i].left, `${boxes[i - 1].tag} vs ${boxes[i].tag}`).toBeGreaterThanOrEqual(
-        boxes[i - 1].right - 0.5,
-      );
-    }
+    const overlaps = await toolbar.evaluate((el) => {
+      const bounds = el.getBoundingClientRect();
+      const items = [...el.querySelectorAll<HTMLElement>(
+        '.library-query, .filter-toggle, .nl-chip, .library-view-tools > *',
+      )].map((item) => ({ name: item.className, r: item.getBoundingClientRect() }))
+        .filter(({ r }) => r.width && r.height);
+      const failures: string[] = [];
+      for (const [i, { r, name }] of items.entries()) {
+        if (r.left < bounds.left - 0.5 || r.right > bounds.right + 0.5 ||
+            r.top < bounds.top - 0.5 || r.bottom > bounds.bottom + 0.5)
+          failures.push(name + ' outside toolbar');
+        for (const other of items.slice(i+1)) {
+          if (Math.min(other.r.right, r.right) - Math.max(other.r.left, r.left) > 0.5 &&
+              Math.min(other.r.bottom, r.bottom) - Math.max(other.r.top, r.top) > 0.5)
+            failures.push(name + ' vs ' + other.name);
+        }
+      }
+      return failures;
+    });
+    expect(overlaps).toEqual([]);
   };
 
   // Wide (1440): controls are flat inline; 显示选项 is absent.
@@ -1554,7 +1589,7 @@ test('⌘⌫ moves the selected photo to the Trash and the toast puts it back', 
   await page.keyboard.press('Meta+Backspace');
   await expect
     .poll(() => calls.find((call) => call.command === 'asset.trash')?.params)
-    .toEqual({ ids: ['photo-1'] });
+    .toEqual({ ids: ['photo-1'], expected_members: { 'photo-1': ['photo-1'] } });
   await expect(page.locator('.collection-status')).toContainText('5 张');
   // Selection moves on to the photo that took its place.
   await expect(page.locator('.thumbnail').nth(1)).toBeFocused();
@@ -1577,23 +1612,23 @@ test('a keyboard rating shows the HUD, applies at once and ⌘Z restores the pre
   await expect(page.getByTestId('hud')).toContainText('★★★');
   await expect(first).toHaveAttribute('aria-label', /3 星/);
   await expect
-    .poll(() => calls.find((call) => call.command === 'asset.rate')?.params)
-    .toEqual({ id: 'photo-0', rating: 3 });
+    .poll(() => calls.find((call) => call.command === 'asset.mark_batch')?.params)
+    .toEqual({ ids: ['photo-0'], rating: 3, return_changes: true });
   await page.keyboard.press('x');
   await expect(page.getByTestId('hud')).toContainText('淘汰');
-  await expect.poll(() => calls.filter((call) => call.command === 'asset.flag').length).toBe(1);
+  await expect.poll(() => calls.filter((call) => call.command === 'asset.mark_batch' && call.params.flag === 'reject').length).toBe(1);
   // Undo goes back one step at a time: the flag first, then the rating.
   await page.keyboard.press('Meta+z');
   await expect(page.getByTestId('hud')).toContainText('已撤销');
-  // Each step restores the photo's whole previous mark in one transaction.
+  // Each step restores only the affected field, guarded against a newer change.
   const batches = () => calls.filter((call) => call.command === 'asset.mark_batch');
   await expect
     .poll(() => batches().at(-1)?.params)
-    .toEqual({ ids: ['photo-0'], rating: 3, flag: 'none', color_label: 'none' });
+    .toEqual({ ids: ['photo-0'], restore:[{id:'photo-0',before:{flag:'none'},after:{flag:'reject'}}] });
   await page.keyboard.press('Meta+z');
   await expect
     .poll(() => batches().at(-1)?.params)
-    .toEqual({ ids: ['photo-0'], rating: 0, flag: 'none', color_label: 'none' });
+    .toEqual({ ids: ['photo-0'], restore:[{id:'photo-0',before:{rating:0},after:{rating:3}}] });
   await expect(first).toHaveAttribute('aria-label', /0 星/);
 });
 
@@ -1603,7 +1638,7 @@ test('⌘Z puts trashed photos back without clicking the toast', async ({ page }
   await page.locator('.thumbnail').nth(2).click();
   await page.keyboard.press('Meta+Backspace');
   await expect(page.locator('.collection-status')).toContainText('5 张');
-  await expect(page.getByRole('button', { name: /撤销/ })).toContainText('⌘Z');
+  await expect(page.getByRole('button', { name: /撤销/ })).toContainText(/⌘Z|Ctrl\+Z/);
   await page.keyboard.press('Meta+z');
   await expect
     .poll(() => calls.find((call) => call.command === 'asset.restore')?.params)
@@ -1617,7 +1652,7 @@ test('a failed rating write restores the previous value and explains why', async
   await expect(page.locator('.collection-status')).toContainText('4 张');
   await page.route('**/__sync_rpc', async (route) => {
     const body = route.request().postDataJSON() as { command: string };
-    if (body.command === 'asset.rate')
+    if (body.command === 'asset.mark_batch')
       return route.fulfill({ json: { error: { code: 'E_IO', message: '磁盘只读' } } });
     return route.fallback();
   });
@@ -1641,16 +1676,20 @@ test('full-filter ⌘A selects unloaded pages via asset.ids, ⌘B toggles sideba
   await expect(dock).toContainText('已选 410 张');
   await dock.getByRole('button', { name: '留用' }).click();
   await expect.poll(() => assets.filter((a) => a.flag === 'pick').length).toBe(410);
+  assets[275].rating = 4;
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect.poll(() => assets.filter((a) => a.flag === 'pick').length).toBe(0);
+  expect(assets[275].rating).toBe(4);
   await page.keyboard.press('Escape');
   await expect(dock).toHaveCount(0);
 
   // 2. ⌘B collapses and expands the library sidebar
-  await expect(page.getByRole('button', { name: '收起图片库侧栏（⌘B）' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /收起图片库侧栏（(?:⌘B|Ctrl\+B)）/ })).toBeVisible();
   await page.keyboard.press('ControlOrMeta+b');
-  await expect(page.getByRole('button', { name: '收起图片库侧栏（⌘B）' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '展开图片库侧栏（⌘B）' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /收起图片库侧栏（(?:⌘B|Ctrl\+B)）/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /展开图片库侧栏（(?:⌘B|Ctrl\+B)）/ })).toBeVisible();
   await page.keyboard.press('ControlOrMeta+b');
-  await expect(page.getByRole('button', { name: '收起图片库侧栏（⌘B）' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /收起图片库侧栏（(?:⌘B|Ctrl\+B)）/ })).toBeVisible();
 
   // 3. Space opens quick preview on the focused thumbnail and Space closes it cleanly
   await page.locator('.photo-grid .thumbnail').first().focus();
@@ -1677,8 +1716,301 @@ test('full-filter ⌘A selects unloaded pages via asset.ids, ⌘B toggles sideba
   await page.locator('.photo-grid .thumbnail').first().click();
   await page.keyboard.press('4');
   await expect
-    .poll(() => calls.find((c) => c.command === 'asset.rate')?.params)
-    .toEqual({ id: 'photo-0', rating: 4 });
+    .poll(() => calls.find((c) => c.command === 'asset.mark_batch' && c.params.rating !== undefined)?.params)
+    .toEqual({ ids: ['photo-0'], rating: 4, return_changes: true });
   releaseScan();
   await expect(page.locator('.nl-toast').filter({ hasText: '扫描完成' })).toBeVisible();
+});
+
+test('an older select-all reply cannot override a newer single selection',async({page})=>{
+  await fixture(page,410);
+  let release!:()=>void;
+  let pending=false;
+  const response=new Promise<void>(resolve=>{release=resolve;});
+  await page.route('**/__sync_rpc',async(route)=>{
+    if(route.request().postDataJSON().command!=='asset.ids') return route.fallback();
+    pending=true;
+    await response;
+    return route.fallback();
+  });
+  const cells=page.locator('.thumbnail');
+  await cells.first().click();
+  await page.keyboard.press('ControlOrMeta+a');
+  try {
+    await expect.poll(()=>pending).toBe(true);
+    await cells.nth(3).click();
+  } finally { release(); }
+  await page.waitForLoadState('networkidle');
+  await expect(page.getByRole('toolbar',{name:'批量操作'})).toHaveCount(0);
+  await expect(cells.nth(3)).toHaveClass(/selected/);
+});
+
+test('a rejected trash moves focus immediately and restores the original selection on failure',async({page})=>{
+  await fixture(page,6);
+  let release!:()=>void;
+  const response=new Promise<void>(resolve=>{release=resolve;});
+  await page.route('**/__sync_rpc',async(route)=>{
+    if(route.request().postDataJSON().command!=='asset.trash') return route.fallback();
+    await response;
+    await route.fulfill({json:{error:{message:'回收站不可用'}}});
+  });
+  const second=page.locator('.thumbnail').nth(1);
+  const name=await second.getAttribute('aria-label');
+  await second.click();
+  await page.keyboard.press('ControlOrMeta+Backspace');
+  try {
+    await expect(page.locator('.collection-status')).toContainText('5 张');
+    await expect(page.getByRole('button',{name:name!})).toHaveCount(0);
+    await expect(second).toBeFocused();
+  } finally { release(); }
+  await expect(page.locator('.collection-status')).toContainText('6 张');
+  await expect(page.getByText(/回收站不可用/)).toBeVisible();
+  await expect(page.getByRole('button',{name:name!})).toHaveClass(/selected/);
+  await expect(page.getByRole('button',{name:'撤销'})).toHaveCount(0);
+});
+
+test('at 960px the inspector never covers a photo and the single selection bar follows keyboard and clicks', async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 600 });
+  const { assets } = await fixture(page, 18);
+  const bar = page.getByRole('group', { name: '当前照片' });
+  await expect(page.locator('.thumbnail.focused')).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  await page.keyboard.press('ArrowRight');
+  await expect(bar).toContainText('Photo-001.jpg');
+  await bar.getByRole('button', { name: '留用当前照片' }).click();
+  await expect.poll(() => assets[1].flag).toBe('pick');
+  await expect(bar.getByRole('button', { name: '留用当前照片' })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('4');
+  await expect(page.locator('.thumbnail.focused .tile-rating')).toHaveText('★4');
+  await page.keyboard.press('i');
+  const inspector = page.locator('.asset-inspector');
+  await expect(inspector).toBeVisible();
+  await expect.poll(async () => {
+    const grid = await page.locator('.collection-scroll').boundingBox();
+    const aside = await inspector.boundingBox();
+    return grid!.x + grid!.width <= aside!.x + 1 && grid!.width >= 300;
+  }).toBe(true);
+  await page.keyboard.press('Shift+ArrowDown');
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole('toolbar', { name: '批量操作' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(bar).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(bar).toHaveCount(0);
+  await page.locator('.thumbnail').first().click();
+  await expect(bar).toContainText('Photo-000.jpg');
+  await bar.getByRole('button', { name: '收起照片操作栏' }).click();
+  await expect(bar).toHaveCount(0);
+});
+
+test('a failed new filter never leaves unrelated photos actionable and can be retried in place', async ({ page }) => {
+  const { calls, failList } = await fixture(page, 12);
+  await page.locator('.thumbnail').first().click();
+  failList();
+  const search = page.getByLabel('搜索照片');
+  await search.fill('Photo-005');
+  await search.blur();
+  await page.keyboard.press('3');
+  await expect(page.getByRole('alert')).toContainText('Synthetic unavailable index');
+  await expect(page.locator('.thumbnail')).toHaveCount(0);
+  await expect(page.getByText('没有匹配的照片')).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+Backspace');
+  expect(calls.some((c) => ['asset.trash', 'asset.rate', 'asset.mark_batch'].includes(c.command))).toBe(false);
+  await page.getByRole('button', { name: '重新读取' }).click();
+  await expect(page.locator('.thumbnail')).toHaveCount(1);
+  await expect(page.locator('.thumbnail')).toHaveAttribute('aria-label', 'Photo-005.jpg，0 星');
+  await expect(search).toHaveValue('Photo-005');
+});
+
+test('returning from settings keeps the same selected photo and loaded window without listing again', async ({ page }) => {
+  const { calls } = await fixture(page, 410);
+  await loadAllPhotos(page, 410);
+  const scroll = page.locator('.collection-scroll');
+  await scroll.evaluate((element) => element.scrollTop = 2300);
+  await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(2300);
+  const tile = page.locator('.thumbnail').filter({visible:true}).nth(8);
+  await tile.click();
+  const selected = await page.locator('.thumbnail.focused').getAttribute('data-asset-id');
+  const top = await scroll.evaluate((element) => element.scrollTop);
+  const reads = () => calls.filter((c) => c.command === 'asset.list').length;
+  const before = reads();
+  const rail = page.getByRole('navigation', { name: '主导航' });
+  await rail.getByRole('button', { name: '设置', exact: true }).click();
+  await expect(scroll).toHaveCount(0);
+  await rail.getByRole('button', { name: '图片库', exact: true }).click();
+  await expect(page.locator('.collection-status')).toHaveAttribute('title', /^已载入 410 \/ 410/);
+  await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(top);
+  await expect(page.locator('.thumbnail.focused')).toHaveAttribute('data-asset-id', selected!);
+  expect(reads()).toBe(before);
+});
+
+for (const succeeds of [true, false]) {
+  test(`immediate Ctrl+A and a rating never write a partial page when asset.ids ${succeeds ? 'finishes' : 'fails'}`, async ({ page }) => {
+    const { calls, assets } = await fixture(page, 410);
+    let release!: () => void;
+    const response = new Promise<void>((resolve) => { release = resolve; });
+    await page.route('**/__sync_rpc', async (route) => {
+      if (route.request().postDataJSON().command !== 'asset.ids') return route.fallback();
+      await response;
+      if (succeeds) return route.fallback();
+      await route.fulfill({ json: { error: { code: 'E_IO', message: 'index unavailable' } } });
+    });
+    const marked = () => calls.filter((c) => c.command === 'asset.mark_batch' || c.command === 'asset.rate');
+    await page.locator('.thumbnail').first().click();
+    await page.keyboard.press('ControlOrMeta+a');
+    try {
+      await expect(page.getByText(/正在全选 410 张匹配照片/)).toBeVisible();
+      await page.keyboard.press('4');
+      await page.keyboard.press('ControlOrMeta+Backspace');
+      await expect(page.getByRole('toolbar', { name: '批量操作' })).toHaveCount(0);
+      expect(marked()).toHaveLength(0);
+    } finally {
+      release();
+    }
+    if (succeeds) {
+      await expect.poll(() => assets.filter((a) => a.rating === 4).length).toBe(410);
+      expect(marked()).toHaveLength(1);
+    } else {
+      await expect(page.getByRole('alert')).toContainText('未能全选');
+      expect(marked()).toHaveLength(0);
+      await expect(page.locator('.thumbnail.selected')).toHaveCount(1);
+    }
+    expect(calls.some((c) => c.command === 'asset.trash')).toBe(false);
+  });
+}
+
+test('undo pressed while a move is in flight restores that move, not the previous rating', async ({page}) => {
+  const { calls } = await fixture(page, 6);
+  let release!: () => void;
+  const paused = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/__sync_rpc', async (route) => {
+    if (route.request().postDataJSON().command === 'asset.trash') await paused;
+    return route.fallback();
+  });
+  const first = page.locator('.photo-grid .thumbnail').first();
+  await first.click();
+  await page.keyboard.press('4');
+  await expect(first).toHaveAttribute('aria-label', /4 星/);
+  await page.keyboard.press('ControlOrMeta+Backspace');
+  try {
+    await expect(page.locator('.collection-status')).toContainText('5 张');
+    await page.keyboard.press('ControlOrMeta+z');
+    expect(calls.some((call) => call.command === 'asset.restore')).toBe(false);
+  } finally { release(); }
+  await expect.poll(() => calls.filter((call) => call.command === 'asset.restore').length).toBe(1);
+  await expect(page.locator('.collection-status')).toContainText('6 张');
+  await expect(first).toHaveAttribute('aria-label', /4 星/);
+  await expect(first).toHaveClass(/selected/);
+  await expect(page.getByRole('button', { name: /撤销/ })).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(first).toHaveAttribute('aria-label', /0 星/);
+});
+
+test('the first navigation key removes the zoom layer and advances without waiting for its duration', async ({page}) => {
+  await fixture(page, 8, 0, false, true);
+  const first = page.locator('.thumbnail').first();
+  await expect(first.locator('img')).toBeVisible();
+  await page.evaluate(() => {
+    new MutationObserver((records, observer) => {
+      if (!records.some((record) => [...record.addedNodes].some((node) =>
+        node instanceof HTMLElement && node.classList.contains('zoom-ghost')))) return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        const hadGhost = !!document.querySelector('.zoom-ghost');
+        window.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true, cancelable:true}));
+        const removed = !document.querySelector('.zoom-ghost');
+        document.body.dataset.interrupt = [hadGhost, removed].join(',');
+      });
+    }).observe(document.body, {childList:true});
+  });
+  await first.dblclick();
+  await expect(page.locator('body')).toHaveAttribute('data-interrupt', 'true,true');
+  await expect(page.getByLabel('第 2 张，共 8 张')).toBeVisible();
+});
+
+test('Ctrl+A protects the shown files from new pairs and records an unloaded companion', async ({ page }) => {
+  const { calls, assets } = await fixture(page, 410);
+  const cells = page.locator('.photo-grid .thumbnail');
+  const first = (await cells.first().getAttribute('data-asset-id'))!;
+  const excluded = (await cells.nth(1).getAttribute('data-asset-id'))!;
+  let last = '';
+  let requested: unknown;
+  await page.route('**/__sync_rpc', async (route) => {
+    const { command, params } = route.request().postDataJSON();
+    if (command !== 'asset.ids') return route.fallback();
+    requested = params.include_companions;
+    const ordered = browserAssetList(assets, { ...params, limit: 100000, offset: 0 }, false);
+    const ids = ordered.items.map(({ id }) => id);
+    last = ids.at(-1)!;
+    await route.fulfill({
+      json: {
+        result: {
+          ids,
+          total: ids.length,
+          file_total: ids.length + 2,
+          companions: { [first]: 'new-raw', [last]: 'unloaded-raw' },
+        },
+      },
+    });
+  });
+  await page.locator('.thumbnail').first().click();
+  await page.keyboard.press('ControlOrMeta+a');
+  const dock = page.getByRole('toolbar', { name: '批量操作' });
+  await expect(dock).toContainText('已选 410 张');
+  expect(requested).toBe(true);
+  await page.locator(`.thumbnail[data-asset-id="${excluded}"]`).click({ modifiers: ['ControlOrMeta'] });
+  await expect(dock).toContainText('已选 409 张');
+  await page.keyboard.press('ControlOrMeta+Backspace');
+  const moved = () => calls.find((call) => call.command === 'asset.trash')?.params;
+  await expect.poll(moved).toBeDefined();
+  const groups = moved()!.expected_members as Record<string, string[]>;
+  expect(Object.keys(groups)).toHaveLength(409);
+  expect(groups[first]).toEqual([first]);
+  expect(groups[excluded]).toBeUndefined();
+  expect(groups[last]).toEqual([last, 'unloaded-raw']);
+  expect(moved()!.expected_flag).toBeUndefined();
+});
+
+test('a conflicted rating can be deferred to reach a trash receipt, then retried', async ({ page }) => {
+  const { assets, calls } = await fixture(page, 6);
+  const [first, later] = assets;
+  await page.locator(`.thumbnail[data-asset-id="${first.id}"]`).click();
+  await page.keyboard.press('ControlOrMeta+Backspace');
+  const restoreOffer = page.getByRole('status').filter({ hasText: '已把 1 个文件移到废纸篓' });
+  await expect(restoreOffer.getByRole('button')).toHaveAttribute('aria-keyshortcuts', /Z/i);
+  await page.locator(`.thumbnail[data-asset-id="${later.id}"]`).click();
+  await page.keyboard.press('5');
+  await expect.poll(() => later.rating).toBe(5);
+  await expect(restoreOffer.getByRole('button')).not.toHaveAttribute('aria-keyshortcuts', /Z/i);
+  later.rating = 3;
+  await page.keyboard.press('ControlOrMeta+z');
+  const failure = page.getByRole('alert').filter({ hasText: /撤销失败/ });
+  await expect(failure.getByRole('button', { name: '重试撤销' })).toBeVisible();
+  await failure.getByRole('button', { name: '暂时跳过' }).click();
+  await expect(failure).toHaveCount(0);
+  expect(calls.some((call) => call.command === 'asset.restore')).toBe(false);
+  expect(later.rating).toBe(3);
+  let release!: () => void;
+  let restoring = false;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/__sync_rpc', async (route) => {
+    if (route.request().postDataJSON().command === 'asset.restore') {
+      restoring = true;
+      await gate;
+    }
+    await route.fallback();
+  });
+  try {
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect.poll(() => restoring).toBe(true);
+    await page.keyboard.press('ControlOrMeta+z');
+    expect(later.rating).toBe(3);
+  } finally { release(); }
+  await expect.poll(() => assets.includes(first)).toBe(true);
+  await expect(failure).toBeVisible();
+  await expect(failure.getByRole('button', { name: '暂时跳过' })).toHaveCount(0);
+  later.rating = 5;
+  await failure.getByRole('button', { name: '重试撤销' }).click();
+  await expect.poll(() => later.rating).toBe(0);
+  await expect(failure).toHaveCount(0);
 });

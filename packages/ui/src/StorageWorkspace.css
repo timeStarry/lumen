@@ -1,0 +1,77 @@
+.nl-dialog.storage-settings {
+  overflow: hidden;
+}
+.storage-settings .storage-connection-form {
+  min-width: 0;
+  padding: 0;
+}
+.storage-settings .nl-dialog-foot {
+  flex-wrap: wrap;
+}
+.storage-duplicate {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--nl-s-2);
+  margin-bottom: var(--nl-s-4);
+}
+.storage-duplicate p {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--nl-warn);
+  margin: 0;
+  text-wrap: pretty;
+}
+.storage-workspace .source-description strong {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nl-s-2);
+}
+.storage-workspace .source-description small {
+  margin-left: 0;
+}
+.storage-workspace .source-description p,
+.storage-workspace .storage-error-row p,
+.storage-leftover,
+.storage-write-review code {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.storage-write-review {
+  display: grid;
+  gap: var(--nl-s-3);
+  min-width: 0;
+}
+.storage-write-review code {
+  background: var(--nl-side);
+  padding: var(--nl-s-3);
+  border-radius: var(--nl-r-sm);
+  color: var(--nl-text);
+}
+.storage-write-review p {
+  margin: 0;
+  line-height: var(--nl-leading-prose);
+  text-wrap: pretty;
+}
+.storage-workspace .source-row-actions,
+.storage-workspace .source-list,
+.storage-workspace .source-directory,
+.storage-workspace .nl-banner > p {
+  min-width: 0;
+}
+@media (min-width: 1280px) {
+  .storage-workspace .source-list:has(.source-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 9% 16% max-content;
+    column-gap: var(--nl-s-4);
+  }
+  .storage-workspace .source-list:has(.source-row) > * {
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+  }
+  .storage-workspace .source-list-head > span:last-child {
+    text-align: end;
+  }
+}

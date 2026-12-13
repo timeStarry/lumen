@@ -18,7 +18,12 @@ CARGO_RESULT = re.compile(
 ALLOWED_IGNORED_TESTS = {
     "credentials::native_test::windows_native_vault_roundtrip_cleans_up_its_entry",
     "watch::live::platform_events_for_a_new_photo_match_the_canonical_root",
+    "watch::live_import::indexed_import_does_not_rescan_but_later_external_files_do",
+    # Dedicated filesystem benchmarks use large temporary fixtures and run separately.
     "list_pages_on_a_hundred_thousand_photos",
+    "camera_card_without_sidecars_and_an_existing_archive",
+    "paired_card_with_equal_size_files_and_an_existing_archive",
+    "already_imported_card_with_distinct_file_sizes",
 }
 
 

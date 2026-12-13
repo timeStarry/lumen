@@ -1,15 +1,11 @@
 import { For, Show, createMemo } from 'solid-js';
 import { chooseDirectory, desktop } from '../api';
 import { bytes, type ImportItem, type OrganizeRules, type RenameMode } from '../model';
-import { companionGroupKey, renamePrefixError } from '../workspace';
+import { renamePrefixError } from '../workspace';
+import { extractImportItemDay, type ImportPlanStats } from './import-plan-stats';
 import { Button, Field, ListRow, Select, Switch, TextInput, Toggle } from '../ui';
 
-export { companionGroupKey };
 export { ImportLiveProgress, ImportPostActions } from './ImportExecution';
-
-export function isSelectableImportItem(item: ImportItem, includeLikely: boolean): boolean {
-  return item.status === 'pending' || (includeLikely && item.status === 'likely_duplicate');
-}
 
 export function DualBackupSection(props: {
   enabled: boolean;
@@ -26,11 +22,11 @@ export function DualBackupSection(props: {
   return (
     <>
       <ListRow
-        title="双盘同时备份到副盘"
-        description="主库复制校验通过后，同步逐字节校验写入副盘目录"
+        title="同时备份到副盘"
+        description="主库校验通过后，再写入并核对副盘副本。"
         control={
           <Switch
-            label="双盘同时备份到副盘"
+            label="同时备份到副盘"
             checked={props.enabled}
             onChange={props.onToggle}
             disabled={props.disabled}
@@ -207,71 +203,39 @@ export function RenameRuleSection(props: {
   );
 }
 
-function extractItemDay(item: ImportItem): string {
-  const iso = item.relative_path.match(/\b(\d{4}-\d{2}-\d{2})\b/);
-  if (iso) return iso[1];
-  const slash = item.relative_path.match(/\b(\d{4})\/(\d{2})\/(\d{2})\b/);
-  if (slash) return `${slash[1]}-${slash[2]}-${slash[3]}`;
-  if (item.relative_path.includes('unknown-date')) return '未知日期';
-  const dir = item.relative_path.indexOf('/');
-  return dir > 0 ? item.relative_path.slice(0, dir) : '全部文件';
-}
-
 export function ImportSelectionBar(props: {
   items: ImportItem[];
-  includeLikely: boolean;
+  stats: ImportPlanStats;
   selected: Set<string>;
   disabled?: boolean;
+  onToggleDay: (items: ImportItem[]) => void;
   onChange: (next: Set<string>) => void;
 }) {
-  const selectable = createMemo(() =>
-    props.items.filter((item) => isSelectableImportItem(item, props.includeLikely)),
-  );
+  const selectable = () => props.items;
   const dayBuckets = createMemo(() => {
     const map = new Map<string, ImportItem[]>();
     for (const item of selectable()) {
-      const day = extractItemDay(item);
+      const day = extractImportItemDay(item);
       const bucket = map.get(day) || [];
       bucket.push(item);
       map.set(day, bucket);
+      if (map.size > 8) return [];
     }
     return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
   });
-  const selectedStats = createMemo(() => {
-    let count = 0;
-    let totalBytes = 0;
-    for (const item of selectable()) {
-      if (props.selected.has(item.source)) {
-        count += 1;
-        totalBytes += item.size;
-      }
-    }
-    return { count, totalBytes };
-  });
-  function toggleDay(dayItems: ImportItem[]) {
-    const allChecked = dayItems.every((item) => props.selected.has(item.source));
-    const groups = new Set(dayItems.map((item) => companionGroupKey(item.source)));
-    const next = new Set(props.selected);
-    for (const item of selectable()) {
-      if (!groups.has(companionGroupKey(item.source))) continue;
-      if (allChecked) next.delete(item.source);
-      else next.add(item.source);
-    }
-    props.onChange(next);
-  }
   return (
     <Show when={selectable().length > 0}>
       <div class="import-selection-bar" aria-label="勾选要导入的照片">
         <div class="import-selection-top">
           <span class="import-selection-summary">
-            已勾选 <b>{selectedStats().count}</b> / {selectable().length} 项 ·{' '}
-            {bytes(selectedStats().totalBytes)}
+            已勾选 <b>{props.stats.selectedCount}</b> / {selectable().length} 项 ·{' '}
+            {bytes(props.stats.selectedBytes)}
           </span>
           <div class="import-inline-controls">
             <Button
               size="sm"
               variant="ghost"
-              disabled={props.disabled || selectedStats().count === selectable().length}
+              disabled={props.disabled || props.stats.selectedCount === selectable().length}
               onClick={() => props.onChange(new Set(selectable().map((item) => item.source)))}
             >
               全选待导入
@@ -279,21 +243,21 @@ export function ImportSelectionBar(props: {
             <Button
               size="sm"
               variant="ghost"
-              disabled={props.disabled || selectedStats().count === 0}
+              disabled={props.disabled || props.stats.selectedCount === 0}
               onClick={() => props.onChange(new Set())}
             >
               取消全选
             </Button>
           </div>
         </div>
-        <Show when={dayBuckets().length > 1}>
-          <div class="import-day-pills" role="group" aria-label="按拍摄日勾选">
+        <Show when={dayBuckets().length > 1 && dayBuckets().length <= 8}>
+          <div class="import-day-pills" role="group" aria-label="按归档日期勾选">
             <For each={dayBuckets()}>
               {([day, dayItems]) => (
                 <Toggle
                   pressed={dayItems.every((item) => props.selected.has(item.source))}
                   disabled={props.disabled}
-                  onChange={() => toggleDay(dayItems)}
+                  onChange={() => props.onToggleDay(dayItems)}
                 >
                   {day} ({dayItems.length})
                 </Toggle>

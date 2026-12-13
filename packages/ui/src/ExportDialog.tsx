@@ -281,7 +281,7 @@ export default function ExportDialog(props: {
         </Field>
 
         <Field label="导出文件命名" error={prefixErr() || undefined}>
-          {(id) => (
+          {(id, describedBy) => (
             <>
               <Select
                 id={id}
@@ -299,6 +299,7 @@ export default function ExportDialog(props: {
                 <TextInput
                   size="sm"
                   aria-label="导出命名前缀"
+                  aria-describedby={describedBy}
                   value={recipe().customPrefix}
                   invalid={!!prefixErr()}
                   onInput={(e) => patchRecipe({ customPrefix: e.currentTarget.value })}

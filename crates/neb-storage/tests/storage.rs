@@ -82,6 +82,14 @@ fn server(
     body: impl Into<String>,
     inspect: impl FnOnce(String) + Send + 'static,
 ) -> (String, std::thread::JoinHandle<()>) {
+    server_response("200 OK", body, inspect)
+}
+
+fn server_response(
+    status: &'static str,
+    body: impl Into<String>,
+    inspect: impl FnOnce(String) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
     let body = body.into();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -117,9 +125,31 @@ fn server(
             request.extend_from_slice(&buffer[..count]);
         }
         inspect(String::from_utf8(request).unwrap());
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
     (format!("http://{address}"), handle)
+}
+
+#[test]
+fn full_sidecar_reads_reject_partial_responses_even_if_the_status_is_ok() {
+    let data = tempfile::tempdir().unwrap();
+    let mut registry = StorageRegistry::open(data.path()).unwrap();
+    for status in [
+        "206 Partial Content",
+        "200 OK\r\nContent-Range: bytes 0-3/8",
+    ] {
+        let (endpoint, thread) = server_response(status, "part", |request| {
+            assert!(request.starts_with("GET /photo.xmp HTTP/1.1"));
+        });
+        let config = registry.add(request("webdav", &endpoint)).unwrap();
+        let browser = registry.open_browser(&config.id).unwrap();
+        let error = browser.read_sidecar("photo.xmp", 1024).unwrap_err();
+        assert!(
+            error.to_string().contains("complete storage object"),
+            "{error:#}"
+        );
+        thread.join().unwrap();
+    }
 }
 
 #[test]

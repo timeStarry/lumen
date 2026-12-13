@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createUndoHistory } from '../src/undo';
 import {
   CHECK_INTERVAL_MS,
   FIRST_CHECK_DELAY_MS,
@@ -26,8 +27,9 @@ function fakeEffects(overrides: Partial<UpdateEffects> = {}) {
     check: vi.fn(async (): Promise<AvailableUpdate | null> => null),
     prepare: vi.fn(async () => {
       calls.push('prepare');
-      return { cancelled_jobs: 0, pending_writes: 0, timed_out: false };
+      return { cancelled_jobs: 0, pending_writes: 0, timed_out: false, ticket: 'ready' };
     }),
+    resume: vi.fn(async (_ticket: string) => true),
     relaunch: vi.fn(async () => {
       calls.push('relaunch');
     }),
@@ -208,19 +210,105 @@ describe('update controller', () => {
     expect(calls).toEqual(['download', 'prepare', 'install', 'relaunch']);
   });
 
-  it('prepare failure or timeout does not block installation', async () => {
+  it.each([
+    ['timeout', { timed_out: true, pending_writes: 0, ticket: null }],
+    ['pending writes', { timed_out: false, pending_writes: 2, ticket: null }],
+    ['missing receipt', { timed_out: false, pending_writes: 0 }],
+    ['malformed reply', undefined],
+    ['rejection', new Error('busy')],
+  ])('defers installation on %s and retries the same download', async (_, first) => {
+    const available = update(async () => {});
+    let attempt = 0;
     const { effects } = fakeEffects({
-      check: vi.fn(async () => update(async () => undefined)),
-      prepare: vi.fn(async () => {
-        throw new Error('busy');
-      }),
+      check: async () => available,
+      prepare: async () => {
+        if (attempt++ === 0) {
+          if (first instanceof Error) throw first;
+          return first;
+        }
+        return { timed_out: false, pending_writes: 0, ticket: 'second' };
+      },
     });
     const controller = createUpdateController(effects);
     await controller.start();
     await controller.checkNow();
     await controller.install();
+    expect(available.install).not.toHaveBeenCalled();
+    expect(effects.relaunch).not.toHaveBeenCalled();
+    expect(controller.state()).toMatchObject({ kind: 'available', error: expect.any(String) });
+    await controller.install();
+    expect(available.download).toHaveBeenCalledTimes(1);
+    expect(available.install).toHaveBeenCalledTimes(1);
     expect(effects.relaunch).toHaveBeenCalledTimes(1);
-    expect(controller.state()).toEqual({ kind: 'installing', version: '0.2.0' });
+    expect(effects.resume).toHaveBeenCalledWith('second');
+  });
+
+  it('keeps the current viewer open if it appeared while checking the service', async () => {
+    let viewing = false;
+    const available = update(async () => {});
+    const { effects } = fakeEffects({
+      check: async () => available,
+      prepare: async () => {
+        viewing = true;
+        return { timed_out: false, pending_writes: 0, ticket: 'guard' };
+      },
+    });
+    const controller = createUpdateController(effects);
+    controller.watchActivity({
+      overlay: () => viewing,
+      busy: () => '',
+      tasks: { running: () => [] },
+    });
+    await controller.start();
+    await controller.checkNow();
+    await controller.install();
+    expect(available.install).not.toHaveBeenCalled();
+    expect(controller.state()).toMatchObject({
+      kind: 'available',
+      error: expect.stringContaining('查看器'),
+    });
+    expect(effects.resume).toHaveBeenCalledWith('guard');
+  });
+
+  it('does not launch the installer twice after a relaunch error', async () => {
+    const available = update(async () => {});
+    const { effects } = fakeEffects({
+      check: async () => available,
+      relaunch: vi.fn().mockRejectedValueOnce(new Error('restart')).mockResolvedValue(undefined),
+    });
+    const controller = createUpdateController(effects);
+    await controller.start();
+    await controller.checkNow();
+    await controller.install();
+    expect(controller.state()).toMatchObject({ kind: 'available', restartOnly: true });
+    await controller.checkNow();
+    await controller.install();
+    expect(available.download).toHaveBeenCalledTimes(1);
+    expect(available.install).toHaveBeenCalledTimes(1);
+    expect(effects.relaunch).toHaveBeenCalledTimes(2);
+  });
+
+  it('releases replaced native handles and closes late checks after disposal', async () => {
+    const first = { ...update(async () => {}), close: vi.fn(async () => {}) };
+    const late = { ...update(async () => {}), close: vi.fn(async () => {}) };
+    const gate = deferred<AvailableUpdate>();
+    const { effects } = fakeEffects({
+      check: vi
+        .fn()
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(null)
+        .mockReturnValueOnce(gate.promise),
+    });
+    const controller = createUpdateController(effects);
+    await controller.start();
+    await controller.checkNow();
+    await controller.checkNow();
+    expect(first.close).toHaveBeenCalledOnce();
+    const pending = controller.checkNow();
+    controller.dispose();
+    gate.resolve(late);
+    await pending;
+    expect(late.close).toHaveBeenCalledOnce();
   });
 
   it('interrupted download returns to available with error', async () => {
@@ -236,7 +324,7 @@ describe('update controller', () => {
     expect(controller.state()).toMatchObject({
       kind: 'available',
       version: '0.2.0',
-      error: 'reset',
+      error: '更新下载失败，请重试。reset',
     });
     expect(effects.relaunch).not.toHaveBeenCalled();
     expect(effects.prepare).not.toHaveBeenCalled();
@@ -259,7 +347,7 @@ describe('update controller', () => {
       ),
       prepare: vi.fn(async () => {
         prepared = true;
-        return { cancelled_jobs: 0, pending_writes: 0, timed_out: false };
+        return { cancelled_jobs: 0, pending_writes: 0, timed_out: false, ticket: 'ready' };
       }),
     });
     const controller = createUpdateController(effects);
@@ -286,9 +374,10 @@ describe('update controller', () => {
       version: '0.2.0',
       notes: '修复若干问题',
       date: '2026-11-07T00:00:00Z',
-      error: 'installer failed',
+      error: '安装失败，请重试。installer failed',
     });
     expect(effects.prepare).toHaveBeenCalledTimes(1);
+    expect(effects.resume).toHaveBeenCalledWith('ready');
     expect(effects.relaunch).not.toHaveBeenCalled();
     await controller.install();
     expect(available.download).toHaveBeenCalledTimes(2);
@@ -390,6 +479,7 @@ describe('update controller with a malformed support answer', () => {
       support: async () => null as unknown as { supported: boolean; kind: string },
       check: async () => null,
       prepare: async () => undefined,
+      resume: async () => false,
       relaunch: async () => undefined,
       now: () => 0,
       setTimer: () => () => undefined,
@@ -399,4 +489,51 @@ describe('update controller with a malformed support answer', () => {
     await expect(controller.start()).resolves.toBeUndefined();
     expect(controller.state()).toEqual({ kind: 'unsupported', reason: 'unsupported_platform' });
   });
+});
+
+it('cannot install between two mark chunks, during an undo or during batch edits', async () => {
+  const finishDownload = deferred();
+  const finishBatch = deferred();
+  const finishUndo = deferred();
+  const available = update(() => finishDownload.promise);
+  const { effects } = fakeEffects({ check: async () => available });
+  const controller = createUpdateController(effects);
+  const history = createUndoHistory();
+  let editing = false;
+  controller.watchActivity({
+    history,
+    batchEditing: () => editing,
+    overlay: () => false,
+    busy: () => '',
+    tasks: { running: () => [] },
+  });
+  await controller.start();
+  await controller.checkNow();
+  const attempt = controller.install();
+  const first = history.ordered(async () => {});
+  const second = history.ordered(() => finishBatch.promise);
+  await first;
+  expect(history.pending()).toBe(true);
+  finishDownload.resolve();
+  await attempt;
+  expect(controller.state()).toMatchObject({
+    kind: 'available',
+    error: expect.stringContaining('仍有操作'),
+  });
+  finishBatch.resolve();
+  await second;
+  expect(history.pending()).toBe(false);
+  history.push({ label: '评分', revert: () => finishUndo.promise });
+  const reverting = history.undo();
+  await controller.install();
+  finishUndo.resolve();
+  await reverting;
+  editing = true;
+  await controller.install();
+  expect(effects.prepare).not.toHaveBeenCalled();
+  expect(available.install).not.toHaveBeenCalled();
+  editing = false;
+  await controller.install();
+  expect(available.download).toHaveBeenCalledOnce();
+  expect(available.install).toHaveBeenCalledOnce();
 });

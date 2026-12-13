@@ -2,7 +2,6 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-j
 import {
   chooseDirectory,
   desktop,
-  execute,
   readPregenerate,
   writePregenerate,
   readWatchLibraries,
@@ -19,7 +18,8 @@ import {
   type PairEditTarget,
   type SaveDestinationMode,
 } from './edit-preferences';
-import type { XmpPolicy } from './model';
+import { separateViewer, setSeparateViewer } from './library/viewer-opening';
+import XmpPolicySettings from './settings/XmpPolicySettings';
 import Icon from './Icon';
 import {
   Button,
@@ -81,6 +81,7 @@ function BrowsingSettings() {
   const [defaultSort, setDefaultSort] = createSignal<LibrarySortPreference>(
     readDefaultLibrarySort(),
   );
+  const [ownWindow, setOwnWindow] = createSignal(separateViewer());
   const [autoMode, setAutoMode] = createSignal<AutoAdvanceMode>(readAutoAdvanceMode());
   const [prefetchMode, setPrefetchMode] = createSignal<ViewerPrefetchMode>(
     readViewerPrefetchMode(),
@@ -91,6 +92,7 @@ function BrowsingSettings() {
   const [fades, setFades] = createSignal(readOverlayFades(localStorage));
   onMount(() => {
     const syncPrefs = () => {
+      setOwnWindow(separateViewer());
       setAutoMode(readAutoAdvanceMode());
       setDefaultSort(readDefaultLibrarySort());
       setPrefetchMode(readViewerPrefetchMode());
@@ -108,10 +110,28 @@ function BrowsingSettings() {
     <>
       <Group title="查看与选片">
         <ListRow
+          data-setting-id="browsing-viewer-window"
+          title="在独立窗口中查看照片"
+          description={desktop
+            ? '从图片库预览、选片或从导入结果开始选片时打开新窗口。右键照片可临时换一种打开方式。'
+            : '桌面版支持独立窗口。此处使用当前窗口。'}
+          control={
+            <Switch
+              label="在独立窗口中查看照片"
+              checked={desktop && ownWindow()}
+              disabled={!desktop}
+              onChange={(value) => {
+                setSeparateViewer(value);
+                setOwnWindow(value);
+              }}
+            />
+          }
+        />
+        <ListRow
           data-setting-id="browsing-prefetch"
           title="查看器预加载"
           labelFor="viewer-prefetch-mode"
-          description="看图与选片时沿翻页方向提前解码后续照片（远端库仅预取轻量预览帧），切换几乎零等待。"
+          description="沿翻页方向提前加载后续照片，网络图库仅预取轻量预览。"
           control={
             <Select
               id="viewer-prefetch-mode"
@@ -246,11 +266,7 @@ function BrowsingSettings() {
 
 function EditAndExportSettings() {
   const [prefs, setPrefs] = createSignal<EditSavePreferences>(readEditSavePreferences());
-  const [xmpAutoWrite, setXmpAutoWrite] = createSignal(true);
   onMount(() => {
-    void execute<XmpPolicy>('xmp.policy.get')
-      .then((res) => setXmpAutoWrite(res?.auto_write ?? true))
-      .catch(() => undefined);
     const sync = () => setPrefs(readEditSavePreferences());
     window.addEventListener('storage', sync);
     window.addEventListener(EDIT_PREFS_CHANGED_EVENT, sync);
@@ -284,23 +300,7 @@ function EditAndExportSettings() {
             />
           }
         />
-        <ListRow
-          data-setting-id="edit-xmp-sync"
-          title="自动同步 .xmp 伴随文件"
-          description="修改本地或远端存储（WebDAV / S3）照片的星级、旗标或裁剪时自动无损更新同名 .xmp（完整保留 Lightroom / Camera Raw 原有显影参数，绝不改动原片）。"
-          control={
-            <Switch
-              label="自动同步 .xmp 伴随文件"
-              checked={xmpAutoWrite()}
-              onChange={(value) => {
-                setXmpAutoWrite(value);
-                void execute('xmp.policy.set', { auto_write: value }).catch(() =>
-                  setXmpAutoWrite(!value),
-                );
-              }}
-            />
-          }
-        />
+        <XmpPolicySettings />
       </Group>
       <Group title="导出成片（JPEG）">
         <ListRow

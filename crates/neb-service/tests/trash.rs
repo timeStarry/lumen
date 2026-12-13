@@ -49,6 +49,8 @@ fn trashing_moves_a_raw_jpeg_pair_hides_it_and_undo_restores_marks() {
     fs::write(photos.path().join("DSC_1.jpg"), b"not really jpeg").unwrap();
     let svc = Service::open(data.path()).unwrap();
     let library = library(&svc, photos.path());
+    svc.execute("library.update", json!({"id":library,"pair_raw_jpeg":true}))
+        .unwrap();
     let jpeg = id_of(&svc, &library, "DSC_1.jpg");
     svc.execute("asset.rate", json!({"id":jpeg,"rating":4}))
         .unwrap();
@@ -76,9 +78,10 @@ fn trashing_moves_a_raw_jpeg_pair_hides_it_and_undo_restores_marks() {
         fs::read(photos.path().join("DSC_1.jpg")).unwrap(),
         b"not really jpeg"
     );
+    assert_eq!(listed(&svc, &library), ["DSC_1.jpg", "keep.ppm"]);
     assert_eq!(
-        listed(&svc, &library),
-        ["DSC_1.jpg", "DSC_1.nef", "keep.ppm"]
+        fs::read(photos.path().join("DSC_1.nef")).unwrap(),
+        b"not really raw"
     );
     let back = svc.execute("asset.get", json!({"id":jpeg})).unwrap();
     assert_eq!(
@@ -97,12 +100,46 @@ fn a_file_put_back_outside_the_app_returns_on_the_next_scan() {
     let id = id_of(&svc, &library, "a.ppm");
     svc.execute("asset.rate", json!({"id":id,"rating":5}))
         .unwrap();
-    svc.execute("asset.trash", json!({"ids":[id]})).unwrap();
+    let moved = svc.execute("asset.trash", json!({"ids":[id]})).unwrap();
+    assert_eq!(moved["trashed"], json!([id]));
     assert!(listed(&svc, &library).is_empty());
-    // Like Finder's Put Back: the same file reappears at the same path.
-    fs::write(photos.path().join("a.ppm"), PHOTO).unwrap();
-    svc.execute("library.scan", json!({"library_id":library}))
+
+    // A copy is not a system restore even when its bytes match. Preserve
+    // both the new file and the original receipt until the user resolves it.
+    let original = photos.path().join("a.ppm");
+    fs::write(&original, PHOTO).unwrap();
+    let conflict = svc
+        .execute("library.scan", json!({"library_id":library}))
         .unwrap();
+    assert!(conflict["errors"][0]["message"]
+        .as_str()
+        .is_some_and(|message| message.starts_with("E_CONFLICT")));
+    assert!(listed(&svc, &library).is_empty());
+    assert_eq!(fs::read(&original).unwrap(), PHOTO);
+    let copy = data.path().join("copy.ppm");
+    fs::rename(&original, &copy).unwrap();
+
+    // Ask the OS to put back the real original without updating the catalog.
+    // Private receipts must never travel through the public service response.
+    let db = rusqlite::Connection::open_with_flags(
+        data.path().join("catalog/catalog.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let receipt: String = db
+        .query_row(
+            "SELECT trash_path FROM assets WHERE id=?1 AND trashed_at IS NOT NULL",
+            [id.as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    neb_core::recycle::put_back(&original, Some(std::path::Path::new(&receipt))).unwrap();
+    let restored = svc
+        .execute("library.scan", json!({"library_id":library}))
+        .unwrap();
+    assert_eq!(restored["errors"], json!([]));
+    assert_eq!(fs::read(&original).unwrap(), PHOTO);
+    assert_eq!(fs::read(&copy).unwrap(), PHOTO);
     assert_eq!(listed(&svc, &library), ["a.ppm"]);
     let back = svc.execute("asset.get", json!({"id":id})).unwrap();
     assert_eq!(back["rating"], 5);
@@ -116,4 +153,40 @@ fn unknown_photos_are_refused() {
         .execute("asset.trash", json!({"ids":["no-such-photo"]}))
         .unwrap_err();
     assert_eq!(error.code, "E_NOT_FOUND");
+}
+
+#[test]
+fn stale_undo_cannot_reverse_a_later_move_of_the_same_original() {
+    let data = tempfile::tempdir().unwrap();
+    let photos = tempfile::tempdir().unwrap();
+    let original = photos.path().join("a.ppm");
+    fs::write(&original, PHOTO).unwrap();
+    let first = Service::open(data.path()).unwrap();
+    let library = library(&first, photos.path());
+    let id = id_of(&first, &library, "a.ppm");
+    let old = first.execute("asset.trash", json!({"ids":[id]})).unwrap();
+    let second = Service::open(data.path()).unwrap();
+    let restore = |client: &Service, expected: &Value| {
+        client.execute("asset.restore", json!({"ids":[id], "expected":expected}))
+    };
+    assert_eq!(restore(&second, &json!({})).unwrap_err().code, "E_INVALID");
+    assert!(!original.exists());
+    assert_eq!(
+        restore(&second, &old["tokens"]).unwrap()["restored"],
+        json!([id])
+    );
+    let current = second.execute("asset.trash", json!({"ids":[id]})).unwrap();
+    assert_ne!(old["tokens"], current["tokens"]);
+    let stale = restore(&first, &old["tokens"]).unwrap();
+    assert_eq!(stale["restored"], json!([]));
+    assert!(stale["failed"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("E_CONFLICT"));
+    assert!(!original.exists());
+    assert_eq!(
+        restore(&second, &current["tokens"]).unwrap()["restored"],
+        json!([id])
+    );
+    assert_eq!(fs::read(original).unwrap(), PHOTO);
 }

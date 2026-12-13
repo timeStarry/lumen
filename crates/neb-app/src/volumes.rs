@@ -111,6 +111,12 @@ mod platform {
                 6 => ("ram", false),
                 _ => ("unknown", false),
             };
+            // Querying labels and capacity can block on a disconnected share.
+            // Keep mapped roots discoverable without opening the remote volume.
+            if !matches!(drive_type, 2 | 3 | 5 | 6) {
+                result.push(volume(path, String::new(), kind, false, None));
+                continue;
+            }
             let mut name = [0u16; 1024];
             // SAFETY: name is writable; other optional outputs are explicitly null.
             let named = unsafe {

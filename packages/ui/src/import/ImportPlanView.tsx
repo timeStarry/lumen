@@ -1,8 +1,10 @@
-import { For, Show, createMemo, createSignal } from 'solid-js';
+import { Show, createMemo } from 'solid-js';
 import { bytes, type ImportItem, type ImportPlan } from '../model';
-import { dateSourceName } from '../workspace';
-import { Badge, Button, Checkbox, EmptyState, Segmented } from '../ui';
-import { ImportSelectionBar, isSelectableImportItem } from './ImportExtras';
+import { EmptyState, Segmented } from '../ui';
+import ImportReviewRows from './ImportReviewRows';
+import { groupReviewDays } from './review-window';
+import { ImportSelectionBar } from './ImportExtras';
+import type { importSelection } from './review-state';
 import {
   classifyImportItemKind,
   computeImportPlanStats,
@@ -21,18 +23,6 @@ export {
   type ReviewFilter,
 };
 
-const INITIAL_DAY_LIMIT = 48;
-
-function fileExtensionLabel(path: string): string {
-  const dot = path.lastIndexOf('.');
-  return dot >= 0 ? path.slice(dot + 1).toUpperCase().slice(0, 6) : 'FILE';
-}
-
-function splitRelativePath(path: string): [string, string] {
-  const idx = path.lastIndexOf('/');
-  return idx < 0 ? ['', path] : [path.slice(0, idx), path.slice(idx + 1)];
-}
-
 export default function ImportPlanView(props: {
   plan: ImportPlan;
   filter: ReviewFilter;
@@ -42,14 +32,14 @@ export default function ImportPlanView(props: {
   statusName: (status: string) => string;
   onFilterChange: (next: ReviewFilter) => void;
   onSelectedChange: (next: Set<string>) => void;
-  onToggleItem: (sourcePath: string, checked: boolean) => void;
+  choices: ReturnType<typeof importSelection>;
+  stats: ImportPlanStats;
 }) {
-  const [expandedDays, setExpandedDays] = createSignal<Set<string>>(new Set());
-  const [collapsedDays, setCollapsedDays] = createSignal<Set<string>>(new Set());
-
-  const stats = createMemo(() =>
-    computeImportPlanStats(props.plan.items || [], props.selectedSources, props.includeLikely),
-  );
+  const stats = () => props.stats;
+  const required = createMemo(() => props.choices.required(props.selectedSources));
+  function select(paths: string[], checked: boolean) {
+    props.onSelectedChange(props.choices.select(props.selectedSources, paths, checked));
+  }
 
   const tabs = createMemo((): { value: ReviewFilter; label: string }[] => {
     const s = stats();
@@ -61,33 +51,9 @@ export default function ImportPlanView(props: {
     ];
   });
 
-  const visibleItems = createMemo(() =>
-    (props.plan.items || []).filter(
-      (item) =>
-        props.filter === 'all' ||
-        (props.filter === 'pending' && item.status === 'pending') ||
-        (props.filter === 'existing' && item.status === 'duplicate') ||
-        (props.filter === 'likely' && item.status === 'likely_duplicate'),
-    ),
+  const groupedByDay = createMemo(() =>
+    groupReviewDays(props.plan.items, props.filter, props.includeLikely),
   );
-
-  const groupedByDay = createMemo(() => {
-    const map = new Map<string, { items: ImportItem[]; bytes: number; selectable: ImportItem[] }>();
-    for (const item of visibleItems()) {
-      const day = extractImportItemDay(item);
-      let entry = map.get(day);
-      if (!entry) {
-        entry = { items: [], bytes: 0, selectable: [] };
-        map.set(day, entry);
-      }
-      entry.items.push(item);
-      entry.bytes += item.size;
-      if (isSelectableImportItem(item, props.includeLikely)) {
-        entry.selectable.push(item);
-      }
-    }
-    return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
-  });
 
   const formatBreakdown = createMemo(() => {
     const k = stats().byKind;
@@ -102,55 +68,20 @@ export default function ImportPlanView(props: {
   function toggleDaySelect(selectable: ImportItem[]) {
     if (!selectable.length) return;
     const allChecked = selectable.every((item) => props.selectedSources.has(item.source));
-    for (const item of selectable) {
-      props.onToggleItem(item.source, !allChecked);
-    }
-  }
-
-  function toggleDayCollapse(day: string) {
-    setCollapsedDays((prev) => {
-      const next = new Set(prev);
-      if (next.has(day)) next.delete(day);
-      else next.add(day);
-      return next;
-    });
-  }
-
-  function expandDayFully(day: string) {
-    setExpandedDays((prev) => {
-      const next = new Set(prev);
-      next.add(day);
-      return next;
-    });
+    select(
+      selectable.map((item) => item.source),
+      !allChecked,
+    );
   }
 
   return (
     <section class="import-review-main" aria-label="导入计划">
-      <div class="import-stats-grid" aria-label="导入统计概览">
-        <div class="import-stat-card">
-          <span class="import-stat-label">待导入新文件</span>
-          <strong class="import-stat-value">
-            {stats().selectedCount} 项 · {bytes(stats().selectedBytes)}
-          </strong>
-          <span class="import-stat-sub">
-            共发现 {stats().totalCount} 项，其中新文件 {stats().pendingCount} 项
-          </span>
-        </div>
-        <div class="import-stat-card">
-          <span class="import-stat-label">类型分布</span>
-          <strong class="import-stat-value">{formatBreakdown()}</strong>
-          <span class="import-stat-sub">
-            {stats().dateRange !== '—' ? `拍摄跨度 ${stats().dateRange}` : '按当前整理规则归档'}
-          </span>
-        </div>
-        <div class="import-stat-card">
-          <span class="import-stat-label">去重与跳过</span>
-          <strong class="import-stat-value">
-            {stats().existingCount} 项已在库中
-            <Show when={stats().likelyCount > 0}> · {stats().likelyCount} 项疑似重复</Show>
-          </strong>
-          <span class="import-stat-sub">原卡文件只读不删，同名异内容自动避让</span>
-        </div>
+      <div class="import-plan-summary" aria-label="导入统计概览">
+        <h2>核对文件</h2>
+        <Show when={stats().dateRange !== '—'}>
+          <span>归档日期 {stats().dateRange}</span>
+        </Show>
+        <span>{formatBreakdown()}</span>
       </div>
 
       <div class="import-filter-row">
@@ -164,8 +95,9 @@ export default function ImportPlanView(props: {
       </div>
 
       <ImportSelectionBar
-        items={props.plan.items}
-        includeLikely={props.includeLikely}
+        items={props.choices.selectable}
+        stats={stats()}
+        onToggleDay={toggleDaySelect}
         selected={props.selectedSources}
         disabled={props.disabled}
         onChange={props.onSelectedChange}
@@ -175,142 +107,16 @@ export default function ImportPlanView(props: {
         when={groupedByDay().length > 0}
         fallback={<EmptyState icon="photo" title="没有符合条件的文件" />}
       >
-        <div class="import-day-groups" role="list" aria-label="导入文件列表">
-          <For each={groupedByDay()}>
-            {([day, group]) => {
-              const isCollapsed = () => collapsedDays().has(day);
-              const isExpanded = () => expandedDays().has(day);
-              const shownItems = () =>
-                isExpanded() ? group.items : group.items.slice(0, INITIAL_DAY_LIMIT);
-              const hiddenCount = () => Math.max(0, group.items.length - shownItems().length);
-              const allDaySelected = () =>
-                group.selectable.length > 0 &&
-                group.selectable.every((item) => props.selectedSources.has(item.source));
-
-              return (
-                <div class="import-day-section" role="listitem">
-                  <div class="import-day-header">
-                    <div class="import-day-header-left">
-                      <Show when={group.selectable.length > 0}>
-                        <Checkbox
-                          checked={allDaySelected()}
-                          disabled={props.disabled}
-                          onChange={() => toggleDaySelect(group.selectable)}
-                        >
-                          <span class="visually-hidden">选择 {day}</span>
-                        </Checkbox>
-                      </Show>
-                      <button
-                        type="button"
-                        class="import-day-toggle"
-                        aria-expanded={!isCollapsed()}
-                        onClick={() => toggleDayCollapse(day)}
-                      >
-                        <b>{day}</b>
-                        <span>
-                          {group.items.length} 项 · {bytes(group.bytes)}
-                        </span>
-                      </button>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => toggleDayCollapse(day)}
-                    >
-                      {isCollapsed() ? '展开' : '收起'}
-                    </Button>
-                  </div>
-
-                  <Show when={!isCollapsed()}>
-                    <div class="import-item-grid">
-                      <For each={shownItems()}>
-                        {(item) => {
-                          const selectable = () =>
-                            isSelectableImportItem(item, props.includeLikely);
-                          const checked = () => props.selectedSources.has(item.source);
-                          const kind = () => classifyImportItemKind(item);
-                          const parts = () => splitRelativePath(item.relative_path);
-                          return (
-                            <div
-                              class="import-item-card"
-                              classList={{
-                                'is-selected': selectable() && checked(),
-                                'is-muted': !selectable(),
-                              }}
-                              title={item.source}
-                            >
-                              <div class="import-item-card-top">
-                                <Show
-                                  when={selectable()}
-                                  fallback={<span class="import-item-check-spacer" />}
-                                >
-                                  <Checkbox
-                                    checked={checked()}
-                                    disabled={props.disabled}
-                                    onChange={(val) => props.onToggleItem(item.source, val)}
-                                  >
-                                    <span class="visually-hidden">{item.relative_path}</span>
-                                  </Checkbox>
-                                </Show>
-                                <span class={`import-ext-tag kind-${kind()}`}>
-                                  {fileExtensionLabel(item.relative_path)}
-                                </span>
-                                <span class="import-item-size">{bytes(item.size)}</span>
-                              </div>
-                              <div class="import-item-card-body">
-                                <b class="import-item-name">{parts()[1]}</b>
-                                <Show when={parts()[0]}>
-                                  <small class="import-item-dir">{parts()[0]}</small>
-                                </Show>
-                              </div>
-                              <div class="import-item-card-foot">
-                                <Show
-                                  when={
-                                    item.date_source === 'modified_time' ||
-                                    item.date_source === 'unknown'
-                                  }
-                                  fallback={<span />}
-                                >
-                                  <em class={`date-source ${item.date_source}`}>
-                                    {dateSourceName(item.date_source)}
-                                  </em>
-                                </Show>
-                                <Badge
-                                  tone={
-                                    item.status === 'pending'
-                                      ? 'info'
-                                      : item.status === 'likely_duplicate'
-                                        ? 'warn'
-                                        : item.status === 'failed'
-                                          ? 'reject'
-                                          : 'neutral'
-                                  }
-                                >
-                                  {props.statusName(item.status)}
-                                </Badge>
-                              </div>
-                            </div>
-                          );
-                        }}
-                      </For>
-                    </div>
-                    <Show when={hiddenCount() > 0}>
-                      <div class="import-day-more">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => expandDayFully(day)}
-                        >
-                          展开 {day} 其余 {hiddenCount()} 项
-                        </Button>
-                      </div>
-                    </Show>
-                  </Show>
-                </div>
-              );
-            }}
-          </For>
-        </div>
+        <ImportReviewRows
+          days={groupedByDay()}
+          selected={props.selectedSources}
+          required={required()}
+          includeLikely={props.includeLikely}
+          disabled={props.disabled}
+          statusName={props.statusName}
+          onToggleDay={toggleDaySelect}
+          onToggle={(item, checked) => select([item.source], checked)}
+        />
       </Show>
     </section>
   );

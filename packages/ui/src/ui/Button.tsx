@@ -1,6 +1,7 @@
 import { Show, splitProps, type JSX } from 'solid-js';
 import Icon, { type IconName } from '../Icon';
 import Spinner from './Spinner';
+import { ariaShortcut } from '../keymap';
 import './Button.css';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -12,9 +13,11 @@ export default function Button(
     size?: ButtonSize;
     icon?: IconName;
     busy?: boolean;
+    shortcut?: string;
   },
 ) {
   const [own, rest] = splitProps(props, [
+    'shortcut',
     'variant',
     'size',
     'icon',
@@ -30,6 +33,11 @@ export default function Button(
       type={own.type ?? 'button'}
       disabled={own.disabled || own.busy}
       aria-busy={own.busy || undefined}
+      {...(own.shortcut ? {
+        'aria-keyshortcuts': ariaShortcut(own.shortcut),
+        'data-kbd': own.shortcut,
+        'data-tooltip': rest['aria-label'],
+      } : {})}
       class={`nl-btn nl-btn--${own.variant ?? 'secondary'} nl-btn--${own.size ?? 'md'}${own.class ? ` ${own.class}` : ''}`}
     >
       <Show

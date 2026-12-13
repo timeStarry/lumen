@@ -1,6 +1,7 @@
-import { For, Show, createResource, createSignal } from 'solid-js';
+import { For, Show, createResource } from 'solid-js';
 import { execute } from '../api';
-import { errorMessage, type Asset, type ColorLabel } from '../model';
+import type { Asset, ColorLabel } from '../model';
+import { createKeywordEditor, type KeywordsUpdated } from './keyword-editor';
 import { COLOR_LABEL_NAMES } from '../undo';
 import { Button, Chip, TextInput } from '../ui';
 import './KeywordSection.css';
@@ -47,12 +48,8 @@ export function ColorLabelDots(props: {
 export default function KeywordSection(props: {
   asset: Asset;
   disabled?: boolean;
-  onUpdated?: (keywords: string[]) => void;
+  onUpdated?: KeywordsUpdated;
 }) {
-  const [draft, setDraft] = createSignal('');
-  const [saving, setSaving] = createSignal(false);
-  const [error, setError] = createSignal('');
-
   const [libraryKeywords, { refetch }] = createResource(
     () => props.asset.library_id,
     async (libraryId) => {
@@ -67,6 +64,12 @@ export default function KeywordSection(props: {
     },
   );
 
+  const { draft, setDraft, saving, error, mutateKeywords, submitDraft } = createKeywordEditor({
+    assetId: () => props.asset.id,
+    disabled: () => !!props.disabled,
+    updated: () => props.onUpdated,
+    refresh: () => void refetch(),
+  });
   const keywords = () => props.asset.keywords || [];
 
   const suggestions = () => {
@@ -76,36 +79,6 @@ export default function KeywordSection(props: {
       .filter((item) => !owned.has(item.path) && (!q || item.path.toLowerCase().includes(q)))
       .slice(0, 6);
   };
-
-  async function mutateKeywords(add: string[], remove: string[]) {
-    if (saving()) return;
-    setSaving(true);
-    setError('');
-    try {
-      const res = await execute<{ keywords: string[] }>('asset.keywords.set', {
-        ids: [props.asset.id],
-        add,
-        remove,
-      });
-      props.onUpdated?.(res.keywords);
-      void refetch();
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function submitDraft(event?: Event) {
-    event?.preventDefault();
-    const parts = draft()
-      .split(/[,，;；]+/)
-      .map((item) => item.trim())
-      .filter(Boolean);
-    if (!parts.length) return;
-    setDraft('');
-    void mutateKeywords(parts, []);
-  }
 
   return (
     <section class="inspector-section" aria-label="层级关键词">

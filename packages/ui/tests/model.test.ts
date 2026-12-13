@@ -53,7 +53,8 @@ describe('non-destructive crop coordinates', () => {
 
 describe('real pixel histogram', () => {
   it('distinguishes embedded camera JPEGs from sensor rendering and browser pixels', () => {
-    expect(renderSourceLabel('embedded_jpeg')).toBe('相机内嵌预览 · RAW 原始解码不可用');
+    expect(renderSourceLabel('embedded_jpeg')).toBe('相机内嵌预览');
+    expect(renderSourceLabel('embedded_jpeg', true)).toBe('相机内嵌预览 · RAW 原始解码不可用');
     expect(renderSourceLabel('raw_demosaic')).toBe('RAW 基础显影 · 显示 RGB');
     expect(renderSourceLabel('浏览器真实裁剪 · 显示 RGB')).toBe('浏览器真实裁剪 · 显示 RGB');
     expect(renderSourceLabel(undefined)).toBe('');

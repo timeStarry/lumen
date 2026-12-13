@@ -1,5 +1,6 @@
 import type { JSX } from 'solid-js';
 import { computeTooltipPosition } from './tooltip-layout';
+import { displayShortcut } from '../keymap';
 import './Tooltip.css';
 
 export { computeTooltipPosition };
@@ -66,7 +67,7 @@ export function installGlobalTooltips(): void {
     labelEl.textContent = anchor.dataset.tooltip ?? '';
     const kbd = anchor.dataset.kbd?.trim() ?? '';
     if (kbd) {
-      kbdEl.textContent = kbd;
+      kbdEl.textContent = displayShortcut(kbd);
       kbdEl.hidden = false;
     } else {
       kbdEl.textContent = '';

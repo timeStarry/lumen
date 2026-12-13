@@ -1,0 +1,206 @@
+.wf-detail {
+  container: work / inline-size;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+.wf-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: var(--nl-s-8) var(--nl-s-10);
+}
+.wf-head,
+.wf-source,
+.wf-heading,
+.wf-buttons,
+.wf-inner footer,
+.wf-stages li {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+}
+.wf-head,
+.wf-heading,
+.wf-inner footer {
+  justify-content: space-between;
+}
+.wf-head > div:first-child,
+.wf-stages,
+.wf-marks {
+  min-width: 0;
+}
+.wf-head h2,
+.wf-source span,
+.wf-stage-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wf-head h2 {
+  font-size: var(--nl-t-22);
+  margin: 0 0 var(--nl-s-2);
+}
+.wf-source {
+  color: var(--nl-text-2);
+  user-select: text;
+}
+.wf-source svg {
+  flex-shrink: 0;
+}
+.wf-buttons {
+  flex: none;
+  flex-wrap: wrap;
+}
+.wf-contact {
+  justify-content: flex-start;
+  height: clamp(128px, 18cqi, 220px);
+  margin-top: var(--nl-s-6);
+}
+.wf-info {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: var(--nl-s-8);
+  row-gap: var(--nl-s-6);
+  padding: var(--nl-s-6) 0;
+}
+.wf-heading {
+  margin-bottom: var(--nl-s-4);
+  color: var(--nl-text-2);
+}
+.wf-heading h3 {
+  margin: 0;
+  font-size: var(--nl-t-14);
+  color: var(--nl-text);
+}
+.wf-stages ol {
+  margin: 0 0 var(--nl-s-3);
+  padding: 0;
+  list-style: none;
+}
+.wf-stage-name {
+  flex: 1;
+}
+.wf-stages li {
+  position: relative;
+  min-height: calc(var(--nl-s-10) + var(--nl-s-3));
+  color: var(--nl-text-3);
+  gap: var(--nl-s-3);
+}
+.wf-marker {
+  width: var(--nl-h-sm);
+  height: var(--nl-h-sm);
+  border: 1px solid var(--nl-line-strong);
+  border-radius: var(--nl-r-pill);
+  display: grid;
+  place-content: center;
+  font-size: var(--nl-t-12);
+}
+.wf-stages li[aria-current='step'] {
+  color: var(--nl-text);
+  font-weight: var(--nl-weight-heading);
+}
+.wf-stages li[aria-current='step'] .wf-marker {
+  border-color: var(--nl-text);
+}
+.wf-stages li.passed .wf-marker {
+  background: var(--nl-tint-pick);
+  border-color: transparent;
+  color: var(--nl-pick);
+}
+.wf-stages li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: calc(50% + var(--nl-s-4));
+  height: var(--nl-s-5);
+  left: calc(var(--nl-h-sm) / 2);
+  width: 1px;
+  background: var(--nl-line-strong);
+}
+.wf-marks {
+  border-inline-start: 1px solid var(--nl-line);
+  padding-inline-start: var(--nl-s-8);
+}
+.wf-marks .wf-buttons {
+  margin-top: var(--nl-s-4);
+}
+.wf-inner p,
+.wf-inner footer {
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-3);
+  line-height: 1.65;
+  text-wrap: pretty;
+  margin: var(--nl-s-3) 0 0;
+}
+.wf-inner .wf-error {
+  user-select: text;
+  color: var(--nl-reject);
+  overflow-wrap: anywhere;
+  margin-bottom: var(--nl-s-3);
+}
+.wf-inner footer {
+  border-top: 1px solid var(--nl-line);
+  padding: var(--nl-s-4) 0;
+  margin: 0;
+}
+@container work (max-width: 850px) {
+  .wf-inner {
+    padding: var(--nl-s-5);
+  }
+  .wf-info {
+    column-gap: var(--nl-s-5);
+  }
+  .wf-marks {
+    padding-inline-start: var(--nl-s-5);
+  }
+}
+@container work (max-width: 730px) {
+  .wf-inner {
+    padding: var(--nl-s-4);
+  }
+  .wf-info {
+    padding-block: var(--nl-s-4);
+    column-gap: var(--nl-s-4);
+  }
+  .wf-marks {
+    padding-inline-start: var(--nl-s-4);
+  }
+  .wf-marks .ov-row {
+    gap: var(--nl-s-2);
+    padding-inline: 0;
+    height: var(--nl-h-md);
+  }
+  .wf-marks .ov-row b {
+    min-width: 3em;
+  }
+  .wf-contact {
+    height: 16cqi;
+    margin-top: var(--nl-s-4);
+  }
+  .wf-heading {
+    margin-bottom: var(--nl-s-2);
+  }
+  .wf-head h2 {
+    font-size: var(--nl-t-18);
+  }
+}
+@container work (max-width: 568px) {
+  .wf-info {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wf-head {
+    flex-wrap: wrap;
+    gap: var(--nl-s-3);
+  }
+  .wf-head > div:first-child {
+    max-width: 100%;
+  }
+  .wf-contact {
+    height: 19cqi;
+  }
+  .wf-marks {
+    border-inline-start: 0;
+    border-top: 1px solid var(--nl-line);
+    padding: var(--nl-s-5) 0 0;
+  }
+}

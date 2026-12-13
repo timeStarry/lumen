@@ -8,14 +8,24 @@ import {
   type JSX,
 } from 'solid-js';
 
-export interface JustifiedItem {
-  /** Width / height of what the tile shows (after crop and orientation). */
-  ratio: number;
-  /** Section the item belongs to, such as its capture day; consecutive items share one. */
-  group?: string;
-}
+import {
+  createGridLayout,
+  firstEndingAt,
+  GAP,
+  inView,
+  rowEnd,
+  sameRange,
+  sectionEnd,
+  type JustifiedItem,
+  type Row,
+} from './wall/justified-layout';
+export type { JustifiedItem } from './wall/justified-layout';
 
+import type { GridAnchor } from './library/grid-anchor';
 export interface JustifiedGridApi {
+  anchor(): GridAnchor | undefined;
+  place(anchor: GridAnchor): void;
+  visible(index: number, bottomInset?: number, immediate?: boolean): boolean;
   /** Index reached by an arrow, Home/End or Page key from `index`, following the real rows. */
   step(index: number, key: string): number | undefined;
   /** Scrolls the minimum distance that brings the item fully into view. */
@@ -24,32 +34,6 @@ export interface JustifiedGridApi {
   columns(): number;
   rowsPerPage(): number;
 }
-
-type Tile = { index: number; left: number; width: number };
-type Row = { top: number; height: number; tiles: Tile[] };
-type Section = {
-  key: string;
-  label: string;
-  detail: string;
-  top: number;
-  bottom: number;
-  rows: Row[];
-};
-type CachedSection = {
-  rawKey: string;
-  start: number;
-  count: number;
-  top: number;
-  nextTop: number;
-  label: string;
-  detail: string;
-  ratiosKey: string;
-  section: Section;
-};
-
-const GAP = 4;
-const HEADER = 46;
-const SECTION_GAP = 18;
 
 /**
  * Photos in justified rows: each row fills the width and every photo keeps its
@@ -65,144 +49,30 @@ export default function JustifiedGrid<T>(props: {
   rowHeight: number;
   scroller: () => HTMLElement | undefined;
   ref?: (api: JustifiedGridApi) => void;
-  children: (item: T, size: { width: number; height: number }) => JSX.Element;
+  isCurrent?: (item: T) => boolean;
+  children: (item: T, size: { width: number; height: number; tabbable: boolean }) => JSX.Element;
 }) {
   let root!: HTMLDivElement;
   const [width, setWidth] = createSignal(0);
   const [viewport, setViewport] = createSignal({ top: 0, height: 0 });
 
-  let prevWidth = 0;
-  let prevTarget = 0;
-  let prevSections: CachedSection[] = [];
-
-  const layout = createMemo(() => {
-    const available = width();
-    const target = props.rowHeight;
-    const sections: Section[] = [];
-    if (available <= 0) {
-      prevSections = [];
-      return { sections, height: 0, rowOf: [] as { row: Row; tile: Tile }[] };
-    }
-    const canReuse = available === prevWidth && target === prevTarget;
-    const nextCache: CachedSection[] = [];
-    const rowOf: { row: Row; tile: Tile }[] = [];
-    const items = props.items;
-    const firstKey = items.length ? (props.measure(items[0]).group ?? '') : '';
-    const firstHasHeader = Boolean(firstKey && props.section?.(firstKey, items.slice(0, 1)));
-    let top = firstHasHeader ? 0 : 16;
-    let start = 0;
-    let sectionIndex = 0;
-    while (start < items.length) {
-      const key = props.measure(items[start]).group ?? '';
-      let end = start;
-      const groupRatios: number[] = [];
-      while (end < items.length) {
-        const measured = props.measure(items[end]);
-        if ((measured.group ?? '') !== key) break;
-        groupRatios.push(Math.min(4, Math.max(0.25, measured.ratio || 1.5)));
-        end++;
-      }
-      const header = key && props.section ? props.section(key, items.slice(start, end)) : undefined;
-      const label = header?.label ?? '';
-      const detail = header?.detail ?? '';
-      const count = end - start;
-      const ratiosKey = groupRatios.join(',');
-      const cached = canReuse ? prevSections[sectionIndex] : undefined;
-      if (
-        cached &&
-        cached.rawKey === key &&
-        cached.start === start &&
-        cached.count === count &&
-        cached.top === top &&
-        cached.label === label &&
-        cached.detail === detail &&
-        cached.ratiosKey === ratiosKey
-      ) {
-        for (const finished of cached.section.rows)
-          for (const tile of finished.tiles) rowOf[tile.index] = { row: finished, tile };
-        sections.push(cached.section);
-        nextCache.push(cached);
-        top = cached.nextTop;
-        start = end;
-        sectionIndex++;
-        continue;
-      }
-      const section: Section = {
-        key: `${key}:${start}`,
-        label,
-        detail,
-        top,
-        bottom: top,
-        rows: [],
-      };
-      let y = top + (header ? HEADER : 0);
-      let row: { index: number; ratio: number }[] = [];
-      let ratios = 0;
-      const close = (height: number) => {
-        let x = 0;
-        const placed = row.map((tile) => {
-          const w = Math.max(24, tile.ratio * height);
-          const result = { index: tile.index, left: x, width: w };
-          x += w + GAP;
-          return result;
-        });
-        // Absorb rounding so a full row ends exactly at the right edge.
-        if (height < target * 1.6 && placed.length) {
-          const extra = available - (x - GAP);
-          if (Math.abs(extra) < 8) placed[placed.length - 1].width += extra;
-        }
-        const finished = { top: y, height, tiles: placed };
-        for (const tile of placed) rowOf[tile.index] = { row: finished, tile };
-        section.rows.push(finished);
-        y += height + GAP;
-        row = [];
-        ratios = 0;
-      };
-      for (let offsetIndex = 0; offsetIndex < count; offsetIndex++) {
-        const index = start + offsetIndex;
-        const ratio = groupRatios[offsetIndex];
-        row.push({ index, ratio });
-        ratios += ratio;
-        const height = (available - GAP * (row.length - 1)) / ratios;
-        if (height <= target) close(height);
-      }
-      // A short last row keeps the target height instead of stretching.
-      if (row.length) close(target);
-      section.bottom = Math.max(top, y - GAP);
-      const nextTop = section.bottom + SECTION_GAP;
-      sections.push(section);
-      nextCache.push({
-        rawKey: key,
-        start,
-        count,
-        top,
-        nextTop,
-        label,
-        detail,
-        ratiosKey,
-        section,
-      });
-      top = nextTop;
-      start = end;
-      sectionIndex++;
-    }
-    prevWidth = available;
-    prevTarget = target;
-    prevSections = nextCache;
-    return { sections, height: Math.max(0, top - SECTION_GAP), rowOf };
+  const arrange = createGridLayout<T>();
+  const layout = createMemo(() => arrange(width(), props.rowHeight, props.items, props));
+  const visibleRows = createMemo<Row[]>(() => inView(layout().rows, viewport(), rowEnd), [], {
+    equals: sameRange,
   });
-
-  const visibleRows = createMemo(() => {
+  // Overscan is not a keyboard destination. If the active photo scrolled
+  // away, Tab re-enters at the first visible row without changing selection.
+  const tabStop = createMemo(() => {
     const { top, height } = viewport();
-    const margin = Math.max(600, height);
-    const from = top - margin;
-    const to = top + height + margin;
-    // The same Row objects every time, so <For> keeps mounted tiles while scrolling.
-    const rows: Row[] = [];
-    for (const section of layout().sections)
-      for (const row of section.rows)
-        if (row.top + row.height >= from && row.top <= to) rows.push(row);
-    return rows;
+    const rows = visibleRows();
+    const visible = rows.filter((row) => rowEnd(row) > top + row.header && row.top < top + height);
+    const items = props.items;
+    for (const row of visible)
+      for (const tile of row.tiles)
+        if (props.isCurrent?.(items[tile.index])) return items[tile.index];
+    const first = visible.find((row) => row.top >= top + row.header) ?? visible[0] ?? rows[0];
+    return first && items[first.tiles[0].index];
   });
   // Keyed by the item itself for visible rows only: a re-layout moves tiles instead of
   // remounting them, while avoiding an O(N) map rebuild across off-screen rows.
@@ -222,23 +92,9 @@ export default function JustifiedGrid<T>(props: {
   const visibleItems = createMemo(() =>
     visibleRows().flatMap((row) => row.tiles.map((tile) => props.items[tile.index])),
   );
-  const visibleSections = createMemo(() => {
-    const { top, height } = viewport();
-    const margin = Math.max(600, height);
-    const from = top - margin;
-    const to = top + height + margin;
-    return layout().sections.filter(
-      (section) => section.label && section.bottom >= from && section.top <= to,
-    );
-  });
-  // The section whose rows are under the top edge keeps its header clearance for keyboard jumps.
-  const pinned = createMemo(() => {
-    const { top } = viewport();
-    let current: Section | undefined;
-    for (const section of layout().sections)
-      if (section.label && section.top <= top && section.bottom > top) current = section;
-    return current;
-  });
+  const visibleSections = createMemo(() =>
+    inView(layout().sections, viewport(), sectionEnd).filter((section) => section.label),
+  );
 
   function offset(scroller: HTMLElement) {
     return (
@@ -249,7 +105,7 @@ export default function JustifiedGrid<T>(props: {
     const scroller = props.scroller();
     if (!scroller || !root.isConnected) return;
     setViewport({
-      top: Math.max(0, scroller.scrollTop - offset(scroller)),
+      top: scroller.scrollTop - offset(scroller),
       height: scroller.clientHeight,
     });
   }
@@ -283,7 +139,7 @@ export default function JustifiedGrid<T>(props: {
     });
   });
 
-  const allRows = () => layout().sections.flatMap((section) => section.rows);
+  const allRows = () => layout().rows;
   function nearestIn(row: Row, center: number) {
     let best = row.tiles[0];
     for (const tile of row.tiles)
@@ -295,6 +151,28 @@ export default function JustifiedGrid<T>(props: {
     return best.index;
   }
   props.ref?.({
+    anchor() {
+      const scroller = props.scroller();
+      if (!scroller || !root.isConnected || !scroller.clientHeight) return;
+      const top = scroller.scrollTop - offset(scroller);
+      const row = allRows()[firstEndingAt(allRows(), top, rowEnd)];
+      if (!row) return;
+      return { index: row.tiles[0].index, inset: row.top - top };
+    },
+    place(anchor) {
+      const scroller = props.scroller();
+      const at = layout().rowOf[anchor.index];
+      if (!scroller || !at || !root.isConnected) return;
+      scroller.scrollTop = offset(scroller) + at.row.top - anchor.inset;
+      measure();
+    },
+    visible(index, bottomInset = 0, immediate = false) {
+      // A command can arrive between a wheel event and its next animation frame.
+      if (immediate) measure();
+      const row = layout().rowOf[index]?.row;
+      const view = viewport();
+      return !!row && rowEnd(row) > view.top + row.header && row.top < view.top + view.height - bottomInset;
+    },
     step(index, key) {
       const last = props.items.length - 1;
       if (last < 0) return undefined;
@@ -308,7 +186,7 @@ export default function JustifiedGrid<T>(props: {
       const rows = allRows();
       if (!place) return undefined;
       const center = place.tile.left + place.tile.width / 2;
-      const at = rows.indexOf(place.row);
+      const at = place.row.order;
       const pageRows = Math.max(1, Math.floor(viewport().height / (props.rowHeight + GAP)));
       const offsetRows = { ArrowDown: 1, ArrowUp: -1, PageDown: pageRows, PageUp: -pageRows }[key];
       if (offsetRows === undefined) return undefined;
@@ -321,7 +199,7 @@ export default function JustifiedGrid<T>(props: {
       const scroller = props.scroller();
       const place = layout().rowOf[index];
       if (!scroller || !place) return;
-      const pinnedHeader = pinned() ? HEADER : 0;
+      const pinnedHeader = place.row.header;
       const top = offset(scroller) + place.row.top;
       const bottom = top + place.row.height;
       if (top - pinnedHeader < scroller.scrollTop) scroller.scrollTop = top - pinnedHeader;
@@ -365,6 +243,9 @@ export default function JustifiedGrid<T>(props: {
         {(item) => {
           const place = () => placements().get(item);
           const size = {
+            get tabbable() {
+              return tabStop() === item;
+            },
             get width() {
               return place()?.width ?? 0;
             },

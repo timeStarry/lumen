@@ -59,6 +59,10 @@ struct MetadataServer {
 }
 impl MetadataServer {
     fn new(files: usize) -> Self {
+        Self::with_extension(files, "nef")
+    }
+
+    fn with_extension(files: usize, extension: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -114,7 +118,7 @@ impl MetadataServer {
                         return;
                     }
                     if method == "PROPFIND" {
-                        let listing = format!("<d:multistatus xmlns:d=\"DAV:\">{}</d:multistatus>", (0..files).map(|index| format!("<d:response><d:href>/album/photo{index}.nef</d:href><d:propstat><d:prop><d:getcontentlength>{DECLARED_SIZE}</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")).collect::<String>());
+                        let listing = format!("<d:multistatus xmlns:d=\"DAV:\">{}</d:multistatus>", (0..files).map(|index| format!("<d:response><d:href>/album/photo{index}.{extension}</d:href><d:propstat><d:prop><d:getcontentlength>{DECLARED_SIZE}</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")).collect::<String>());
                         let reply = format!("HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{listing}", listing.len());
                         let _ = stream.write_all(reply.as_bytes());
                         return;
@@ -469,3 +473,119 @@ fn an_empty_or_shortened_response_cannot_confirm_missing_metadata_for_a_larger_s
         originals_remain_uncached(&service);
     }
 }
+
+fn wait_for_fingerprints(service: &Service, library: &Value) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = service
+            .execute(
+                "library.fingerprint.status",
+                json!({"library_id":library["id"]}),
+            )
+            .unwrap();
+        if !matches!(
+            state["job"]["status"].as_str(),
+            Some("running" | "stopping")
+        ) {
+            return state;
+        }
+        assert!(Instant::now() < deadline, "hashing did not finish: {state}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn reconnect_during_a_read_keeps_the_old_result_out_of_both_indexes() {
+    for hashing in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let server = MetadataServer::new(2);
+        if hashing {
+            *server.body_override.lock().unwrap() = Some(vec![13; DECLARED_SIZE]);
+        }
+        let service = Service::open(data.path()).unwrap();
+        let library = remote_library(&service, &server);
+        let source = &service.execute("storage.list", json!({})).unwrap()[0];
+        server.pause();
+        if hashing {
+            service
+                .execute(
+                    "library.fingerprint.start",
+                    json!({"library_id":library["id"]}),
+                )
+                .unwrap();
+        } else {
+            start(&service, &library);
+        }
+        server.wait_for_prefix_get();
+        // A separate settings writer changes the revision mid-response.
+        // The original in-flight request is the only full GET ever allowed.
+        let mut other = neb_storage::StorageRegistry::open(data.path().join("storage")).unwrap();
+        let changed = other
+            .add(
+                serde_json::from_value(json!({
+                    "name":source["name"], "kind":"webdav", "endpoint":server.endpoint,
+                    "expected_id":source["id"], "expected_revision":source["revision"],
+                    "username":"synthetic", "password":"second", "remember_credentials":false
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(source["id"], changed.id);
+        assert_ne!(source["revision"], changed.revision);
+        server.resume();
+        let done = if hashing {
+            wait_for_fingerprints(&service, &library)
+        } else {
+            terminal(&service, &library)
+        };
+        assert_eq!(done["job"]["status"], "failed", "{done}");
+        assert!(
+            done["job"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("E_CONFLICT"),
+            "{done}"
+        );
+        assert_eq!(done["known"], 0, "{done}");
+        assert_eq!(done["pending"], 2, "{done}");
+        assert_eq!(done["job"]["processed"], 1, "{done}");
+        assert_eq!(server.full_gets().len(), 1);
+        originals_remain_uncached(&service);
+    }
+}
+
+#[test]
+fn update_quiescence_includes_hashing_and_never_starts_a_second_file() {
+    let data = tempfile::tempdir().unwrap();
+    let server = MetadataServer::new(2);
+    *server.body_override.lock().unwrap() = Some(vec![19; DECLARED_SIZE]);
+    let service = Service::open(data.path()).unwrap();
+    let library = remote_library(&service, &server);
+    server.pause();
+    service
+        .execute(
+            "library.fingerprint.start",
+            json!({"library_id":library["id"]}),
+        )
+        .unwrap();
+    server.wait_for_prefix_get();
+    let prepared = service.prepare_update(Duration::ZERO).unwrap();
+    assert_eq!(prepared.report.cancelled_jobs, 1);
+    assert!(prepared.report.timed_out);
+    assert!(prepared.ticket.is_none());
+    assert!(service.execute("library.list", json!({})).is_ok());
+    server.resume();
+    let done = wait_for_fingerprints(&service, &library);
+    assert_eq!(done["job"]["status"], "cancelled", "{done}");
+    assert_eq!(done["job"]["hashed"], 1, "{done}");
+    assert_eq!(done["known"], 1);
+    assert_eq!(done["pending"], 1);
+    assert_eq!(server.full_gets().len(), 1);
+    let idle = service.quiesce(Duration::from_secs(2)).unwrap();
+    assert!(!idle.timed_out);
+    assert_eq!(idle.cancelled_jobs, 0);
+    originals_remain_uncached(&service);
+}
+
+#[path = "support/index_safety.rs"]
+mod index_safety;

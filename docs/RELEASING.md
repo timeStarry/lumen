@@ -2,7 +2,7 @@
 
 本指南用于从已提交源码构建和发布 **Windows x64** 与 **macOS Universal** 双平台发行包。Linux 的工作流配置不等于已完成发布验收；只有对应版本具备构建、测试和实机证据时才提供平台包。
 
-正式发布由 `.github/workflows/release.yml` 完成：推送 `v<版本>` 标签后，流水线先在 macOS 上测试并构建签名通用架构（`universal-apple-darwin`）DMG 与更新归档，再在 Windows 上运行全部检查、构建并签名 NSIS 安装器、汇总双平台资产打包、创建草稿 Release 并回读核对，确认无误后转为正式发布。下文的本地步骤在流水线不可用时作为备用路径，规则相同。
+正式发布由 `.github/workflows/release.yml` 完成：推送 `v<版本>` 标签后，流水线先在 macOS 上测试并构建签名通用架构（`universal-apple-darwin`）DMG 与更新归档，再在 Windows 上运行全部检查、构建并签名 NSIS 安装器、汇总双平台资产打包、创建草稿 Release 并回读核对。草稿需经人工批准后单独发布。下文的本地步骤在流水线不可用时作为备用路径，规则相同。
 
 ## 更新签名密钥
 
@@ -52,21 +52,38 @@ Microsoft Edge 需已安装；不指定浏览器时需要 Playwright 对应的 C
 
 ## 构建
 
-在 `crates/neb-app` 运行：
+在仓库根目录打开用于正式构建的 PowerShell 会话。通过密钥管理工具将 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 注入当前会话，避免将密码写入命令历史。单独运行 `pnpm desktop:build` 只使用默认桌面配置，未准备随附 CLI，不作为最终安装包。
 
 ```powershell
-$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw <私钥文件>
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '<密码>'
-pnpm exec tauri build --bundles nsis -- --locked
+$ErrorActionPreference = 'Stop'
+if ($null -ne $env:LUMEN_REVIEW_IDENTIFIER -or $null -ne $env:TAURI_CONFIG) {
+  throw '请在没有预览配置覆盖的新会话中运行'
+}
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+cargo build --locked --release -p neb-cli
+if ($LASTEXITCODE -ne 0) { throw '命令行构建失败' }
+$cli = Join-Path $target 'release/lumen-cli.exe'
+New-Item -ItemType Directory -Force -Path crates/neb-app/bin | Out-Null
+Copy-Item -LiteralPath $cli -Destination crates/neb-app/bin/lumen-cli-x86_64-pc-windows-msvc.exe -Force
+$bundleConfig = (Resolve-Path -LiteralPath crates/neb-app/tauri.release.conf.json).Path
+Push-Location -LiteralPath crates/neb-app
+try {
+  pnpm exec tauri build --config $bundleConfig --bundles nsis -- --locked
+  if ($LASTEXITCODE -ne 0) { throw '桌面程序或安装包构建失败' }
+} finally {
+  Pop-Location
+}
 ```
 
-签名变量必须在当前 shell 中设置，`.env` 文件不会生效。
+流水线与本机检查都应验证 Windows 自动播放钩子能编译。安装版的命令应为 `"<安装目录>\lumen.exe" --import "%L"`，保留带空格的路径。自动播放依赖系统设置与用户选择，安装程序不会替用户改写默认选择。
 
-默认产物为：
+默认产物包括以下文件。
 
-- `target/release/nebulume.exe`
+- `target/release/lumen.exe` 和 `target/release/lumen-cli.exe`
 - `target/release/bundle/nsis/Lumen_<版本>_x64-setup.exe`
 - `target/release/bundle/nsis/Lumen_<版本>_x64-setup.exe.sig`
+
+安装后在干净的测试环境中核对程序目录内的两个可执行文件，执行「设置 → 智能与 AI → 通道自检」，确认二者的版本和数据目录一致，`info` 中没有 `review_identifier`。只检查构建目录中存在 CLI 无法证明安装器包含它。
 
 设置 `CARGO_TARGET_DIR` 时输出随之改变。Tauri 的 `beforeBuildCommand` 会构建前端，需确认打包使用当前提交的前端资源。
 
@@ -78,19 +95,23 @@ pnpm exec tauri build --bundles nsis -- --locked
 
 ```json
 {
-  "version": "0.2.1",
+  "version": "0.4.0",
   "source_commit": "<完整提交SHA>",
   "unsigned": true,
   "checks": {
-    "rust_passed": 311,
-    "rust_ignored": 3,
+    "rust_passed": 734,
+    "rust_ignored": 7,
     "rust_ignored_tests": [
       "credentials::native_test::windows_native_vault_roundtrip_cleans_up_its_entry",
       "watch::live::platform_events_for_a_new_photo_match_the_canonical_root",
-      "list_pages_on_a_hundred_thousand_photos"
+      "watch::live_import::indexed_import_does_not_rescan_but_later_external_files_do",
+      "list_pages_on_a_hundred_thousand_photos",
+      "camera_card_without_sidecars_and_an_existing_archive",
+      "paired_card_with_equal_size_files_and_an_existing_archive",
+      "already_imported_card_with_distinct_file_sizes"
     ],
-    "ui_unit": 129,
-    "edge_workflows": 141,
+    "ui_unit": 395,
+    "edge_workflows": 343,
     "clippy": true,
     "fmt": true,
     "tsc": true,
@@ -100,12 +121,12 @@ pnpm exec tauri build --bundles nsis -- --locked
 }
 ```
 
-以上数量是 0.2.1 的已验证基线；发布时填写实际结果，按测试变化更新脚本基线。忽略测试必须逐项出现在 `scripts/release_lib.py` 的已审查名单中，数量与实际 cargo 日志吻合；新增忽略项会阻止发布，不能只放宽数量。`source_commit` 必须为当前完整 HEAD，`unsigned` 来自实际签名检查。
+以上示例采用 0.4.0 的 Windows 最低检查数量。发布时须从当前提交的实际测试报告生成，随测试变化更新脚本基线。默认忽略项包含系统凭据库、两项实时文件通知与四项规模测试。它们必须逐项出现在 `scripts/release_lib.py` 的已审查名单中，数量与实际 cargo 日志吻合。未知或重复的忽略项会阻止发布。`source_commit` 必须为当前完整 HEAD，`unsigned` 来自实际签名检查。
 
 在仓库根目录执行：
 
 ```powershell
-python scripts/package-release.py --version 0.2.2 --target-dir target --macos-dir artifacts/macos-dist --output-dir artifacts/releases/v0.2.2 --validation artifacts/release-validation-v0.2.2.json --notes-from CHANGELOG.md
+python scripts/package-release.py --version 0.4.0 --target-dir target --macos-dir artifacts/macos-dist --output-dir artifacts/releases/v0.4.0 --validation artifacts/release-validation-v0.4.0.json --notes-from CHANGELOG.md
 ```
 
 验证 JSON 可由 `scripts/collect-validation.py` 根据 cargo 测试日志、Vitest 与 Playwright 的 JSON 报告生成，流水线即使用此方式。

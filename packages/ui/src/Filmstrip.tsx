@@ -1,6 +1,6 @@
 import { For, Show, createEffect, on } from 'solid-js';
 import Icon from './Icon';
-import { Thumbnail } from './PhotoView';
+import { Thumbnail } from './Thumbnail';
 import type { Asset } from './model';
 import './Filmstrip.css';
 
@@ -14,6 +14,7 @@ export default function Filmstrip(props: {
   ids: string[];
   items: Record<string, Asset>;
   current?: string;
+  position: number;
   mode: FilmstripMode;
   seen: Set<string>;
   /** Slot ID currently holding unsaved draft edits in Edit mode. */
@@ -23,7 +24,7 @@ export default function Filmstrip(props: {
   let strip!: HTMLDivElement;
 
   const windowed = () => {
-    const index = Math.max(0, props.ids.indexOf(props.current || ''));
+    const index = Math.max(0, props.position);
     const start = Math.max(0, index - 40);
     return props.ids.slice(start, index + 41);
   };

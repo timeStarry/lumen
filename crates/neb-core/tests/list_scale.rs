@@ -38,7 +38,10 @@ fn list_pages_on_a_hundred_thousand_photos() {
                 photos.path().display()
             ),
             "path_key" => "'synthetic-key-'||n".into(),
-            "key" => "'synthetic-'||n".into(),
+            "key" => {
+                "'year/day-'||(n/20)||'/IMG_'||(n/2)||(CASE WHEN n%2=0 THEN '.nef' ELSE '.jpg' END)"
+                    .into()
+            }
             "filename" => "'IMG_'||(n/2)||(CASE WHEN n%2=0 THEN '.nef' ELSE '.jpg' END)".into(),
             "extension" => "CASE WHEN n%2=0 THEN 'nef' ELSE 'jpg' END".into(),
             "kind" => "CASE WHEN n%2=0 THEN 'raw' ELSE 'raster' END".into(),
@@ -60,7 +63,7 @@ fn list_pages_on_a_hundred_thousand_photos() {
         ("first page", json!({"library_id":id,"limit":200})),
         (
             "deep page",
-            json!({"library_id":id,"limit":200,"offset":60000}),
+            json!({"library_id":id,"limit":200,"offset":49000}),
         ),
         (
             "rating sort",
@@ -81,16 +84,58 @@ fn list_pages_on_a_hundred_thousand_photos() {
         ),
         (
             "deep page again",
-            json!({"library_id":id,"limit":200,"offset":60000}),
+            json!({"library_id":id,"limit":200,"offset":49000}),
         ),
     ] {
         let started = Instant::now();
         let result = core.dispatch("asset.list", params).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(result["items"].as_array().unwrap().len(), 200);
         println!(
             "{label}: {:?} (total {}, files {})",
-            started.elapsed(),
-            result["total"],
-            result["file_total"]
+            elapsed, result["total"], result["file_total"]
         );
     }
+    let started = Instant::now();
+    let folders = core
+        .dispatch("library.folders", json!({"library_id": id}))
+        .unwrap();
+    println!("5k folders: {:?}", started.elapsed());
+    assert_eq!(
+        folders["folders"][0]["children"].as_array().unwrap().len(),
+        5001
+    );
+
+    let started = Instant::now();
+    let all = core
+        .dispatch(
+            "asset.ids",
+            json!({"library_id":id,"include_companions":true}),
+        )
+        .unwrap();
+    println!("select all with companions: {:?}", started.elapsed());
+    assert_eq!(all["total"], 50_002);
+    assert_eq!(all["companions"].as_object().unwrap().len(), 49_999);
+    let started = Instant::now();
+    let queue = core
+        .index_queue(&id, neb_core::IndexKind::Fingerprint)
+        .unwrap();
+    println!(
+        "fingerprint queue: {:?} ({} candidates)",
+        started.elapsed(),
+        queue.len()
+    );
+    assert_eq!(queue.len(), 100_001);
+    drop(queue);
+
+    core.set_xmp_auto_write(false).unwrap();
+    let ids = (1..=1000)
+        .map(|n| format!("synthetic-{}", n * 2))
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let marked = core
+        .dispatch("asset.mark_batch", json!({"ids": ids, "rating": 5}))
+        .unwrap();
+    println!("mark 1k pairs (catalog only): {:?}", started.elapsed());
+    assert_eq!(marked["updated"], 2000);
 }

@@ -100,12 +100,16 @@
 .nl-toast-message {
   flex: 1;
   min-width: 0;
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 .nl-toast-action,
 .nl-toast-close {
   flex: none;
-  height: 26px;
-  padding: 0 10px;
+  height: var(--nl-h-sm);
+  padding: 0 var(--nl-s-2);
   border: 0;
   border-radius: var(--nl-r-sm);
   background: transparent;
@@ -126,7 +130,7 @@
 .nl-toast-close {
   display: grid;
   place-items: center;
-  width: 26px;
+  width: var(--nl-h-sm);
   padding: 0;
 }
 .nl-toast-action:hover,

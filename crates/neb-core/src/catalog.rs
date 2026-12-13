@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -14,17 +14,24 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    capture_time::{self, CaptureStatus, CaptureTime},
+    capture_time::{self, CaptureStatus},
     imaging, Asset, Crop, EditRecipe, Library, Location, PreviewImage, PreviewMemory, PreviewTier,
 };
 
 mod collections;
 mod edit;
+mod index_jobs;
+mod marks;
 mod nikon_upgrade;
+mod pairs;
 mod query;
 mod scan;
+mod storage_binding;
+mod trash;
+mod workflows;
 mod xmp_sync;
 
+pub use index_jobs::{IndexCandidate, IndexKind};
 pub use xmp_sync::{compute_xmp_update, PendingXmpUpdate};
 
 use query::ListMemo;
@@ -36,6 +43,8 @@ pub struct Core {
     previews: PreviewMemory,
     // Recent `asset.list` / `asset.ids` snapshots, valid while their revision holds.
     list_memo: Mutex<Vec<ListMemo>>,
+    // Shared by sort/filter snapshots and batch operations in the active library.
+    pair_memo: Mutex<Option<Arc<pairs::PairIndex>>>,
     // Managed optional local AI packs & ONNX Runtime probe for AI deep denoise in previews/exports.
     ai_packs: crate::AiPackManager,
 }
@@ -71,7 +80,7 @@ impl Core {
         let version: i64 = migration.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
             (0..=15).contains(&version),
-            "E_SCHEMA: Catalog was created by a newer version of Nebulume"
+            "E_SCHEMA: Catalog was created by a newer version of Lumen"
         );
         // The preview branch used 9/10 for import options and search indexes;
         // the first release used those numbers for fingerprints/list revisions.
@@ -571,6 +580,7 @@ impl Core {
                 PRIMARY KEY(library_id, dir_key)
             );",
         )?;
+        migration.execute_batch(include_str!("catalog/workflows/schema.sql"))?;
         nikon_upgrade::invalidate(&migration)?;
         migration.commit()?;
         upgrade_asset_kind_check(&mut database)?;
@@ -582,6 +592,7 @@ impl Core {
             database: Mutex::new(database),
             previews: PreviewMemory::new(PREVIEW_MEMORY_ENTRIES, PREVIEW_MEMORY_BYTES),
             list_memo: Mutex::new(Vec::new()),
+            pair_memo: Mutex::new(None),
             ai_packs,
         })
     }
@@ -603,6 +614,9 @@ impl Core {
             "E_INVALID: Command params must be a JSON object"
         );
         match command {
+            "workflow.list" | "workflow.get" | "workflow.create" | "workflow.update" => {
+                self.workflow_command(command, params)
+            }
             "library.list" => Ok(serde_json::to_value(self.libraries()?)?),
             "library.add" => {
                 #[derive(Deserialize)]
@@ -660,6 +674,7 @@ impl Core {
             }
             "asset.list" => self.list_assets(parse(params)?),
             "asset.ids" => self.asset_ids(parse(params)?),
+            "asset.cull_marks" => self.cull_marks(params),
             "asset.stats" => self.asset_stats(parse(params)?),
             "file.siblings" => {
                 #[derive(Deserialize)]
@@ -698,79 +713,36 @@ impl Core {
             "asset.get" => {
                 let asset = self.asset(&id(&params)?)?;
                 let mut value = serde_json::to_value(&asset)?;
+                if asset.source_key.is_none() && crate::is_network_path(&asset.path) {
+                    value["network_path"] = Value::Bool(true);
+                }
                 if let Some(variants) = self.asset_variants(&asset)? {
                     value["variants"] = variants;
                 }
                 Ok(value)
             }
-            "asset.rate" => {
-                #[derive(Deserialize)]
-                struct Rate {
-                    id: String,
-                    rating: u8,
-                }
-                let args: Rate = parse(params)?;
-                ensure!(
-                    args.rating <= 5,
-                    "E_INVALID: Rating must be an integer from 0 to 5"
-                );
-                let members = self.with_pair_members(std::slice::from_ref(&args.id))?;
-                for member in &members {
-                    self.db()?.execute(
-                        "UPDATE assets SET rating=?1 WHERE id=?2",
-                        params![args.rating, member],
-                    )?;
-                }
-                self.sync_xmp_if_enabled(&members);
-                Ok(serde_json::to_value(self.asset(&args.id)?)?)
-            }
-            "asset.flag" => {
-                #[derive(Deserialize)]
-                struct FlagArgs {
-                    id: String,
-                    flag: String,
-                }
-                let args: FlagArgs = parse(params)?;
-                ensure!(
-                    valid_flag(&args.flag),
-                    "E_INVALID: Flag must be none, pick or reject"
-                );
-                let members = self.with_pair_members(std::slice::from_ref(&args.id))?;
-                let mut changed = 0;
-                for member in &members {
-                    changed += self.db()?.execute(
-                        "UPDATE assets SET flag=?1 WHERE id=?2",
-                        params![args.flag, member],
-                    )?;
-                }
-                ensure!(changed >= 1, "E_NOT_FOUND: Asset does not exist");
-                self.sync_xmp_if_enabled(&members);
-                Ok(serde_json::to_value(self.asset(&args.id)?)?)
-            }
-            "asset.label" => {
-                #[derive(Deserialize)]
-                struct LabelArgs {
-                    id: String,
-                    color_label: String,
-                }
-                let args: LabelArgs = parse(params)?;
-                ensure!(
-                    valid_color_label(&args.color_label),
-                    "E_INVALID: Color label must be none, red, yellow, green or blue"
-                );
-                let members = self.with_pair_members(std::slice::from_ref(&args.id))?;
-                let mut changed = 0;
-                for member in &members {
-                    changed += self.db()?.execute(
-                        "UPDATE assets SET color_label=?1 WHERE id=?2",
-                        params![args.color_label, member],
-                    )?;
-                }
-                ensure!(changed >= 1, "E_NOT_FOUND: Asset does not exist");
-                self.sync_xmp_if_enabled(&members);
-                Ok(serde_json::to_value(self.asset(&args.id)?)?)
-            }
+            "asset.rate" | "asset.flag" | "asset.label" => self.mark_one(command, params),
             "asset.trash" | "asset.restore" => {
+                // A malformed conditional request must never become an unconditional move.
+                let only_rejected = match params.get("expected_flag") {
+                    None => false,
+                    Some(value) if command == "asset.trash" && value == "reject" => true,
+                    Some(_) => anyhow::bail!(
+                        "E_INVALID: expected_flag is only supported for asset.trash with value reject"
+                    ),
+                };
+                let reviewed: Option<HashMap<String, Vec<String>>> = params
+                    .get("expected_members")
+                    .map(|v| parse(v.clone()))
+                    .transpose()?;
+                ensure!(
+                    reviewed.is_none() || command == "asset.trash",
+                    "E_INVALID: expected_members only applies to asset.trash"
+                );
+                let expected: Option<HashMap<String, String>> = params
+                    .get("expected")
+                    .map(|v| parse(v.clone()))
+                    .transpose()?;
                 #[derive(Deserialize)]
                 struct Ids {
                     ids: Vec<String>,
@@ -781,15 +753,12 @@ impl Core {
                     "E_INVALID: A request must name 1 to 1000 photos"
                 );
                 if command == "asset.trash" {
-                    self.trash_assets(&args.ids)
+                    self.trash_assets(&args.ids, only_rejected, reviewed.as_ref())
                 } else {
-                    self.restore_assets(&args.ids)
+                    self.restore_assets(&args.ids, expected.as_ref())
                 }
             }
-            "asset.mark_batch" => {
-                let args: MarkBatch = parse(params)?;
-                Ok(json!({"updated":self.mark_batch(&args)?}))
-            }
+            "asset.mark_batch" => self.mark_batch_with_effects(params).map(|(value, _)| value),
             "asset.crop" => {
                 #[derive(Deserialize)]
                 struct CropArgs {
@@ -822,14 +791,31 @@ impl Core {
                     .meta())
             }
             "asset.histogram" => {
-                let asset = self.asset(&id(&params)?)?;
+                #[derive(Deserialize)]
+                struct HistogramRequest {
+                    id: String,
+                    #[serde(default)]
+                    uncropped: bool,
+                    #[serde(default)]
+                    prefer_raw: bool,
+                }
+                let args: HistogramRequest = parse(params)?;
+                let asset = self.asset(&args.id)?;
                 ensure!(
                     asset.kind != "video",
                     "E_UNSUPPORTED: 视频暂不支持静态直方图"
                 );
-                let path = self.checked_asset_path(&asset)?;
-                let effective = asset.effective_edit();
-                imaging::histogram_with_edit(&path, effective.as_ref())
+                if asset.kind != "raw" && !args.uncropped {
+                    let path = self.checked_asset_path(&asset)?;
+                    return imaging::histogram_with_edit(&path, asset.effective_edit().as_ref());
+                }
+                let image = self.preview_image_with_mode(
+                    &args.id,
+                    PreviewTier::P2560,
+                    args.uncropped,
+                    args.prefer_raw,
+                )?;
+                imaging::histogram_from_jpeg(&image.jpeg, &image.source)
             }
             "asset.focus" => {
                 let asset = self.asset(&id(&params)?)?;
@@ -878,16 +864,22 @@ impl Core {
                 let args: ExportOriginal = parse(params)?;
                 let asset = self.asset(&args.id)?;
                 let path = self.checked_asset_path(&asset)?;
-                imaging::export_original_file(&path, Path::new(&args.destination))
+                let hash = self.asset_sha256(&asset.id)?;
+                imaging::OriginalIntegrity {
+                    size: Some(asset.size),
+                    sha256: hash.as_deref(),
+                }
+                .export_file(&path, Path::new(&args.destination))
             }
-            "xmp.policy.get" => Ok(json!({"auto_write": self.xmp_auto_write()?})),
+            "xmp.policy.get" => self.xmp_policy(),
             "xmp.policy.set" => {
                 #[derive(Deserialize)]
                 struct Policy {
                     auto_write: bool,
+                    remote_auto_write: Option<bool>,
                 }
                 let args: Policy = parse(params)?;
-                Ok(json!({"auto_write": self.set_xmp_auto_write(args.auto_write)?}))
+                self.set_xmp_policy(args.auto_write, args.remote_auto_write)
             }
             "asset.xmp.write" => self.write_xmp_sidecars(parse(params)?),
             "asset.xmp.read" => self.read_xmp_sidecars(parse(params)?),
@@ -1197,6 +1189,7 @@ impl Core {
 
         library.root = new_root_str;
         library.location_id = Some(implicit_location(&tx, &library)?);
+        workflows::preserve_local_source(&tx, &library)?;
         tx.execute(
             "UPDATE libraries SET root=?1,root_key=?2,location_id=?3 WHERE id=?4",
             params![library.root, new_root_key, library.location_id, id],
@@ -1259,12 +1252,24 @@ impl Core {
                 "E_CONFLICT: Another library already uses this directory"
             );
             let was_remote: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE library_id=?1 AND source_key IS NOT NULL)", [id], |row| row.get(0))?;
-            changed_binding = path_key(&library.root) != path_key(&root)
-                || if source.is_none() {
-                    was_remote
-                } else {
-                    library.storage_id.as_deref() != source || library.source_prefix != prefix
+            let same_root = path_key(&library.root) == path_key(&root);
+            let attaching = match source {
+                Some(id) if same_root && library.storage_id.is_none() && !was_remote => {
+                    storage_binding::matches_local_source(&transaction, id, prefix, &root)?
+                }
+                _ => false,
+            };
+            changed_binding = !same_root
+                || match source {
+                    None => was_remote,
+                    Some(id) => {
+                        !attaching
+                            && (library.storage_id.as_deref() != Some(id)
+                                || library.source_prefix != prefix)
+                    }
                 };
+            let keep_local_assets =
+                attaching || (!changed_binding && source.is_none() && library.storage_id.is_some());
             library.root = root;
             library.storage_id = source.map(str::to_owned);
             library.source_prefix = prefix.into();
@@ -1272,25 +1277,14 @@ impl Core {
                 Some(source) => source.to_owned(),
                 None => implicit_location(&transaction, &library)?,
             });
+            if keep_local_assets {
+                workflows::preserve_local_source(&transaction, &library)?;
+            }
         }
         if changed_binding {
             transaction.execute("DELETE FROM assets WHERE library_id=?1", [id])?;
-        } else if previous_prefix != library.source_prefix && library.storage_id.is_none() {
-            let rows: Vec<(String, String)> = {
-                let mut stmt = transaction.prepare(
-                    "SELECT id,path FROM assets WHERE library_id=?1 AND source_key IS NULL",
-                )?;
-                let mapped = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            let mut upd = transaction.prepare("UPDATE assets SET key=?1 WHERE id=?2")?;
-            let lib_root = Path::new(&library.root);
-            for (asset_id, asset_path) in rows {
-                upd.execute(params![
-                    location_key(&library.source_prefix, lib_root, Path::new(&asset_path)),
-                    asset_id
-                ])?;
-            }
+        } else if previous_prefix != library.source_prefix {
+            storage_binding::refresh_local_keys(&transaction, &library)?;
         }
         transaction.execute("UPDATE libraries SET name=?1,pair_raw_jpeg=?2,root=?3,root_key=?4,storage_id=?5,source_prefix=?6,location_id=?7 WHERE id=?8", params![library.name,library.pair_raw_jpeg,library.root,path_key(&library.root),library.storage_id,library.source_prefix,library.location_id,id])?;
         if library.storage_id.is_none() {
@@ -1327,30 +1321,6 @@ impl Core {
         drop(db);
         self.previews.clear();
         Ok(removed)
-    }
-
-    pub fn bind_storage(
-        &self,
-        library_id: &str,
-        storage_id: &str,
-        prefix: &str,
-    ) -> Result<Library> {
-        let library = self.library(library_id)?;
-        ensure!(
-            library
-                .storage_id
-                .as_deref()
-                .is_none_or(|id| id == storage_id && library.source_prefix == prefix),
-            "E_CONFLICT: This library already belongs to a different storage directory"
-        );
-        let db = self.db()?;
-        db.execute(
-            "UPDATE libraries SET storage_id=?1,source_prefix=?2,location_id=?1 WHERE id=?3",
-            params![storage_id, prefix, library_id],
-        )?;
-        delete_orphan_locations(&db)?;
-        drop(db);
-        self.library(library_id)
     }
 
     /// The image files beside `path`, by name, for a viewer opened from the file
@@ -1499,174 +1469,6 @@ impl Core {
         Ok(())
     }
 
-    /// Existing metadata is indexed during migration; these are only originals
-    /// whose capture tags have not yet been checked. Listing never performs IO.
-    pub fn capture_index_candidates(&self, library_id: &str) -> Result<Vec<Asset>> {
-        self.library(library_id)?;
-        let database = self.db()?;
-        let mut statement = database.prepare(&format!(
-            "SELECT {ASSET_COLUMNS} FROM assets WHERE library_id=?1 AND captured_at_checked=0 ORDER BY path,id"
-        ))?;
-        let assets = statement
-            .query_map([library_id], asset_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(assets)
-    }
-
-    /// Assets whose content hash is not yet known, for the explicit fingerprint task.
-    pub fn fingerprint_candidates(&self, library_id: &str) -> Result<Vec<Asset>> {
-        self.library(library_id)?;
-        let database = self.db()?;
-        let mut statement = database.prepare(&format!(
-            "SELECT {ASSET_COLUMNS} FROM assets WHERE library_id=?1 AND sha256 IS NULL AND availability<>'missing' ORDER BY path,id"
-        ))?;
-        let assets = statement
-            .query_map([library_id], asset_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(assets)
-    }
-
-    pub fn fingerprint_stats(&self, library_id: &str) -> Result<Value> {
-        self.library(library_id)?;
-        let (total, known, pending, pending_bytes) = self.db()?.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(sha256 IS NOT NULL),0),
-             COALESCE(SUM(sha256 IS NULL AND availability<>'missing'),0),
-             COALESCE(SUM(CASE WHEN sha256 IS NULL AND availability<>'missing' THEN size ELSE 0 END),0)
-             FROM assets WHERE library_id=?1",
-            [library_id],
-            |row| {
-                Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, u64>(3)?,
-                ))
-            },
-        )?;
-        Ok(json!({"total":total,"known":known,"pending":pending,"pending_bytes":pending_bytes}))
-    }
-
-    /// Store a hash only if it still describes the revision that was read.
-    pub fn record_asset_sha256(
-        &self,
-        id: &str,
-        expected_fingerprint: &str,
-        size: u64,
-        sha256: &str,
-    ) -> Result<bool> {
-        ensure!(
-            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-            "E_INVALID: SHA-256 must be 64 hexadecimal digits"
-        );
-        let changed = self.db()?.execute(
-            "UPDATE assets SET sha256=?1 WHERE id=?2 AND modified_stamp=?3 AND (size=?4 OR size=0)",
-            params![
-                sha256.to_ascii_lowercase(),
-                id,
-                expected_fingerprint,
-                size as i64
-            ],
-        )?;
-        Ok(changed == 1)
-    }
-
-    /// The checked on-disk original of a local asset.
-    pub fn local_original_path(&self, id: &str) -> Result<PathBuf> {
-        let asset = self.asset(id)?;
-        ensure!(
-            asset.source_key.is_none(),
-            "E_INVALID: This asset is stored remotely"
-        );
-        self.checked_asset_path(&asset)
-    }
-
-    pub fn capture_index_stats(&self, library_id: &str) -> Result<Value> {
-        self.library(library_id)?;
-        let (total, known, missing, pending) = self.db()?.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(captured_at<>''),0),
-             COALESCE(SUM(captured_at='' AND captured_at_checked=1),0),
-             COALESCE(SUM(captured_at='' AND captured_at_checked=0),0)
-             FROM assets WHERE library_id=?1",
-            [library_id],
-            |row| {
-                Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, u64>(3)?,
-                ))
-            },
-        )?;
-        Ok(json!({"total":total,"known":known,"missing":missing,"pending":pending}))
-    }
-
-    pub fn read_local_capture_time(&self, id: &str) -> Result<CaptureTime> {
-        let asset = self.asset(id)?;
-        ensure!(
-            asset.source_key.is_none(),
-            "E_INVALID: Local capture indexing requires a local asset"
-        );
-        let path = self.checked_asset_path(&asset)?;
-        capture_time::read_path(&path)
-    }
-
-    /// Publish one bounded EXIF read only if it still describes the captured
-    /// revision and no newer inspection has already indexed its capture tags.
-    pub fn record_capture_time(
-        &self,
-        id: &str,
-        expected_fingerprint: &str,
-        capture: &CaptureTime,
-    ) -> Result<bool> {
-        let mut database = self.db()?;
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old: Option<String> = transaction.query_row(
-            "SELECT metadata_json FROM assets WHERE id=?1 AND modified_stamp=?2 AND captured_at_checked=0",
-            params![id, expected_fingerprint],
-            |row| row.get(0),
-        ).optional()?;
-        let Some(old) = old else {
-            return Ok(false);
-        };
-        let mut metadata: BTreeMap<String, String> = serde_json::from_str(&old)?;
-        // Replace just DateTimeOriginal/SubSecTimeOriginal/OffsetTimeOriginal
-        // aliases. Arbitrary fields from a worker result cannot erase or replace
-        // existing camera data, ratings, crop recipes or dimensions.
-        for key in [
-            "Captured",
-            "EXIF DateTimeOriginal",
-            "Capture Subsecond",
-            "EXIF SubSecTimeOriginal",
-            "Capture Time Zone",
-            "EXIF OffsetTimeOriginal",
-        ] {
-            metadata.remove(key);
-        }
-        for key in ["Captured", "Capture Subsecond", "Capture Time Zone"] {
-            if let Some(value) = capture.metadata.get(key) {
-                metadata.insert(key.to_owned(), value.clone());
-            }
-        }
-        let changed = transaction.execute(
-            "UPDATE assets SET metadata_json=?1,captured_at=?2,captured_at_checked=1
-             WHERE id=?3 AND modified_stamp=?4 AND captured_at_checked=0",
-            params![
-                serde_json::to_string(&metadata)?,
-                capture.captured_at,
-                id,
-                expected_fingerprint
-            ],
-        )?;
-        if changed > 0 {
-            transaction.execute(
-                "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
-                [],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(changed == 1)
-    }
-
     pub fn remote_assets(&self) -> Result<Vec<Asset>> {
         let database = self.db()?;
         let mut statement = database.prepare(&format!(
@@ -1710,6 +1512,9 @@ impl Core {
     pub fn save_original_snapshot(&self, id: &str) -> Result<()> {
         let mut value = serde_json::to_value(self.asset(id)?)?;
         value["_cache_fingerprint"] = json!(self.asset_fingerprint(id)?);
+        if let Some(hash) = self.asset_sha256(id)? {
+            value["_cache_sha256"] = json!(hash);
+        }
         self.db()?.execute("INSERT INTO cache_asset_snapshots(asset_id,snapshot_json) VALUES(?1,?2) ON CONFLICT(asset_id) DO UPDATE SET snapshot_json=excluded.snapshot_json", params![id,serde_json::to_string(&value)?])?;
         Ok(())
     }
@@ -1767,6 +1572,46 @@ impl Core {
         cache_filename: &str,
         size: u64,
     ) -> Result<(Asset, bool)> {
+        self.register_remote_revision(library_id, source_key, cache_filename, size, None)
+    }
+
+    /// Resolve an existing key before taking the per-asset operation lease.
+    pub fn remote_id_for_key(&self, library_id: &str, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT id FROM assets WHERE library_id=?1 AND source_key=?2",
+                params![library_id, key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// A successful no-replace publication proves this is a new revision, even
+    /// if an external deletion left an identically sized entry in the catalog.
+    pub fn register_remote_publication(
+        &self,
+        library_id: &str,
+        source_key: &str,
+        cache_filename: &str,
+        size: u64,
+        sha256: &str,
+    ) -> Result<(Asset, bool)> {
+        ensure!(
+            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "E_INVALID: SHA-256 must be 64 hexadecimal digits"
+        );
+        self.register_remote_revision(library_id, source_key, cache_filename, size, Some(sha256))
+    }
+
+    fn register_remote_revision(
+        &self,
+        library_id: &str,
+        source_key: &str,
+        cache_filename: &str,
+        size: u64,
+        published_sha: Option<&str>,
+    ) -> Result<(Asset, bool)> {
         ensure!(
             size <= i64::MAX as u64,
             "E_LIMIT: Image size exceeds catalog range"
@@ -1808,7 +1653,10 @@ impl Core {
             )
             .optional()?;
         if let Some(old) = &old {
-            if (size == 0 || old.size == size) && old.availability != "missing" {
+            if published_sha.is_none()
+                && (size == 0 || old.size == size)
+                && old.availability != "missing"
+            {
                 return Ok((old.clone(), false));
             }
         }
@@ -1817,10 +1665,10 @@ impl Core {
             .map(|asset| asset.id)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         self.db()?.execute(
-            "INSERT INTO assets(id,library_id,path,path_key,filename,extension,kind,size,modified_at,modified_stamp,availability,source_key,key)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?10,'remote',?9,?9)
-             ON CONFLICT(id) DO UPDATE SET path=excluded.path,path_key=excluded.path_key,filename=excluded.filename,size=excluded.size,modified_stamp=excluded.modified_stamp,width=NULL,height=NULL,metadata_json='{}',captured_at='',captured_at_checked=0,availability='remote',sha256=NULL",
-             params![id,library_id,path,path_key(&path),filename,extension,kind,size,source_key,format!("remote:{}",Uuid::new_v4())])?;
+            "INSERT INTO assets(id,library_id,path,path_key,filename,extension,kind,size,modified_at,modified_stamp,availability,source_key,key,sha256)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?10,'remote',?9,?9,?11)
+             ON CONFLICT(id) DO UPDATE SET path=excluded.path,path_key=excluded.path_key,filename=excluded.filename,size=excluded.size,modified_stamp=excluded.modified_stamp,width=NULL,height=NULL,metadata_json='{}',captured_at='',captured_at_checked=0,created_at='',created_at_checked=0,availability='remote',quick_hash=NULL,sha256=excluded.sha256",
+             params![id,library_id,path,path_key(&path),filename,extension,kind,size,source_key,format!("remote:{}",Uuid::new_v4()),published_sha.map(str::to_ascii_lowercase)])?;
         Ok((self.asset(&id)?, is_new))
     }
 
@@ -1859,10 +1707,13 @@ impl Core {
     }
 
     pub fn finish_remote_scan(&self, library_id: &str, keys: &[String]) -> Result<()> {
+        let keys: HashSet<_> = keys.iter().collect();
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let known = {
-            let db = self.db()?;
-            let mut statement = db.prepare(
-                "SELECT id,source_key FROM assets WHERE library_id=?1 AND source_key IS NOT NULL",
+            let mut statement = tx.prepare(
+                "SELECT id,source_key FROM assets WHERE library_id=?1 AND source_key IS NOT NULL
+                 AND availability<>'missing' AND trashed_at IS NULL",
             )?;
             let rows = statement
                 .query_map([library_id], |row| {
@@ -1871,13 +1722,16 @@ impl Core {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        let keys: std::collections::HashSet<_> = keys.iter().collect();
-        for (id, key) in known {
-            if !keys.contains(&key) {
-                self.db()?
-                    .execute("UPDATE assets SET availability='missing' WHERE id=?1", [id])?;
+        {
+            let mut hide =
+                tx.prepare_cached("UPDATE assets SET availability='missing' WHERE id=?1")?;
+            for (id, key) in known {
+                if !keys.contains(&key) {
+                    hide.execute([id])?;
+                }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1885,7 +1739,7 @@ impl Core {
         let db = self.db()?;
         let mut asset = db
             .query_row(
-                &format!("SELECT {ASSET_COLUMNS} FROM assets WHERE id=?1"),
+                &format!("SELECT {ASSET_COLUMNS} FROM assets WHERE id=?1 AND trashed_at IS NULL"),
                 [id],
                 asset_row,
             )
@@ -1957,8 +1811,12 @@ impl Core {
         };
         // A failed/unsupported metadata read also completes this one-time
         // migration. Explicit refresh or scan will retry the actual source.
+        let mut network_path = crate::network_path::network_path_checker();
         let values: Vec<_> = candidates
             .into_iter()
+            // Sorting can run on startup. Leave network rows pending for a
+            // user-initiated scan and continue through all local candidates.
+            .filter(|row| !network_path(&row.3) && !network_path(&row.2))
             .map(|candidate| {
                 let created_at = dunce::canonicalize(&candidate.2)
                     .ok()
@@ -1996,238 +1854,16 @@ impl Core {
         Ok(())
     }
 
-    fn mark_batch(&self, args: &MarkBatch) -> Result<usize> {
-        ensure!(
-            (1..=1000).contains(&args.ids.len()),
-            "E_INVALID: A batch must contain 1 to 1000 assets"
-        );
-        ensure!(
-            args.rating.is_some() || args.flag.is_some() || args.color_label.is_some(),
-            "E_INVALID: A batch must set a rating, flag or color label"
-        );
-        ensure!(
-            args.rating.is_none_or(|rating| rating <= 5),
-            "E_INVALID: Rating must be an integer from 0 to 5"
-        );
-        ensure!(
-            args.flag.as_deref().is_none_or(valid_flag),
-            "E_INVALID: Flag must be none, pick or reject"
-        );
-        ensure!(
-            args.color_label.as_deref().is_none_or(valid_color_label),
-            "E_INVALID: Color label must be none, red, yellow, green or blue"
-        );
-        let ids = self.with_pair_members(&args.ids)?;
-        let mut db = self.db()?;
-        let transaction = db.transaction()?;
-        let mut updated = 0;
-        for id in &ids {
-            let changed = transaction.execute(
-                "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label) WHERE id=?4",
-                params![args.rating, args.flag, args.color_label, id],
-            )?;
-            // Dropping the transaction rolls back every earlier mark in this batch.
-            ensure!(changed == 1, "E_NOT_FOUND: Asset does not exist");
-            updated += changed;
-        }
-        transaction.commit()?;
-        drop(db);
-        self.sync_xmp_if_enabled(&ids);
-        Ok(updated)
-    }
-
-    /// Moves local originals to the system Trash. A RAW and its same-named JPEG in
-    /// the same folder move together. The rows keep their marks for 30 days.
-    fn trash_assets(&self, ids: &[String]) -> Result<Value> {
-        let mut wanted: Vec<String> = Vec::new();
-        for id in ids {
-            let asset = self.asset(id)?;
-            ensure!(
-                asset.source_key.is_none(),
-                "E_REMOTE: 网络存储上的照片不能移到废纸篓"
-            );
-            for member in std::iter::once(asset.id.clone()).chain(self.pair_partner(&asset)?) {
-                if !wanted.contains(&member) {
-                    wanted.push(member);
-                }
-            }
-        }
-        let mut trashed = Vec::new();
-        let mut failed = Vec::new();
-        for id in wanted {
-            let outcome = (|| -> Result<()> {
-                let asset = self.asset(&id)?;
-                let already: Option<String> = self.db()?.query_row(
-                    "SELECT trashed_at FROM assets WHERE id=?1",
-                    [&id],
-                    |row| row.get(0),
-                )?;
-                ensure!(already.is_none(), "E_CONFLICT: Already in the Trash");
-                let path = self.checked_asset_path(&asset)?;
-                let landed = crate::recycle::move_to_trash(&path)?;
-                self.db()?.execute(
-      "UPDATE assets SET availability='missing',trashed_at=datetime('now'),trash_path=?1 WHERE id=?2",
-      params![landed.map(|path| path.to_string_lossy().into_owned()), id],
-  )?;
-                Ok(())
-            })();
-            match outcome {
-                Ok(()) => trashed.push(id),
-                Err(error) => failed.push(json!({"id": id, "message": format!("{error:#}")})),
-            }
-        }
-        Ok(json!({"trashed": trashed, "failed": failed}))
-    }
-
-    /// Puts trashed photos back where they were, with their marks.
-    fn restore_assets(&self, ids: &[String]) -> Result<Value> {
-        let mut restored = Vec::new();
-        let mut failed = Vec::new();
-        for id in ids {
-            let outcome = (|| -> Result<()> {
-                let (path, trash_path): (String, Option<String>) = self
-                    .db()?
-                    .query_row(
-                        "SELECT path,trash_path FROM assets WHERE id=?1 AND trashed_at IS NOT NULL",
-                        [id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?
-                    .context("E_NOT_FOUND: This photo is not in the Trash")?;
-                crate::recycle::put_back(Path::new(&path), trash_path.as_deref().map(Path::new))?;
-                self.db()?.execute(
-      "UPDATE assets SET availability='available',trashed_at=NULL,trash_path=NULL WHERE id=?1",
-      [id],
-         )?;
-                Ok(())
-            })();
-            match outcome {
-                Ok(()) => restored.push(id.clone()),
-                Err(error) => failed.push(json!({"id": id, "message": format!("{error:#}")})),
-            }
-        }
-        Ok(json!({"restored": restored, "failed": failed}))
-    }
-
-    /// `ids` plus the other half of each RAW + JPEG pair in libraries that show pairs
-    /// as one photo, so a mark always covers what the grid shows. Unknown ids fail.
-    fn with_pair_members(&self, ids: &[String]) -> Result<Vec<String>> {
-        let mut members = Vec::with_capacity(ids.len());
-        for id in ids {
-            let asset = self.asset(id)?;
-            if !members.contains(&asset.id) {
-                members.push(asset.id.clone());
-            }
-            if self.library(&asset.library_id)?.pair_raw_jpeg {
-                if let Some(partner) = self.pair_partner(&asset)? {
-                    if !members.contains(&partner) {
-                        members.push(partner);
-                    }
-                }
-            }
-        }
-        Ok(members)
-    }
-
-    /// Both halves of a RAW + JPEG pair (`[raw, raster]`) when `pair_raw_jpeg` is active
-    /// on the asset's library and an unambiguous sibling exists.
-    pub fn asset_variants(&self, asset: &Asset) -> Result<Option<Value>> {
-        if asset.library_id.is_empty() || !self.library(&asset.library_id)?.pair_raw_jpeg {
-            return Ok(None);
-        }
-        let Some(partner) = self.pair_partner_entry(asset)? else {
-            return Ok(None);
-        };
-        let self_entry = query::PairVariant {
-            id: asset.id.clone(),
-            filename: asset.filename.clone(),
-            extension: asset.extension.clone(),
-            kind: asset.kind.clone(),
-            has_edits: asset.has_edits,
-        };
-        let pair = if self_entry.kind == "raw" {
-            [self_entry, partner]
-        } else {
-            [partner, self_entry]
-        };
-        Ok(Some(serde_json::to_value(pair)?))
-    }
-
-    /// The other half of a local RAW + JPEG pair: same folder, same name, one RAW and one JPEG.
-    fn pair_partner(&self, asset: &Asset) -> Result<Option<String>> {
-        if asset.source_key.is_some() {
-            return Ok(None);
-        }
-        Ok(self.pair_partner_entry(asset)?.map(|entry| entry.id))
-    }
-
-    fn pair_partner_entry(&self, asset: &Asset) -> Result<Option<query::PairVariant>> {
-        let loc = asset.source_key.as_deref().unwrap_or(&asset.path);
-        let path = Path::new(loc);
-        let (Some(folder), Some(stem)) = (path.parent(), path.file_stem()) else {
-            return Ok(None);
-        };
-        let is_jpeg =
-            |extension: &str| matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg");
-        if asset.kind != "raw" && !is_jpeg(&asset.extension) {
-            return Ok(None);
-        }
-        let db = self.db()?;
-        let mut statement = db.prepare(
-            "SELECT id,COALESCE(source_key,path),filename,extension,kind,\
-             (edit_json IS NOT NULL OR crop_json IS NOT NULL) AS has_edits \
-             FROM assets WHERE library_id=?1 AND id<>?2 AND trashed_at IS NULL \
-             AND availability<>'missing' AND filename LIKE ?3 ESCAPE '\\'",
-        )?;
-        let pattern = format!(
-            "{}.%",
-            stem.to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        let candidates = statement
-            .query_map(params![asset.library_id, asset.id, pattern], |row| {
-                Ok((
-                    row.get::<_, String>(1)?,
-                    query::PairVariant {
-                        id: row.get(0)?,
-                        filename: row.get(2)?,
-                        extension: row.get(3)?,
-                        kind: row.get(4)?,
-                        has_edits: row.get::<_, i64>(5)? != 0,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let same_stem: Vec<_> = candidates
-            .into_iter()
-            .filter(|(other_loc, other)| {
-                let other_path = Path::new(other_loc);
-                other_path.parent() == Some(folder)
-                    && other_path.file_stem() == Some(stem)
-                    && (other.kind == "raw" || is_jpeg(&other.extension))
-            })
-            .collect();
-        // Match `list_snapshot`: only pair when there is a single unambiguous counterpart
-        // of the opposite format (`1 RAW + 1 JPEG`).
-        if same_stem.len() != 1 {
-            return Ok(None);
-        }
-        let (_, partner) = same_stem.into_iter().next().unwrap();
-        if (asset.kind == "raw" && is_jpeg(&partner.extension))
-            || (is_jpeg(&asset.extension) && partner.kind == "raw")
-        {
-            Ok(Some(partner))
-        } else {
-            Ok(None)
-        }
-    }
-
     pub fn mark_batch_library(&self, ids: &[String]) -> Result<String> {
+        let db = self.db()?;
+        let tx = db.unchecked_transaction()?;
+        let mut lookup = tx.prepare_cached("SELECT library_id FROM assets WHERE id=?1")?;
         let mut library = None;
         for id in ids {
-            let current = self.asset(id)?.library_id;
+            let current: String = lookup
+                .query_row([id], |row| row.get(0))
+                .optional()?
+                .context("E_NOT_FOUND: Asset does not exist")?;
             match &library {
                 None => library = Some(current),
                 Some(first) => ensure!(
@@ -2239,14 +1875,12 @@ impl Core {
         library.context("E_INVALID: A batch must contain 1 to 1000 assets")
     }
 
-    /// Photo count, latest capture day and up to four cover photos per library,
-    /// newest first. Read from the index only; no file or network access.
     /// Local photos of a library that are on disk, newest capture first (the default grid
     /// order), for background preview rendering. Remote and missing photos are excluded.
     pub fn local_asset_ids(&self, library_id: &str) -> Result<Vec<String>> {
         let db = self.db()?;
         let mut statement = db.prepare(
-"SELECT id FROM assets WHERE library_id=?1 AND source_key IS NULL AND availability!='missing' ORDER BY captured_at DESC,id",
+"SELECT id FROM assets WHERE library_id=?1 AND source_key IS NULL AND trashed_at IS NULL AND availability!='missing' ORDER BY captured_at DESC,id",
 )?;
         let ids = statement
             .query_map([library_id], |row| row.get::<_, String>(0))?
@@ -2266,45 +1900,42 @@ impl Core {
         Ok(ids)
     }
 
-    pub fn expand_pair_members(&self, ids: &[String]) -> Result<Vec<String>> {
-        let mut members = Vec::with_capacity(ids.len());
-        for id in ids {
-            let asset = self.asset(id)?;
-            if !members.contains(&asset.id) {
-                members.push(asset.id.clone());
-            }
-            if self.library(&asset.library_id)?.pair_raw_jpeg {
-                if let Some(partner) = self.pair_partner_entry(&asset)? {
-                    if !members.contains(&partner.id) {
-                        members.push(partner.id);
-                    }
-                }
-            }
-        }
-        Ok(members)
-    }
+    /// File count, latest capture day and up to four cover files from a single
+    /// index snapshot. Recycle state is independent of storage availability.
     pub fn library_summaries(&self) -> Result<HashMap<String, Value>> {
         let db = self.db()?;
-        let mut counts = db.prepare(
-     "SELECT library_id,COUNT(*),MAX(NULLIF(substr(captured_at,1,10),'')) FROM assets WHERE availability<>'missing' GROUP BY library_id",
+        let snapshot = db.unchecked_transaction()?;
+        let mut counts = snapshot.prepare(
+            "SELECT library_id,COUNT(*),MAX(NULLIF(substr(captured_at,1,10),''))
+             FROM assets WHERE trashed_at IS NULL AND availability<>'missing'
+             GROUP BY library_id",
         )?;
         let mut summaries: HashMap<String, Value> = counts
             .query_map([], |row| {
-         Ok((
-      row.get::<_, String>(0)?,
-      json!({"asset_count": row.get::<_, i64>(1)?, "latest_capture": row.get::<_, Option<String>>(2)?, "cover_asset_ids": []}),
-         ))
-     })?
-     .collect::<rusqlite::Result<_>>()?;
-        let mut covers = db.prepare(
-            "SELECT library_id,id FROM (SELECT library_id,id,ROW_NUMBER() OVER (PARTITION BY library_id ORDER BY (captured_at='') ,captured_at DESC,modified_at DESC,id) AS rank FROM assets WHERE availability IN ('available','remote')) WHERE rank<=4 ORDER BY library_id,rank",
- )?;
-        let rows = covers
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    json!({
+                        "asset_count": row.get::<_, i64>(1)?,
+                        "latest_capture": row.get::<_, Option<String>>(2)?,
+                        "cover_asset_ids": [],
+                    }),
+                ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (library, id) in rows {
+            .collect::<rusqlite::Result<_>>()?;
+        let mut covers = snapshot.prepare(
+            "SELECT library_id,id FROM (
+                 SELECT library_id,id,ROW_NUMBER() OVER (
+                     PARTITION BY library_id
+                     ORDER BY (captured_at=''),captured_at DESC,modified_at DESC,id
+                 ) AS rank
+                 FROM assets WHERE trashed_at IS NULL AND availability IN ('available','remote')
+             ) WHERE rank<=4 ORDER BY library_id,rank",
+        )?;
+        let rows = covers.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (library, id) = row?;
             if let Some(ids) = summaries
                 .get_mut(&library)
                 .and_then(|summary| summary["cover_asset_ids"].as_array_mut())
@@ -2406,12 +2037,44 @@ impl Core {
             .modified()?
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
+        self.local_preview_fingerprint(asset, stamp, info.len(), uncropped, true)
+    }
+
+    /// Last indexed local preview identity, strictly from the catalog. An
+    /// unknown revision or a recipe needing an AI pack is a cache miss.
+    pub fn indexed_preview_fingerprint(&self, asset: &Asset) -> Result<String> {
+        let stamp = DateTime::parse_from_rfc3339(&asset.modified_at)
+            .ok()
+            .and_then(|time| time.timestamp_nanos_opt())
+            .and_then(|stamp| u128::try_from(stamp).ok())
+            .context("E_CACHE_MISS: No indexed local modification time")?;
+        let version = if asset.kind == "video" {
+            VIDEO_INSPECTION_VERSION
+        } else {
+            INSPECTION_VERSION
+        };
+        ensure!(
+            asset.source_key.is_none()
+                && self.asset_fingerprint(&asset.id)? == format!("{version}:{stamp}"),
+            "E_CACHE_MISS: The indexed preview revision is unavailable"
+        );
+        self.local_preview_fingerprint(asset, stamp, asset.size, false, false)
+    }
+
+    fn local_preview_fingerprint(
+        &self,
+        asset: &Asset,
+        stamp: u128,
+        size: u64,
+        uncropped: bool,
+        allow_pack_lookup: bool,
+    ) -> Result<String> {
         let crop = if uncropped { None } else { asset.crop };
         let base = format!(
             "{}:{}:{}:{}",
             asset.id,
             stamp,
-            info.len(),
+            size,
             serde_json::to_string(&crop)?
         );
         if uncropped {
@@ -2419,9 +2082,13 @@ impl Core {
         }
         if let Some(edit) = asset.effective_edit() {
             if edit.has_non_crop_edits() {
-                let ai_tag = if edit.detail.denoise_mode == "ai"
-                    && (edit.detail.chroma > 0.0 || edit.detail.luma > 0.0)
-                {
+                let uses_ai = edit.detail.denoise_mode == "ai"
+                    && (edit.detail.chroma > 0.0 || edit.detail.luma > 0.0);
+                ensure!(
+                    allow_pack_lookup || (!uses_ai && edit.super_res.scale <= 1),
+                    "E_CACHE_MISS: The edit requires a live model fingerprint"
+                );
+                let ai_tag = if uses_ai {
                     self.ai_packs.ai_denoise_fingerprint_tag()
                 } else {
                     String::new()
@@ -2454,23 +2121,6 @@ fn has_any_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
         params![table, column],
         |row| row.get(0),
     )?)
-}
-
-#[derive(Deserialize)]
-struct MarkBatch {
-    ids: Vec<String>,
-    rating: Option<u8>,
-    flag: Option<String>,
-    #[serde(default)]
-    color_label: Option<String>,
-}
-
-fn valid_flag(flag: &str) -> bool {
-    matches!(flag, "none" | "pick" | "reject")
-}
-
-fn valid_color_label(label: &str) -> bool {
-    matches!(label, "none" | "red" | "yellow" | "green" | "blue")
 }
 
 /// `tier` wins; legacy `max_size` maps to the smallest covering tier.

@@ -95,11 +95,21 @@
   justify-content: center;
 }
 
-.edit-nav-preview.is-pannable {
+.edit-nav-image {
+  position: relative;
+  touch-action: none;
+}
+
+.edit-nav-image.is-pannable {
   cursor: move;
 }
 
-.edit-nav-preview img {
+.edit-nav-image canvas.is-bottom-up {
+  transform: scaleY(-1);
+}
+
+.edit-nav-image canvas,
+.edit-nav-image img {
   width: 100%;
   height: 100%;
   object-fit: contain;

@@ -9,14 +9,17 @@ export default function Field(props: {
   children: (id: string, describedBy?: string) => JSX.Element;
 }) {
   const id = createUniqueId();
-  const describedBy = () => (props.error || props.help ? `${id}-help` : undefined);
+  // Keep the render-prop arguments stable. Reading live validation here would
+  // remount the input on every keystroke and discard its selection and IME state.
+  const describedBy = 'error' in props || 'help' in props ? `${id}-help` : undefined;
   return (
     <div class="nl-field">
       <label for={id}>{props.label}</label>
-      {props.children(id, describedBy())}
-      <Show when={props.error || props.help}>
+      {props.children(id, describedBy)}
+      <Show when={describedBy}>
         <span
-          id={`${id}-help`}
+          id={describedBy}
+          hidden={!props.error && !props.help}
           class={`nl-field-help${props.error ? ' nl-field-help--error' : ''}`}
         >
           {props.error || props.help}

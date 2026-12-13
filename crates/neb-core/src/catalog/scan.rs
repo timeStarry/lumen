@@ -27,6 +27,9 @@ use super::{
     VIDEO_INSPECTION_VERSION,
 };
 
+mod import;
+mod reconcile;
+
 const SCAN_BATCH_SIZE: usize = 250;
 
 pub(super) fn is_package_bundle_name(name: &str) -> bool {
@@ -76,6 +79,55 @@ struct KnownLocalAsset {
     trashed: bool,
 }
 
+fn known_local_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, KnownLocalAsset)> {
+    Ok((
+        row.get(0)?,
+        KnownLocalAsset {
+            id: row.get(1)?,
+            path: row.get(2)?,
+            size: row.get(3)?,
+            modified_stamp: row.get(4)?,
+            availability: row.get(5)?,
+            created_at: row.get(6)?,
+            created_at_checked: row.get(7)?,
+            captured_at_checked: row.get(8)?,
+            quick_hash: row.get(9)?,
+            trashed: row.get(10)?,
+        },
+    ))
+}
+
+const INSPECTION_CHUNK: usize = 64;
+
+/// Bound filesystem concurrency and preserve discovery order for both bulk
+/// scans and post-copy indexing. Never hold a SQLite lock during inspection.
+fn inspect_chunk<T: Sync, U: Send>(
+    items: &[T],
+    inspect: impl Fn(&T) -> U + Sync,
+) -> Result<Vec<U>> {
+    if items.len() < 4 {
+        return Ok(items.iter().map(inspect).collect());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6);
+    std::thread::scope(|scope| {
+        let inspect = &inspect;
+        let handles: Vec<_> = items
+            .chunks(items.len().div_ceil(workers))
+            .map(|slice| scope.spawn(move || slice.iter().map(inspect).collect::<Vec<_>>()))
+            .collect();
+        let mut merged = Vec::with_capacity(items.len());
+        for handle in handles {
+            merged.extend(handle.join().map_err(|_| {
+                anyhow::anyhow!("E_IO: Image inspection worker stopped unexpectedly")
+            })?);
+        }
+        Ok(merged)
+    })
+}
+
 struct InspectedFile {
     width: Option<u32>,
     height: Option<u32>,
@@ -89,6 +141,11 @@ struct InspectedFile {
 struct PreparedLocalUpsert {
     id: String,
     is_new: bool,
+    moved_from: Option<String>,
+    prior_stamp: Option<String>,
+    prior_trashed: bool,
+    /// A verified local receipt also detects replacements with restored timestamps.
+    verified_sha256: Option<String>,
     library_id: String,
     path_string: String,
     path_key: String,
@@ -119,15 +176,34 @@ const LOCAL_UPSERT_SQL: &str = "\
 INSERT INTO assets(id,library_id,path,path_key,filename,extension,kind,size,modified_at,modified_stamp,width,height,metadata_json,availability,created_at,created_at_checked,captured_at,captured_at_checked,key,quick_hash)
 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,1,?16,?17,?18,?19)
 ON CONFLICT(library_id,path_key) DO UPDATE SET path=excluded.path,key=excluded.key,
-sha256=CASE WHEN assets.size=excluded.size AND assets.modified_stamp=excluded.modified_stamp THEN assets.sha256 ELSE NULL END,
-quick_hash=CASE WHEN assets.size=excluded.size AND assets.modified_stamp=excluded.modified_stamp THEN assets.quick_hash ELSE excluded.quick_hash END,
+sha256=CASE WHEN assets.size=excluded.size AND assets.modified_stamp=excluded.modified_stamp
+              AND (?22 IS NULL OR assets.sha256=?22) THEN assets.sha256 ELSE NULL END,
+quick_hash=CASE WHEN ?22 IS NULL AND assets.size=excluded.size AND assets.modified_stamp=excluded.modified_stamp
+                THEN assets.quick_hash ELSE excluded.quick_hash END,
 filename=excluded.filename,extension=excluded.extension,
 kind=excluded.kind,size=excluded.size,modified_at=excluded.modified_at,modified_stamp=excluded.modified_stamp,
 width=excluded.width,height=excluded.height,metadata_json=excluded.metadata_json,availability=excluded.availability,
 captured_at=excluded.captured_at,captured_at_checked=excluded.captured_at_checked,
 created_at=CASE WHEN assets.source_key IS NULL THEN excluded.created_at ELSE assets.created_at END,
 created_at_checked=CASE WHEN assets.source_key IS NULL THEN 1 ELSE assets.created_at_checked END,
-trashed_at=NULL,trash_path=NULL";
+trashed_at=NULL,trash_path=NULL
+WHERE assets.id=excluded.id AND assets.modified_stamp=?20 AND (assets.trashed_at IS NOT NULL)=?21";
+
+/// Only queried for previously trashed rows whose paths have reappeared.
+/// Keep receipts out of the in-memory snapshot of the entire library.
+fn verify_returned_original(db: &rusqlite::Connection, id: &str, path: &Path) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let receipt: Option<String> = db
+        .query_row(
+            "SELECT trash_path FROM assets WHERE id=?1 AND path_key=?2
+         AND source_key IS NULL AND trashed_at IS NOT NULL",
+            params![id, path_key(&path.to_string_lossy())],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    crate::recycle::verify_external_restore(path, receipt.as_deref())
+}
 
 struct DiscoveredLocalFile {
     path: PathBuf,
@@ -140,6 +216,8 @@ struct DiscoveredLocalFile {
     created_at: String,
     stamp: String,
     folder_label: String,
+    prehashed: Option<String>,
+    moved_from: Option<String>,
 }
 
 fn dir_mtime_nanos(info: &fs::Metadata) -> i64 {
@@ -292,40 +370,25 @@ impl Core {
         let mut report = ScanReport::default();
 
         // Snapshot existing state once so unchanged files skip without per-file SQL or locks.
-        let (existing, known_local) = {
+        let known_local = {
             let db = self.db()?;
-            let mut all_stmt = db.prepare("SELECT id FROM assets WHERE library_id=?1")?;
-            let existing = all_stmt
-                .query_map([library_id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-
+            // A cancelled, failed or interrupted pass must not let the next
+            // quick scan accept the last successful pass's watermarks.
+            db.execute(
+                "DELETE FROM library_dir_watermarks WHERE library_id=?1",
+                [library_id],
+            )?;
             let mut local_stmt = db.prepare(
                 "SELECT path_key,id,path,size,modified_stamp,availability,created_at,created_at_checked,captured_at_checked,quick_hash,trashed_at IS NOT NULL \
                  FROM assets WHERE library_id=?1 AND source_key IS NULL",
             )?;
-            let mut map = HashMap::with_capacity(existing.len());
-            let rows = local_stmt.query_map([library_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    KnownLocalAsset {
-                        id: row.get(1)?,
-                        path: row.get(2)?,
-                        size: row.get(3)?,
-                        modified_stamp: row.get(4)?,
-                        availability: row.get(5)?,
-                        created_at: row.get(6)?,
-                        created_at_checked: row.get(7)?,
-                        captured_at_checked: row.get(8)?,
-                        quick_hash: row.get(9)?,
-                        trashed: row.get(10)?,
-                    },
-                ))
-            })?;
+            let mut map = HashMap::new();
+            let rows = local_stmt.query_map([library_id], known_local_row)?;
             for row in rows {
                 let (key, asset) = row?;
                 map.insert(key, asset);
             }
-            (existing, map)
+            map
         };
 
         let mut seen_keys: HashSet<String> = HashSet::with_capacity(known_local.len());
@@ -335,6 +398,7 @@ impl Core {
         let mut dir_watermarks: HashMap<String, i64> = HashMap::new();
         let mut to_inspect: Vec<DiscoveredLocalFile> = Vec::new();
         let mut discovered = 0usize;
+        let mut complete = true;
 
         on_progress(ScanProgress {
             library_id: library_id.to_owned(),
@@ -365,11 +429,7 @@ impl Core {
         {
             if is_cancelled() {
                 if !pending_patches.is_empty() {
-                    let _ = self.flush_scan_batch(
-                        &mut pending_upserts,
-                        &mut pending_patches,
-                        &mut report,
-                    );
+                    self.flush_scan_batch(&mut pending_upserts, &mut pending_patches, &mut report)?;
                 }
                 report.cancelled = true;
                 return Ok(report);
@@ -377,6 +437,7 @@ impl Core {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
+                    complete = false;
                     report.errors.push(ScanError {
                         path: error.path().unwrap_or(root).to_string_lossy().into(),
                         message: error.to_string(),
@@ -387,6 +448,8 @@ impl Core {
             if entry.file_type().is_dir() {
                 if let (Some(path_str), Ok(meta)) = (entry.path().to_str(), entry.metadata()) {
                     dir_watermarks.insert(path_key(path_str), dir_mtime_nanos(&meta));
+                } else {
+                    complete = false;
                 }
                 continue;
             }
@@ -414,6 +477,7 @@ impl Core {
             let info = match entry.metadata() {
                 Ok(info) => info,
                 Err(error) => {
+                    complete = false;
                     report.errors.push(ScanError {
                         path: path.to_string_lossy().into(),
                         message: error.to_string(),
@@ -422,6 +486,7 @@ impl Core {
                 }
             };
             let Some(path_str) = path.to_str() else {
+                complete = false;
                 report.errors.push(ScanError {
                     path: path.to_string_lossy().into(),
                     message: "E_INVALID: Image path is not valid Unicode".into(),
@@ -434,12 +499,24 @@ impl Core {
 
             // Fast in-memory check for unchanged files under canonical_root.
             if let Some(known) = known_local.get(&key) {
+                seen_keys.insert(key.clone());
+                if known.trashed {
+                    if let Err(error) = verify_returned_original(&*self.db()?, &known.id, path) {
+                        // Keep the old receipt, marks and cache attached to the
+                        // hidden row. Continue inspecting unrelated new files.
+                        complete = false;
+                        report.errors.push(ScanError {
+                            path: path_str.to_owned(),
+                            message: format!("{error:#}"),
+                        });
+                        continue;
+                    }
+                }
                 if !known.trashed
                     && known.size == info.len()
                     && known.modified_stamp == stamp
                     && matches!(known.availability.as_str(), "available" | "unsupported")
                 {
-                    seen_keys.insert(key);
                     let created_at = file_created_at(&info);
                     if !known.created_at_checked || known.created_at != created_at {
                         pending_patches.push(PendingPatch::CreatedAt {
@@ -495,6 +572,8 @@ impl Core {
                 created_at: file_created_at(&info),
                 stamp,
                 folder_label,
+                prehashed: None,
+                moved_from: None,
             });
             if discovered.is_multiple_of(150) {
                 on_progress(ScanProgress {
@@ -517,6 +596,17 @@ impl Core {
             self.flush_scan_batch(&mut pending_upserts, &mut pending_patches, &mut report)?;
         }
 
+        let Some(absent) = reconcile::Absences::plan(
+            &canonical_root,
+            &known_local,
+            &seen_keys,
+            &mut to_inspect,
+            is_cancelled,
+        ) else {
+            report.cancelled = true;
+            return Ok(report);
+        };
+
         // Phase 2: Bounded parallel inspection of new/modified files in progressive 64-file
         // batches so SMB / NAS latency is hidden and newly indexed photos appear live in UI.
         let total_to_inspect = to_inspect.len();
@@ -532,82 +622,31 @@ impl Core {
                 total: total_to_inspect,
                 current_folder: to_inspect[0].folder_label.clone(),
             });
-            let worker_count = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 6);
-            const CHUNK_SIZE: usize = 64;
-            for chunk in to_inspect.chunks(CHUNK_SIZE) {
+            for chunk in to_inspect.chunks(INSPECTION_CHUNK) {
                 if is_cancelled() {
                     report.cancelled = true;
                     return Ok(report);
                 }
-                let outcomes: Vec<Result<PreparedLocalUpsert, ScanError>> =
-                    if chunk.len() >= 4 && worker_count > 1 {
-                        let threads = worker_count.min(chunk.len());
-                        let per_worker = chunk.len().div_ceil(threads);
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(threads);
-                            for slice in chunk.chunks(per_worker) {
-                                let library_ref = &library;
-                                let root_ref = &canonical_root;
-                                let known_ref = &known_local;
-                                let xmp_ref = &xmp_keys;
-                                handles.push(scope.spawn(move || {
-                                    slice
-                                        .iter()
-                                        .map(|item| {
-                                            prepare_discovered_upsert(
-                                                library_ref,
-                                                root_ref,
-                                                item,
-                                                known_ref,
-                                                xmp_ref,
-                                            )
-                                            .map_err(
-                                                |error| ScanError {
-                                                    path: item.path_string.clone(),
-                                                    message: format!("{error:#}"),
-                                                },
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                }));
-                            }
-                            let mut merged = Vec::with_capacity(chunk.len());
-                            for handle in handles {
-                                if let Ok(part) = handle.join() {
-                                    merged.extend(part);
-                                }
-                            }
-                            merged
-                        })
-                    } else {
-                        chunk
-                            .iter()
-                            .map(|item| {
-                                prepare_discovered_upsert(
-                                    &library,
-                                    &canonical_root,
-                                    item,
-                                    &known_local,
-                                    &xmp_keys,
-                                )
-                                .map_err(|error| ScanError {
-                                    path: item.path_string.clone(),
-                                    message: format!("{error:#}"),
-                                })
-                            })
-                            .collect()
-                    };
-
+                let outcomes = inspect_chunk(chunk, |item| {
+                    prepare_discovered_upsert(
+                        &library,
+                        &canonical_root,
+                        item,
+                        &known_local,
+                        Some(&xmp_keys),
+                    )
+                    .map_err(|error| ScanError {
+                        path: item.path_string.clone(),
+                        message: format!("{error:#}"),
+                    })
+                })?;
                 for outcome in outcomes {
                     match outcome {
-                        Ok(upsert) => {
-                            seen_keys.insert(upsert.path_key.clone());
-                            pending_upserts.push(upsert);
+                        Ok(upsert) => pending_upserts.push(upsert),
+                        Err(err) => {
+                            complete = false;
+                            report.errors.push(err);
                         }
-                        Err(err) => report.errors.push(err),
                     }
                 }
                 processed_new += chunk.len();
@@ -646,112 +685,24 @@ impl Core {
             current_folder: String::new(),
         });
 
-        // Keep missing assets (including their edits) so reconnecting is lossless.
-        // Rows previously indexed inside child macOS package bundles (.photoslibrary, .lrdata, etc.)
-        // are removed cleanly when untouched, or marked missing if the user rated/flagged/tagged them.
-        let mut missing: Vec<(String, u64, Option<String>)> = Vec::new();
-        let mut bundle_candidates: Vec<String> = Vec::new();
-        for (key, known) in &known_local {
-            if known.trashed || seen_keys.contains(key) {
-                continue;
-            }
-            if has_sub_bundle_ancestor(&canonical_root, Path::new(&known.path)) {
-                bundle_candidates.push(known.id.clone());
-                continue;
-            }
-            if let Err(error) = fs::metadata(&known.path) {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    missing.push((known.id.clone(), known.size, known.quick_hash.clone()));
-                }
-            }
+        if is_cancelled() {
+            report.cancelled = true;
+            return Ok(report);
         }
-
-        if !bundle_candidates.is_empty() {
+        ensure!(
+            root.is_dir(),
+            "E_OFFLINE: Library root was disconnected during scanning"
+        );
+        ensure!(
+            path_key(&dunce::canonicalize(root)?.to_string_lossy()) == path_key(&library.root),
+            "E_PATH: Library root changed during scanning"
+        );
+        // Only a complete enumeration can conclude that entries disappeared.
+        // Unknown codecs still count as enumerated files, not scan interruptions.
+        if complete {
             let mut db = self.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut delete_unmarked = tx.prepare_cached(
-                    "DELETE FROM assets WHERE id=?1
-                     AND rating=0 AND flag='none' AND color_label='none' AND crop_json IS NULL
-                     AND NOT EXISTS(SELECT 1 FROM collection_items WHERE asset_id=assets.id)
-                     AND NOT EXISTS(SELECT 1 FROM asset_keywords WHERE asset_id=assets.id)",
-                )?;
-                let mut hide_marked =
-                    tx.prepare_cached("UPDATE assets SET availability='missing' WHERE id=?1")?;
-                for id in &bundle_candidates {
-                    if delete_unmarked.execute([id])? == 0 {
-                        hide_marked.execute([id])?;
-                    }
-                }
-            }
-            tx.commit()?;
-        }
-
-        if !missing.is_empty() {
-            const FILE_COLUMNS: &str = "path,path_key,filename,extension,kind,size,modified_at,modified_stamp,width,height,metadata_json,availability,created_at,created_at_checked,captured_at,captured_at_checked,key,quick_hash,sha256";
-            let mut db = self.db()?;
-            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut mark_missing = transaction
-                    .prepare_cached("UPDATE assets SET availability='missing' WHERE id=?1")?;
-                for (old_id, _, _) in &missing {
-                    mark_missing.execute([old_id])?;
-                }
-            }
-            for (old_id, size, hash) in &missing {
-                let Some(hash) = hash else { continue };
-                let candidates: Vec<String> = {
-                    let mut find = transaction.prepare_cached(
-                        "SELECT id FROM assets WHERE library_id=?1 AND size=?2 AND quick_hash=?3 AND availability<>'missing' AND source_key IS NULL",
-                    )?;
-                    let ids = find
-                        .query_map(params![library_id, size, hash], |row| {
-                            row.get::<_, String>(0)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    ids
-                };
-                let fresh: Vec<&String> = candidates
-                    .iter()
-                    .filter(|id| !existing.contains(*id))
-                    .collect();
-                // Two copies of the same file are ambiguous; leave both untouched.
-                let [new_id] = fresh.as_slice() else { continue };
-                let values: Vec<rusqlite::types::Value> = transaction.query_row(
-                    &format!("SELECT {FILE_COLUMNS} FROM assets WHERE id=?1"),
-                    [new_id],
-                    |row| (0..19).map(|index| row.get(index)).collect(),
-                )?;
-                transaction.execute("DELETE FROM assets WHERE id=?1", [new_id])?;
-                let assignments = FILE_COLUMNS
-                    .split(',')
-                    .enumerate()
-                    .map(|(index, column)| format!("{column}=?{}", index + 1))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut bound: Vec<&dyn rusqlite::ToSql> = values
-                    .iter()
-                    .map(|value| value as &dyn rusqlite::ToSql)
-                    .collect();
-                bound.push(old_id);
-                transaction.execute(
-                    &format!("UPDATE assets SET {assignments} WHERE id=?20"),
-                    bound.as_slice(),
-                )?;
-                report.moved += 1;
-            }
-            transaction.commit()?;
-        }
-
-        // Persist directory mtime watermarks after a complete scan so subsequent automatic
-        // checks can skip unchanged directories in milliseconds.
-        if !dir_watermarks.is_empty() {
-            let mut db = self.db()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM library_dir_watermarks WHERE library_id=?1",
-                [library_id],
-            )?;
+            absent.apply(&tx)?;
             {
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO library_dir_watermarks(library_id,dir_key,mtime_nanos) VALUES(?1,?2,?3)",
@@ -794,12 +745,42 @@ impl Core {
                 }
             }
             if !upserts.is_empty() {
+                // Discovery is intentionally outside the write transaction.
+                // Never untrash a photo or overwrite a newer inspection that
+                // was committed while this batch was being decoded.
                 let mut upsert_stmt = tx.prepare_cached(LOCAL_UPSERT_SQL)?;
+                // Rebind the old identity and write the refreshed file columns
+                // together. A failed upsert also rolls back the key change.
+                let mut move_key = tx.prepare_cached(
+                    "UPDATE assets SET path_key=?1 WHERE id=?2 AND library_id=?3
+                     AND path_key=?4 AND size=?5 AND quick_hash=?6
+                     AND source_key IS NULL AND trashed_at IS NULL",
+                )?;
                 let mut sidecar_stmt = tx.prepare_cached(
                     "UPDATE assets SET rating=COALESCE(?1,rating),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label),crop_json=COALESCE(?4,crop_json),edit_json=COALESCE(?5,edit_json) WHERE id=?6",
                 )?;
                 for item in upserts.drain(..) {
-                    upsert_stmt.execute(params![
+                    if item.prior_trashed {
+                        // Recheck both the current receipt and the file under
+                        // the SQLite writer lock after parallel inspection.
+                        verify_returned_original(&tx, &item.id, Path::new(&item.path_string))?;
+                    }
+                    if let Some(old) = &item.moved_from {
+                        let moved = move_key.execute(params![
+                            item.path_key,
+                            item.id,
+                            item.library_id,
+                            old,
+                            item.size,
+                            item.quick_hash,
+                        ])?;
+                        ensure!(
+                            moved == 1,
+                            "E_CONFLICT: Photo changed during scan; retry to reconcile the move"
+                        );
+                        report.moved += 1;
+                    }
+                    let changed = upsert_stmt.execute(params![
                         item.id,
                         item.library_id,
                         item.path_string,
@@ -819,7 +800,14 @@ impl Core {
                         item.inspected.capture_checked,
                         item.location_key,
                         item.quick_hash,
+                        item.prior_stamp,
+                        item.prior_trashed,
+                        item.verified_sha256,
                     ])?;
+                    ensure!(
+                        changed == 1,
+                        "E_CONFLICT: Photo changed during scan; retry to reconcile the catalog"
+                    );
                     if item.is_new {
                         if item.initial_rating.is_some()
                             || item.initial_flag.is_some()
@@ -956,9 +944,15 @@ impl Core {
             }
         }
         let is_new = old.is_none();
+        let prior_stamp = old.as_ref().map(|row| row.2.as_str());
+        let prior_trashed = old.as_ref().is_some_and(|row| row.6);
         let id = old
-            .map(|row| row.0)
+            .as_ref()
+            .map(|row| row.0.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if prior_trashed && registered_remote.is_none() {
+            verify_returned_original(&*self.db()?, &id, &path)?;
+        }
         let inspected = inspect_file_metadata(&path, info.len())?;
         let filename = path
             .file_name()
@@ -994,7 +988,13 @@ impl Core {
             );
             return Ok((true, inspected.error));
         }
-        self.db()?.execute(
+        let hash = quick_hash(&path, info.len());
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if prior_trashed {
+            verify_returned_original(&tx, &id, &path)?;
+        }
+        let indexed = tx.execute(
             LOCAL_UPSERT_SQL,
             params![
                 id,
@@ -1015,9 +1015,18 @@ impl Core {
                 inspected.captured_at,
                 inspected.capture_checked,
                 location_key(&library.source_prefix, Path::new(&library.root), &path),
-                quick_hash(&path, info.len()),
+                hash,
+                prior_stamp,
+                prior_trashed,
+                Option::<&str>::None,
             ],
         )?;
+        ensure!(
+            indexed == 1,
+            "E_CONFLICT: Photo changed while opening; retry to reconcile the catalog"
+        );
+        tx.commit()?;
+        drop(db);
         if is_new {
             if let Ok(Some(sidecar)) = crate::xmp::read_sidecar_for_image(&path) {
                 let crop_val = sidecar
@@ -1167,7 +1176,7 @@ impl Core {
     }
 }
 
-fn file_stamp(kind: &str, info: &fs::Metadata) -> String {
+pub(super) fn file_stamp(kind: &str, info: &fs::Metadata) -> String {
     let modified = info.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let modified_nanos = modified
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1186,18 +1195,26 @@ fn prepare_discovered_upsert(
     canonical_root: &Path,
     item: &DiscoveredLocalFile,
     known_local: &HashMap<String, KnownLocalAsset>,
-    xmp_keys: &HashSet<String>,
+    xmp_keys: Option<&HashSet<String>>,
 ) -> Result<PreparedLocalUpsert> {
     ensure!(
         path_is_within(&item.path, canonical_root),
         "E_PATH: File resolves outside the library root"
     );
-    let is_new = !known_local.contains_key(&item.path_key);
-    let id = known_local
-        .get(&item.path_key)
+    let original_key = item.moved_from.as_ref().unwrap_or(&item.path_key);
+    let prior = known_local.get(original_key);
+    let is_new = prior.is_none();
+    let id = prior
         .map(|known| known.id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let inspected = inspect_file_metadata(&item.path, item.size)?;
+    if item.moved_from.is_some() {
+        let metadata = fs::metadata(&item.path)?;
+        ensure!(
+            metadata.len() == item.size && file_stamp(item.kind, &metadata) == item.stamp,
+            "E_CONFLICT: Renamed photo changed during scan; retry to reconcile the move"
+        );
+    }
+    let mut inspected = inspect_file_metadata(&item.path, item.size)?;
     let (
         initial_rating,
         initial_flag,
@@ -1205,11 +1222,23 @@ fn prepare_discovered_upsert(
         initial_crop_json,
         initial_edit_json,
         initial_keywords,
-    ) = if is_new && has_xmp_sidecar(xmp_keys, &item.path) {
-        match crate::xmp::read_sidecar_for_image(&item.path)
-            .ok()
-            .flatten()
-        {
+    ) = if is_new && xmp_keys.is_none_or(|keys| has_xmp_sidecar(keys, &item.path)) {
+        let sidecar = match crate::xmp::read_sidecar_for_image(&item.path) {
+            Ok(sidecar) => sidecar,
+            Err(error) => {
+                // An invalid or ambiguous companion must not hide the photo.
+                // Surface it on the import receipt so the user can repair it.
+                if xmp_keys.is_none() {
+                    let message = format!("XMP: {error:#}");
+                    inspected.error = Some(match inspected.error {
+                        Some(prior) => format!("{prior}\n{message}"),
+                        None => message,
+                    });
+                }
+                None
+            }
+        };
+        match sidecar {
             Some(sidecar) => {
                 let crop_val = sidecar
                     .edit
@@ -1245,6 +1274,10 @@ fn prepare_discovered_upsert(
     Ok(PreparedLocalUpsert {
         id,
         is_new,
+        moved_from: item.moved_from.clone(),
+        prior_stamp: prior.map(|old| old.modified_stamp.clone()),
+        prior_trashed: prior.is_some_and(|old| old.trashed),
+        verified_sha256: None,
         library_id: library.id.clone(),
         path_string: item.path_string.clone(),
         path_key: item.path_key.clone(),
@@ -1257,7 +1290,10 @@ fn prepare_discovered_upsert(
         inspected,
         created_at: item.created_at.clone(),
         location_key: location_key(&library.source_prefix, canonical_root, &item.path),
-        quick_hash: quick_hash(&item.path, item.size),
+        quick_hash: item
+            .prehashed
+            .clone()
+            .or_else(|| quick_hash(&item.path, item.size)),
         initial_rating,
         initial_flag,
         initial_color_label,
@@ -1319,21 +1355,24 @@ fn inspect_file_metadata(path: &Path, size: u64) -> Result<InspectedFile> {
 /// SHA-256 of the first 64 KiB + last 64 KiB + file size as LE bytes.
 /// For files smaller than 128 KiB, hashes the full content + size.
 /// Returns None on any I/O error (the file may be locked or gone).
-fn quick_hash(path: &Path, size: u64) -> Option<String> {
+pub(super) fn quick_hash(path: &Path, size: u64) -> Option<String> {
     const CHUNK: u64 = 64 * 1024;
     let mut file = fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
     if size <= CHUNK * 2 {
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).ok()?;
+        let mut buf = vec![0u8; size as usize];
+        file.read_exact(&mut buf).ok()?;
         hasher.update(&buf);
     } else {
         let mut buf = [0u8; 64 * 1024];
-        let n = file.read(&mut buf).ok()?;
-        hasher.update(&buf[..n]);
+        file.read_exact(&mut buf).ok()?;
+        hasher.update(buf.as_slice());
         file.seek(SeekFrom::End(-(CHUNK as i64))).ok()?;
-        let n = file.read(&mut buf).ok()?;
-        hasher.update(&buf[..n]);
+        file.read_exact(&mut buf).ok()?;
+        hasher.update(buf.as_slice());
+    }
+    if file.metadata().ok()?.len() != size {
+        return None;
     }
     hasher.update(size.to_le_bytes());
     Some(hex::encode(hasher.finalize()))

@@ -39,6 +39,22 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: cargo fmt --all --check
-      - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo check --locked -p neb-app
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Check desktop workflows before release
+        if: runner.os == 'Windows'
+        env:
+          NEBULUME_BROWSER_CHANNEL: msedge
+          NEB_BROWSER_CHANNEL: msedge
+        run: |
+          pnpm --filter @nebulume/ui test:browser --workers=2 --timeout=60000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # CI checks reachability, window size and focus. Timing is recorded
+          # here, with the strict long-task check run on an idle workstation.
+          node scripts/bench-grid.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/bench-workflow.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p neb-cli --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/smoke.mjs --ui

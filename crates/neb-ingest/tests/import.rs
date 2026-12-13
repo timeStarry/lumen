@@ -399,9 +399,23 @@ fn a_member_failure_retains_completed_files_but_stops_later_companions() {
     let plan = service
         .plan(source.path(), destination.path(), "preserve", true)
         .unwrap();
-    // The JPG is published first; the changed RAW must stop the following XMP.
-    fs::write(source.path().join("SHOT.NEF"), b"changed raw").unwrap();
-    let result = service.execute(&plan.id).unwrap();
+    // A change visible during preflight blocks the whole group. Exercise
+    // the distinct race after the JPEG is already durably published.
+    let progress = |event: neb_ingest::ImportProgress| {
+        if event.done_items == 1 && event.current_file.as_deref() == Some("SHOT.NEF") {
+            assert!(destination.path().join("SHOT.JPG").is_file());
+            fs::write(source.path().join("SHOT.NEF"), b"changed raw").unwrap();
+        }
+    };
+    let result = service
+        .execute_with_options(
+            &plan.id,
+            neb_ingest::ExecuteOptions {
+                progress: Some(&progress),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(result.status, "partial");
     assert_eq!(result.copied, 1);
     assert_eq!(result.failed, 2);

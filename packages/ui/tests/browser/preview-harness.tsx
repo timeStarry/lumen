@@ -11,6 +11,8 @@ declare global {
   interface Window {
     previewHarness: {
       thumbnails: (assets: Asset[]) => void;
+      tile: (asset: Asset | undefined) => void;
+      cachedOnly: (enabled: boolean) => void;
       photo: (asset: Asset | undefined) => void;
     };
     previewVisibility: (filename: string, visible: boolean) => void;
@@ -19,7 +21,14 @@ declare global {
 function Harness() {
   const [assets, setAssets] = createSignal<Asset[]>([]);
   const [current, setCurrent] = createSignal<Asset>();
-  window.previewHarness = { thumbnails: setAssets, photo: setCurrent };
+  const [tile, setTile] = createSignal<Asset>();
+  const [cachedOnly, setCachedOnly] = createSignal(false);
+  window.previewHarness = {
+    thumbnails: setAssets,
+    photo: setCurrent,
+    tile: setTile,
+    cachedOnly: setCachedOnly,
+  };
   return (
     <main>
       <div style={{ display: 'grid', 'grid-template-columns': 'repeat(4, 160px)', gap: '12px' }}>
@@ -34,6 +43,20 @@ function Harness() {
           )}
         </For>
       </div>
+      <Show when={tile()}>
+        {(asset) => (
+          <div style={{ width: '160px', height: '140px' }}>
+            <Thumbnail
+              asset={asset()}
+              tile
+              tier="t512"
+              cachedOnly={cachedOnly()}
+              onSelect={() => {}}
+              onOpen={() => {}}
+            />
+          </div>
+        )}
+      </Show>
       <Show when={current()} keyed>
         {(asset) => (
           <div class="immersive-viewer" style={{ position: 'relative', height: '600px' }}>

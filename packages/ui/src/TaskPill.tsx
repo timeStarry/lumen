@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import Icon from './Icon';
 import { Button, IconButton, Progress, Spinner } from './ui';
@@ -20,6 +20,7 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
   const [coords, setCoords] = createSignal({ left: VIEWPORT_GAP, top: VIEWPORT_GAP });
   const [now, setNow] = createSignal(Date.now());
   const all = () => props.tasks.tasks();
+  const rows = createMemo(() => new Map(all().map((item) => [item.id, item])));
   const active = () => props.tasks.running();
   const failed = () => props.tasks.failedCount();
 
@@ -32,6 +33,7 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
 
   function taskDetailLine(task: BackgroundTask): string {
     if (task.error) return task.error;
+    if (task.cancelling) return '正在停止…';
     const eta = task.status === 'running' ? estimateTaskEta(task, now()) : undefined;
     if (task.detail && eta) return `${task.detail} · 剩余${eta}`;
     if (eta) return `剩余${eta}`;
@@ -84,6 +86,21 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
     if (!all().length && open()) setOpen(false);
   });
 
+  function settledIcon(status?: BackgroundTask['status']) {
+    if (status === 'failed') return 'alert-circle';
+    if (status === 'cancelled') return 'close';
+    if (status === 'skipped') return 'minus';
+    return 'circle-check';
+  }
+
+  const lastStatus = () => {
+    if (failed() > 0) return 'failed';
+    return all().reduce<BackgroundTask | undefined>(
+      (latest, item) => ((item.finishedAt ?? 0) > (latest?.finishedAt ?? 0) ? item : latest),
+      undefined,
+    )?.status;
+  };
+
   const summary = () => {
     const running = active();
     if (running.length === 1) {
@@ -95,16 +112,16 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
     }
     if (running.length > 1) return `${running.length} 项后台任务`;
     if (failed() > 0) return `${failed()} 项任务失败`;
+    if (lastStatus() === 'cancelled') return '后台任务已取消';
+    if (lastStatus() === 'skipped') return '后台任务已跳过';
     return '后台任务已完成';
   };
 
-  const pillRatio = () => {
-    const running = active();
-    if (running.length === 1 && running[0].total && running[0].total > 0) {
-      return Math.max(0, Math.min(1, (running[0].processed ?? 0) / running[0].total));
-    }
-    return undefined;
-  };
+  function progressRatio(task?: BackgroundTask) {
+    if (!task?.total || task.total <= 0) return undefined;
+    return Math.max(0, Math.min(1, (task.processed ?? 0) / task.total));
+  }
+  const pillRatio = () => (active().length === 1 ? progressRatio(active()[0]) : undefined);
 
   return (
     <Show when={all().length > 0}>
@@ -113,7 +130,7 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
           ref={trigger}
           type="button"
           class={`task-pill-trigger${failed() > 0 && active().length === 0 ? ' is-failed' : ''}`}
-          aria-label={`后台任务：${summary()}`}
+          aria-label={summary().startsWith('后台任务') ? summary() : `后台任务：${summary()}`}
           aria-expanded={open()}
           aria-haspopup="dialog"
           onClick={() => {
@@ -124,16 +141,13 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
         >
           <Show
             when={active().length > 0}
-            fallback={
-              <Icon
-                name={failed() > 0 ? 'alert-circle' : 'circle-check'}
-                size={14}
-              />
-            }
+            fallback={<Icon name={settledIcon(lastStatus())} size={14} />}
           >
             <Spinner size="sm" />
           </Show>
-          <span class="task-pill-label">{summary()}</span>
+          <span class="task-pill-label" title={summary()}>
+            {summary()}
+          </span>
           <Show when={pillRatio() !== undefined}>
             <span class="task-pill-bar" aria-hidden="true">
               <span style={{ transform: `scaleX(${pillRatio()!})` }} />
@@ -166,69 +180,63 @@ export default function TaskPill(props: { tasks: TaskCenter }) {
               <div class="task-pill-head">
                 <strong>后台任务</strong>
                 <Show when={all().some((t) => t.status !== 'running')}>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => props.tasks.clearFinished()}
-                  >
+                  <Button size="sm" variant="ghost" onClick={() => props.tasks.clearFinished()}>
                     清除已结束
                   </Button>
                 </Show>
               </div>
               <ul class="task-pill-list">
-                <For each={all()}>
-                  {(task) => (
-                    <li class={`task-pill-row is-${task.status}`}>
-                      <div class="task-pill-row-top">
-                        <span class="task-pill-row-icon">
-                          <Show
-                            when={task.status === 'running'}
-                            fallback={
-                              <Icon
-                                name={task.status === 'failed' ? 'alert-circle' : 'circle-check'}
-                                size={14}
-                              />
-                            }
-                          >
-                            <Spinner size="sm" />
+                <For each={Array.from(rows().keys())}>
+                  {(id) => {
+                    // Keep the cancel button mounted (and focused) as progress arrives.
+                    const initial = rows().get(id)!;
+                    const task = () => rows().get(id) ?? initial;
+                    return (
+                      <li class={`task-pill-row is-${task().status}`}>
+                        <div class="task-pill-row-top">
+                          <span class="task-pill-row-icon">
+                            <Show
+                              when={task().status === 'running'}
+                              fallback={<Icon name={settledIcon(task().status)} size={14} />}
+                            >
+                              <Spinner size="sm" />
+                            </Show>
+                          </span>
+                          <span class="task-pill-row-title" title={task().title}>
+                            {task().title}
+                          </span>
+                          <Show when={task().status === 'running' && task().onCancel}>
+                            <IconButton
+                              size="xs"
+                              icon="close"
+                              tipAlign="end"
+                              disabled={task().cancelling}
+                              label={task().cancelLabel || `停止 ${task().title}`}
+                              onClick={() => task().onCancel?.()}
+                            />
                           </Show>
-                        </span>
-                        <span class="task-pill-row-title">{task.title}</span>
-                        <Show when={task.status === 'running' && task.onCancel}>
-                          <IconButton
-                            size="xs"
-                            icon="close"
-                            tipAlign="end"
-                            disabled={task.cancelling}
-                            label={task.cancelLabel || `停止 ${task.title}`}
-                            onClick={() => task.onCancel?.()}
+                          <Show when={task().status !== 'running'}>
+                            <IconButton
+                              size="xs"
+                              icon="close"
+                              tipAlign="end"
+                              label={`移除 ${task().title}`}
+                              onClick={() => props.tasks.dismiss(task().id)}
+                            />
+                          </Show>
+                        </div>
+                        <Show when={task().status === 'running'}>
+                          <Progress
+                            value={progressRatio(task())}
+                            label={task().progressLabel || task().title}
                           />
                         </Show>
-                        <Show when={task.status !== 'running'}>
-                          <IconButton
-                            size="xs"
-                            icon="close"
-                            tipAlign="end"
-                            label={`移除 ${task.title}`}
-                            onClick={() => props.tasks.dismiss(task.id)}
-                          />
+                        <Show when={taskDetailLine(task())}>
+                          <p class="task-pill-row-detail">{taskDetailLine(task())}</p>
                         </Show>
-                      </div>
-                      <Show when={task.status === 'running'}>
-                        <Progress
-                          value={
-                            task.total && task.total > 0
-                              ? (task.processed ?? 0) / Math.max(1, task.total)
-                              : undefined
-                          }
-                          label={task.progressLabel || task.title}
-                        />
-                      </Show>
-                      <Show when={taskDetailLine(task)}>
-                        <p class="task-pill-row-detail">{taskDetailLine(task)}</p>
-                      </Show>
-                    </li>
-                  )}
+                      </li>
+                    );
+                  }}
                 </For>
               </ul>
             </div>

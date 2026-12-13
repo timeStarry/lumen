@@ -14,7 +14,12 @@ describe('background task center', () => {
     expect(center.isRunning('scan', 'lib-b')).toBe(false);
     expect(center.isRunning('export')).toBe(false);
 
-    const exportId = center.start({ kind: 'export', title: '导出 42 张照片', total: 42, processed: 0 });
+    const exportId = center.start({
+      kind: 'export',
+      title: '导出 42 张照片',
+      total: 42,
+      processed: 0,
+    });
     expect(center.running()).toHaveLength(2);
     expect(center.isRunning('export')).toBe(true);
 
@@ -27,7 +32,12 @@ describe('background task center', () => {
 
   it('auto-clears completed tasks after settle window while retaining failed tasks', () => {
     const center = createTaskCenter({ settleMs: 2000 });
-    const okId = center.start({ kind: 'pregenerate', libraryId: 'lib-1', title: '生成预览', total: 10 });
+    const okId = center.start({
+      kind: 'pregenerate',
+      libraryId: 'lib-1',
+      title: '生成预览',
+      total: 10,
+    });
     const badId = center.start({ kind: 'scan', libraryId: 'lib-2', title: '扫描 工作室' });
 
     center.progress(okId, { processed: 6, detail: '6 / 10' });
@@ -108,8 +118,27 @@ describe('background task center', () => {
     center.progress(id, { cancelling: true, processed: 12 });
     expect(center.tasks()[0]).toMatchObject({ cancelling: true, processed: 12 });
 
-    center.complete(id, '已停止');
+    center.cancelled(id, '已停止');
+    center.complete(id, '过时的结果');
+    expect(center.tasks()[0]).toMatchObject({
+      status: 'cancelled',
+      processed: 12,
+      total: 247,
+      detail: '已停止',
+    });
     expect(center.tasks()[0]?.onCancel).toBeUndefined();
     expect(center.tasks()[0]?.cancelling).toBeUndefined();
+  });
+
+  it('settles skipped work without inflating the count, and trims history with 12 active jobs', () => {
+    const center = createTaskCenter({ settleMs: 5000 });
+    const id = center.start({ kind: 'pregenerate', title: '生成缩略图', processed: 0, total: 25 });
+    center.skipped(id, '已跳过');
+    expect(center.tasks()[0]).toMatchObject({ status: 'skipped', processed: 0, total: 25 });
+    expect(vi.getTimerCount()).toBe(1);
+    for (let i = 0; i < 12; i++) center.start({ kind: 'scan', title: String(i) });
+    expect(center.tasks()).toHaveLength(12);
+    expect(center.running()).toHaveLength(12);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

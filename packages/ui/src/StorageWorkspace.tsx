@@ -1,20 +1,14 @@
 import { For, Show, createEffect, createSignal } from 'solid-js';
-import { chooseSave, desktop, execute } from './api';
-import {
-  bytes,
-  errorMessage,
-  type Library,
-  type StorageCheck,
-  type StorageConfig,
-  type StorageEntry,
-  type WriteCheck,
-} from './model';
-import { checkedConnection, credentialLabel, parentPrefix, sourceKind } from './workspace';
+import { desktop } from './api';
+import type { Library, StorageConfig } from './model';
+import { credentialLabel, sourceKind } from './workspace';
+import { createStorageOperations } from './storage-operations';
 import Icon from './Icon';
 import {
   Badge,
   Banner,
   Button,
+  Dialog,
   EmptyState,
   Group,
   IconButton,
@@ -23,6 +17,13 @@ import {
   StatusDot,
 } from './ui';
 import StorageError from './StorageError';
+import StorageDirectory from './StorageDirectory';
+import './StorageWorkspace.css';
+
+function locationPath(item: StorageConfig) {
+  const suffix = [item.kind === 's3' && item.bucket, item.root].filter(Boolean).join('/');
+  return suffix ? item.endpoint.replace(/\/+$/, '') + '/' + suffix : item.endpoint;
+}
 
 export default function StorageWorkspace(props: {
   active?: boolean;
@@ -37,157 +38,25 @@ export default function StorageWorkspace(props: {
   onRefresh: () => void;
   onRemove: (source: StorageConfig) => void;
 }) {
-  const [selected, setSelected] = createSignal<string>();
-  const [prefix, setPrefix] = createSignal('');
-  const [entries, setEntries] = createSignal<StorageEntry[]>([]);
-  const [cursor, setCursor] = createSignal<string | null>(null);
-  const [busy, setBusy] = createSignal('');
-  const [error, setError] = createSignal('');
-  const [errorSourceId, setErrorSourceId] = createSignal<string>();
-  const [notice, setNotice] = createSignal('');
-  const [checks, setChecks] = createSignal<Record<string, { ok: boolean; message: string }>>({});
-  const [probingWriteIds, setProbingWriteIds] = createSignal<ReadonlySet<string>>(new Set());
-  const autoProbedWriteIds = new Set<string>();
-  let request = 0;
+  const operations = createStorageOperations(props);
+  const { busy, pending, feedback, source } = operations;
+  const [requested, setRequested] = createSignal<StorageConfig>();
   const remoteSources = () => props.sources.filter((item) => item.kind !== 'local');
-  const source = () => remoteSources().find((item) => item.id === selected());
-  async function verifyWriteSilent(item: StorageConfig) {
-    if (!desktop || item.kind === 'local' || probingWriteIds().has(item.id)) return;
-    setProbingWriteIds((previous) => {
-      const next = new Set(previous);
-      next.add(item.id);
-      return next;
-    });
-    try {
-      const result = await execute<WriteCheck>('storage.write_check', { id: item.id });
-      const latest = props.sources.find((s) => s.id === item.id) || item;
-      props.onUpdated({ ...latest, write_capability: result.write_capability });
-    } catch {
-      /* Silent background probe; connection errors are surfaced by storage.check. */
-    } finally {
-      setProbingWriteIds((previous) => {
-        const next = new Set(previous);
-        next.delete(item.id);
-        return next;
-      });
-    }
-  }
+  const review = () => remoteSources().find((item) => item === requested());
   createEffect(() => {
-    if (!props.active || !desktop) return;
-    for (const item of remoteSources()) {
-      const online = item.connected || item.availability === 'online';
-      if (!online) continue;
-      if (item.write_capability && item.write_capability !== 'unverified') continue;
-      if (autoProbedWriteIds.has(item.id)) continue;
-      autoProbedWriteIds.add(item.id);
-      void verifyWriteSilent(item);
-    }
+    if (props.active === false) setRequested(undefined);
   });
-  async function check(item: StorageConfig) {
-    setErrorSourceId(item.id);
-    setBusy(item.id);
-    setError('');
-    setNotice('');
-    try {
-      const result = await execute<StorageCheck>('storage.check', { id: item.id });
-      const status = checkedConnection(result);
-      setChecks((previous) => ({ ...previous, [item.id]: status }));
-      let writeCapability = item.write_capability;
-      if (result.connected && item.kind !== 'local') {
-        try {
-          const writeResult = await execute<WriteCheck>('storage.write_check', { id: item.id });
-          writeCapability = writeResult.write_capability;
-        } catch {
-          /* Keep previous write capability if connection succeeded but write check errored. */
-        }
-      }
-      props.onUpdated({
-        ...item,
-        connected: result.connected,
-        availability: result.availability ?? (result.connected ? 'online' : 'error'),
-        credential_status: result.credential_status,
-        ...(writeCapability ? { write_capability: writeCapability } : {}),
-      });
-      if (!status.ok) setError(status.message);
-    } catch (e) {
-      const message = errorMessage(e);
-      setError(message);
-      setChecks((previous) => ({ ...previous, [item.id]: { ok: false, message } }));
-    } finally {
-      setBusy('');
-    }
-  }
-  async function browse(item: StorageConfig, nextPrefix = '', append = false) {
-    setErrorSourceId(item.id);
-    const token = ++request;
-    setSelected(item.id);
-    setBusy('browse');
-    setError('');
-    setNotice('');
-    if (!append) {
-      setEntries([]);
-      setCursor(null);
-      setPrefix(nextPrefix);
-    }
-    try {
-      const result = await execute<{ entries: StorageEntry[]; next_cursor: string | null }>(
-        'storage.browse',
-        { id: item.id, prefix: nextPrefix, limit: 200, cursor: append ? cursor() : undefined },
-      );
-      if (token !== request) return;
-      setEntries((previous) => (append ? [...previous, ...result.entries] : result.entries));
-      setCursor(result.next_cursor);
-      props.onUpdated({ ...item, connected: true, availability: 'online' });
-    } catch (e) {
-      if (token !== request || selected() !== item.id) return;
-      const message = errorMessage(e);
-      setError(message);
-      setChecks((previous) => ({ ...previous, [item.id]: { ok: false, message } }));
-      // Revoke the previous success immediately, then retrieve credential state resolved by
-      // this attempt (for example a missing or locked system credential record).
-      props.onUpdated({ ...item, connected: false, availability: 'error' });
-      try {
-        const latest = await execute<StorageConfig[]>('storage.list');
-        if (token !== request || selected() !== item.id) return;
-        const current = latest.find((candidate) => candidate.id === item.id);
-        if (current) props.onUpdated(current);
-      } catch {
-        // Keep the original browse error and unverified state if status refresh also fails.
-      }
-    } finally {
-      if (token === request) setBusy('');
-    }
-  }
-  async function download(entry: StorageEntry) {
-    if (!source()) return;
-    setErrorSourceId(source()!.id);
-    setError('');
-    setNotice('');
-    try {
-      const destination = await chooseSave(entry.key.split('/').pop() || 'image');
-      if (!destination) return;
-      setBusy('download');
-      const result = await execute<{ path: string }>('storage.fetch', {
-        id: source()!.id,
-        key: entry.key,
-        destination,
-      });
-      setNotice(`已下载至 ${result.path}`);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy('');
-    }
-  }
+  const active = (item: StorageConfig) => pending()?.source === item;
+  const blocked = (item: StorageConfig) => !!busy() || !!props.checkingIds?.has(item.id);
   return (
     <section class="storage-workspace" aria-label="位置工作区">
       <PageHeader
         title="位置"
-        subtitle="网络存储的连接、凭据与证书"
+        subtitle="测试连接只读取目录。验证写入会先请你确认测试位置。"
         actions={
           <>
             <IconButton icon="refresh" label="刷新" onClick={props.onRefresh} disabled={!!busy()} />
-            <Button icon="plus" onClick={props.onAdd}>
+            <Button icon="plus" onClick={props.onAdd} disabled={!!busy()}>
               添加网络位置
             </Button>
           </>
@@ -202,20 +71,39 @@ export default function StorageWorkspace(props: {
             detail="请使用桌面版管理真实位置。"
           />
         </Show>
-        <Show when={error()}>
-          <StorageError
-            error={error()}
-            disabled={!!busy()}
-            onSettings={
-              props.sources.some((item) => item.id === errorSourceId())
-                ? () => props.onEdit(props.sources.find((item) => item.id === errorSourceId())!)
-                : undefined
-            }
-          />
+        <Show when={feedback()}>
+          {(result) => (
+            <Show
+              when={result().error}
+              fallback={
+                <Banner
+                  tone="info"
+                  role="status"
+                  message={result().notice}
+                  onClose={operations.dismiss}
+                />
+              }
+            >
+              <StorageError
+                error={result().error}
+                sourceName={result().source.name}
+                disabled={!!busy()}
+                onSettings={() => props.onEdit(result().source)}
+              />
+            </Show>
+          )}
         </Show>
-        <Show when={notice()}>
-          <Banner tone="info" role="status" message={notice()} onClose={() => setNotice('')} />
-        </Show>
+        <For each={operations.leftovers()}>
+          {(item) => (
+            <Banner
+              tone="warn"
+              role="alert"
+              message={`「${item.name}」未能删除写入测试文件，请手动清理。`}
+              detail={<code class="storage-leftover">{item.path}</code>}
+              onClose={() => operations.dismissLeftover(item.path)}
+            />
+          )}
+        </For>
         <Show when={props.removableLibraries?.length}>
           <Group title="外接移动硬盘与离线图库">
             <For each={props.removableLibraries}>
@@ -225,9 +113,7 @@ export default function StorageWorkspace(props: {
                   <ListRow
                     leading="usb"
                     title={lib.name}
-                    description={
-                      lib.volume_label ? `${lib.volume_label} · ${lib.root}` : lib.root
-                    }
+                    description={lib.volume_label ? `${lib.volume_label} · ${lib.root}` : lib.root}
                     control={
                       <>
                         <StatusDot
@@ -271,75 +157,85 @@ export default function StorageWorkspace(props: {
             }
           >
             {(item) => (
-              <article class={`source-row ${selected() === item.id ? 'selected' : ''}`}>
+              <article class={`source-row ${source() === item ? 'selected' : ''}`}>
                 <div class="source-description">
                   <Icon name={item.kind === 'local' ? 'folder' : 'cloud'} size={22} />
                   <div>
                     <strong>
                       {item.name}
                       <small>{sourceKind(item.kind)}</small>
-                      <Show
-                        when={item.kind !== 'local' && (item.connected || item.availability === 'online')}
+                      <Badge
+                        tone={
+                          item.write_capability === 'verified'
+                            ? 'pick'
+                            : item.write_capability === 'unsupported'
+                              ? 'reject'
+                              : 'neutral'
+                        }
                       >
-                        <Badge
-                          tone={
-                            probingWriteIds().has(item.id)
-                              ? 'neutral'
-                              : item.write_capability === 'verified'
-                                ? 'pick'
-                                : item.write_capability === 'unsupported'
-                                  ? 'reject'
-                                  : 'neutral'
-                          }
-                        >
-                          {probingWriteIds().has(item.id)
-                            ? '检测写入中…'
-                            : item.write_capability === 'verified'
-                              ? '可写入'
-                              : item.write_capability === 'unsupported'
-                                ? '不可导入'
-                                : '只读'}
-                        </Badge>
-                      </Show>
+                        {active(item) && busy() === 'write'
+                          ? '正在验证写入…'
+                          : item.write_capability === 'verified'
+                            ? '写入已验证'
+                            : item.write_capability === 'unsupported'
+                              ? '不支持安全写入'
+                              : '写入未验证'}
+                      </Badge>
                     </strong>
-                    <p title={item.endpoint}>
-                      {item.endpoint}
-                      {item.root ? ` / ${item.root}` : ''}
-                    </p>
+                    <p title={locationPath(item)}>{locationPath(item)}</p>
                   </div>
                 </div>
                 <span class={`source-status ${item.connected ? 'verified' : ''}`} role="status">
-                  {busy() === item.id || props.checkingIds?.has(item.id)
+                  {(active(item) && busy() === 'check') || props.checkingIds?.has(item.id)
                     ? '正在验证…'
                     : item.connected
                       ? '已验证'
-                      : checks()[item.id]?.ok === false ||
-                          (item.availability &&
-                            item.availability !== 'unchecked' &&
-                            item.availability !== 'online')
-                        ? '连接失败'
-                        : '未验证'}
+                      : {
+                          offline: '离线',
+                          auth_required: '需要认证',
+                          trust_required: '需核对证书',
+                          error: '连接失败',
+                          unchecked: '未验证',
+                          online: '未验证',
+                        }[item.availability || 'unchecked']}
                 </span>
                 <span class="credential-status">{credentialLabel(item.credential_status)}</span>
                 <div class="source-row-actions">
-                  <Button size="sm" onClick={() => check(item)} disabled={!!busy()}>
+                  <Button
+                    size="sm"
+                    onClick={() => void operations.check(item)}
+                    disabled={!desktop || blocked(item)}
+                    busy={active(item) && busy() === 'check'}
+                  >
                     测试连接
                   </Button>
-                  <Button size="sm" onClick={() => browse(item)} disabled={!!busy()}>
+                  <Button
+                    size="sm"
+                    onClick={() => setRequested(item)}
+                    disabled={!desktop || blocked(item)}
+                    busy={active(item) && busy() === 'write'}
+                  >
+                    验证写入
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => void operations.browse(item)}
+                    disabled={!desktop || blocked(item)}
+                  >
                     浏览目录
                   </Button>
                   <IconButton
                     icon="settings"
                     size="sm"
                     label={`${item.name} 连接设置`}
-                    title="连接设置 / 重连"
+                    title="连接设置"
                     onClick={() => props.onEdit(item)}
-                    disabled={!!busy()}
+                    disabled={blocked(item)}
                   />
                   <Button
                     size="sm"
                     onClick={() => props.onRemove(item)}
-                    disabled={!!busy()}
+                    disabled={blocked(item)}
                     aria-label={`移除位置 ${item.name}`}
                   >
                     移除
@@ -349,131 +245,35 @@ export default function StorageWorkspace(props: {
             )}
           </For>
         </div>
-        <Show when={source()}>
-          {(current) => (
-            <section class="source-directory">
-              <div class="directory-heading">
-                <div>
-                  <h2>{current().name}</h2>
-                  <span>
-                    {current().kind === 'local'
-                      ? '本地目录'
-                      : current().endpoint.startsWith('http:')
-                        ? 'HTTP · 未加密'
-                        : current().tls_certificate_sha256
-                          ? 'HTTPS · 已信任设备证书'
-                          : 'HTTPS · 标准校验'}
-                  </span>
-                </div>
-                <div>
+        <StorageDirectory operations={operations} onCreateLibrary={props.onCreateLibrary} />
+        <Show when={review()}>
+          {(item) => (
+            <Dialog
+              title="验证根目录写入"
+              subtitle={item().name}
+              onClose={() => setRequested(undefined)}
+              footer={
+                <>
+                  <Button onClick={() => setRequested(undefined)}>取消</Button>
                   <Button
                     variant="primary"
-                    size="sm"
-                    icon="plus"
-                    disabled={!!busy()}
-                    onClick={() => props.onCreateLibrary(current(), prefix())}
-                  >
-                    从此目录建立图片库
-                  </Button>
-                  <IconButton
-                    icon="close"
-                    size="sm"
-                    label="关闭目录浏览"
                     onClick={() => {
-                      request++;
-                      setSelected(undefined);
-                      setBusy('');
+                      const target = item();
+                      setRequested(undefined);
+                      void operations.verifyWrite(target);
                     }}
-                  />
-                </div>
-              </div>
-              <div class="directory-path">
-                <Button
-                  size="sm"
-                  disabled={!prefix() || !!busy()}
-                  onClick={() => browse(current(), parentPrefix(prefix()))}
-                >
-                  上一级
-                </Button>
-                <button
-                  type="button"
-                  class="path-root"
-                  onClick={() => browse(current(), '')}
-                  disabled={!!busy()}
-                >
-                  根目录
-                </button>
-                <Show when={prefix()}>
-                  <span>/</span>
-                  <code>{prefix()}</code>
-                </Show>
-                <IconButton
-                  icon="refresh"
-                  size="sm"
-                  label="刷新目录"
-                  disabled={!!busy()}
-                  onClick={() => browse(current(), prefix())}
-                />
-              </div>
-              <div class="directory-table">
-                <div class="directory-table-head">
-                  <span>名称</span>
-                  <span>大小</span>
-                  <span>操作</span>
-                </div>
-                <For
-                  each={entries()}
-                  fallback={
-                    <div class="table-empty">
-                      {busy() === 'browse'
-                        ? '正在读取目录…'
-                        : error()
-                          ? '目录读取未完成，请重试或调整连接设置。'
-                          : '此目录为空。'}
-                    </div>
-                  }
-                >
-                  {(entry) => (
-                    <div class="directory-entry">
-                      <button
-                        type="button"
-                        class="directory-entry-name"
-                        disabled={!entry.is_dir || !!busy()}
-                        onClick={() => browse(current(), entry.key)}
-                      >
-                        <Icon name={entry.is_dir ? 'folder' : 'photo'} size={17} />
-                        <span title={entry.key}>
-                          {entry.key.replace(/\/$/, '').split('/').pop() || entry.key}
-                        </span>
-                      </button>
-                      <span>
-                        {entry.is_dir ? '文件夹' : entry.size ? bytes(entry.size) : '大小未知'}
-                      </span>
-                      <Button
-                        size="sm"
-                        disabled={!!busy()}
-                        onClick={() =>
-                          entry.is_dir ? browse(current(), entry.key) : download(entry)
-                        }
-                      >
-                        {entry.is_dir ? '打开' : '下载副本'}
-                      </Button>
-                    </div>
-                  )}
-                </For>
-              </div>
-              <Show when={cursor()}>
-                <div class="load-more">
-                  <Button
-                    size="sm"
-                    disabled={!!busy()}
-                    onClick={() => browse(current(), prefix(), true)}
                   >
-                    载入更多
+                    开始写入验证
                   </Button>
-                </div>
-              </Show>
-            </section>
+                </>
+              }
+            >
+              <div class="storage-write-review">
+                <code>{locationPath(item())}</code>
+                <p>将在此目录创建一个小型测试文件，再尝试写入同名文件，检查服务器是否阻止覆盖。</p>
+                <p>测试后会尝试删除测试文件。如果清理失败，这里会列出需手动删除的文件名。</p>
+              </div>
+            </Dialog>
           )}
         </Show>
       </div>

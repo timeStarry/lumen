@@ -85,6 +85,30 @@
 .nl-input input::placeholder {
   color: var(--nl-text-3);
 }
+.nl-date-hint {
+  display: none;
+}
+/* Keep the platform format on focus or incomplete input, and on engines
+   that cannot hide the native segments independently of the calendar. */
+@supports selector(input::-webkit-datetime-edit) {
+  .nl-input[data-empty-date] {
+    position: relative;
+  }
+  .nl-input[data-empty-date]:not(:focus-within) input:valid::-webkit-datetime-edit {
+    opacity: 0;
+  }
+  .nl-input[data-empty-date]:not(:focus-within) input:valid + .nl-date-hint {
+    display: block;
+    position: absolute;
+    inset-inline-start: var(--nl-s-2);
+    inset-inline-end: var(--nl-h-sm);
+    overflow: hidden;
+    color: var(--nl-text-3);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+}
 .nl-input > svg {
   flex: none;
   color: var(--nl-text-3);

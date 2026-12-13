@@ -52,6 +52,15 @@
   background: var(--nl-hover);
   color: var(--nl-text);
 }
+.nl-btn--ghost[aria-expanded='true'],
+.nl-btn--ghost[aria-expanded='true']:hover:not(:disabled) {
+  background: var(--nl-raised);
+  color: var(--nl-text);
+}
+.nl-btn--ghost[aria-expanded='true']:not(:focus-visible) {
+  outline: 1px solid var(--nl-line-strong);
+  outline-offset: -1px;
+}
 .nl-btn--danger {
   background: var(--nl-tint-reject);
   color: var(--nl-reject);

@@ -13,7 +13,8 @@ export default defineConfig({
   clearScreen: false,
   define: { __APP_VERSION__: JSON.stringify(version) },
   server: { port: 5173, strictPort: true },
-  envPrefix: ['VITE_', 'TAURI_'],
+  // Keep signing secrets out of Vite's client-facing environment during bundling.
+  envPrefix: ['VITE_', 'TAURI_ENV_'],
   // Tauri's desktop CSP forbids `data:` in `img-src`; never inline small SVG/raster assets as data URIs.
   build: { target: 'es2022', outDir: 'dist', assetsInlineLimit: 0 },
   test: { environment: 'node', include: ['tests/**/*.test.ts'] },

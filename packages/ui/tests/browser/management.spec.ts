@@ -1,261 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 import { selectChoice, servePreviewImages } from './fixtures';
+import { browserCullMarks } from '../../src/library/cull-snapshot';
 import type { Asset, Library, StorageConfig } from '../../src/model';
 
-type Call = { command: string; params: Record<string, unknown> };
-const local: Library = {
-  id: 'library-local',
-  name: '本地摄影',
-  root: 'D:\\Photos',
-  created_at: '2026-10-01',
-  storage_id: 'local',
-  source_kind: 'local',
-  source_name: '照片磁盘',
-  source_prefix: '',
-};
-const remote: Library = {
-  ...local,
-  id: 'library-nas',
-  name: 'NAS 旅行',
-  root: 'D:\\Cache\\internal',
-  storage_id: 'nas',
-  source_kind: 'webdav',
-  source_endpoint: 'https://nas.local/dav/',
-  source_prefix: 'trips/',
-  source_name: '家庭 NAS',
-};
-const nas: StorageConfig = {
-  id: 'nas',
-  name: '家庭 NAS',
-  kind: 'webdav',
-  endpoint: 'https://nas.local/dav/',
-  connected: false,
-  remember_credentials: true,
-  credential_status: 'system',
-};
-const photo: Asset = {
-  id: 'photo-a',
-  library_id: local.id,
-  filename: 'Mountain.png',
-  path: 'D:\\Photos\\Mountain.png',
-  extension: 'png',
-  kind: 'raster',
-  size: 12000,
-  width: 960,
-  height: 640,
-  rating: 0,
-  metadata: { Camera: 'Fixture camera' },
-  availability: 'available',
-  modified_at: '2026-10-01T10:00:00Z',
-};
-
-async function fixture(page: Page, handler?: (call: Call) => unknown | Promise<unknown>) {
-  const calls: Call[] = [];
-  const libs = [local, remote];
-  await page.route('**/__management_rpc', async (route) => {
-    const call = route.request().postDataJSON() as Call;
-    calls.push(call);
-    try {
-      let result = await handler?.(call);
-      if (result === undefined)
-        switch (call.command) {
-          case 'library.list':
-            result = libs;
-            break;
-          case 'storage.list':
-            result = [nas];
-            break;
-          case 'storage.check':
-            result = {
-              id: String(call.params.id),
-              connected: true,
-              availability: 'online',
-              credential_status: 'system',
-              checked_at: '2026-11-13T00:00:00Z',
-              error: null,
-            };
-            break;
-          case 'storage.probe':
-            result = {
-              id: 'probe',
-              connected: true,
-              availability: 'online',
-              credential_status: 'system',
-              checked_at: '2026-11-13T00:00:00Z',
-              error: null,
-            };
-            break;
-          case 'storage.write_check':
-            result = {
-              id: String(call.params.id),
-              write_capability: 'verified',
-              checked_at: '2026-11-13T00:00:00Z',
-            };
-            break;
-          case 'system.info':
-            result = { originals_read_only: true };
-            break;
-          case 'asset.list':
-            result = { items: [{ ...photo, library_id: call.params.library_id }], total: 1 };
-            break;
-          case 'asset.ids':
-            result = { ids: [photo.id], total: 1 };
-            break;
-          case 'asset.facets':
-            result = { cameras: [], lenses: [], captured: { first: null, last: null } };
-            break;
-          case 'library.folders':
-            result = { total: 1, folders: [] };
-            break;
-          case '$native/watch_libraries':
-            result = null;
-            break;
-          case 'import.batches':
-            result = [];
-            break;
-          case 'library.capture_index.status':
-            result = {
-              library_id: call.params.library_id,
-              total: 1,
-              known: 1,
-              missing: 0,
-              pending: 0,
-              job: null,
-            };
-            break;
-          case 'asset.get':
-            result = photo;
-            break;
-          case 'asset.focus':
-            result = {
-              status: 'missing',
-              reason: '此照片未记录对焦区域',
-              source: null,
-              coordinate_space: 'oriented_full_image',
-              orientation: 1,
-              regions: [],
-            };
-            break;
-          case 'asset.preview':
-            result = { tier: 'p2560' as const, width: 1, height: 1, source: 'test fixture' };
-            break;
-          case 'asset.histogram':
-            result = {
-              red: Array(256).fill(1),
-              green: Array(256).fill(1),
-              blue: Array(256).fill(1),
-              luminance: Array(256).fill(1),
-              pixels: 256,
-              source: 'fixture',
-            };
-            break;
-          case '$native/open_viewer':
-            result = 'viewer-test';
-            break;
-          case '$native/viewer_context':
-            result = { asset_id: photo.id, asset_ids: [photo.id] };
-            break;
-          case 'card.list':
-          case 'preset.list':
-            result = [];
-            break;
-          case 'library.fingerprint.status':
-            result = {
-              library_id: call.params.library_id,
-              total: 1,
-              known: 0,
-              pending: 1,
-              pending_bytes: 12000,
-              remote: call.params.library_id === remote.id,
-              job: null,
-            };
-            break;
-          case 'card.identify':
-            result = { status: 'unknown', candidates: [] };
-            break;
-          case '$native/list_volumes':
-            result = [
-              {
-                id: 'card',
-                name: 'CAMERA CARD',
-                path: 'E:\\',
-                kind: 'removable',
-                removable: true,
-                available_bytes: 100000,
-              },
-            ];
-            break;
-          case '$native/plugin:window|theme':
-            result = 'dark';
-            break;
-          case '$native/plugin:window|set_theme':
-          case '$native/plugin:window|set_title':
-            result = null;
-            break;
-          case 'import.history':
-            result = [];
-            break;
-          case 'library.scan':
-            result = { indexed: 1, skipped: 0, errors: [] };
-            break;
-          case '$native/pregenerate_previews':
-            result = null;
-            break;
-          case 'library.add': {
-            result = {
-              ...remote,
-              id: 'new-library',
-              name: call.params.name,
-              source_prefix: call.params.prefix,
-            };
-            libs.push(result as Library);
-            break;
-          }
-          default:
-            throw new Error(`Unexpected management fixture: ${call.command}`);
-        }
-      await route.fulfill({ json: { result } });
-    } catch (error) {
-      await route.fulfill({ json: { error: { code: 'FIXTURE', message: String(error) } } });
-    }
-  });
-  await page.addInitScript(() => {
-    Object.assign(window, {
-      isTauri: true,
-      __TAURI_INTERNALS__: {
-        convertFileSrc: (p: string, s: string) =>
-          'http://' + s + '.localhost/' + encodeURIComponent(p),
-        transformCallback: () => 1,
-        unregisterCallback: () => {},
-        metadata: {
-          currentWindow: { label: 'viewer-test' },
-          currentWebview: { label: 'viewer-test' },
-        },
-        invoke: async (command: string, params: Record<string, unknown>) => {
-          if (command.startsWith('plugin:event|')) return 1;
-          const response = await fetch('/__management_rpc', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(
-              command === 'execute'
-                ? params
-                : { command: '$native/' + command, params: params || {} },
-            ),
-          });
-          const body = await response.json();
-          if (body.error) throw body.error;
-          return body.result;
-        },
-      },
-    });
-  });
-  await servePreviewImages(page);
-  await page.addInitScript(() => localStorage.setItem('nebulume.filters-open', 'true'));
-  await page.goto('/');
-  return calls;
-}
-const nav = (page: Page, name: string) =>
-  page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true });
+import { fixture, local, remote, photo, nas, nav } from './manager-fixture';
 
 for (const sortBy of ['filename', 'created_at', 'captured_at'] as const)
   test(`${sortBy}: format, rating, sort key and direction combine in every paged catalog request`, async ({
@@ -655,9 +403,10 @@ test('a failed connection is reported, stored credentials can browse, and a dire
   await page.getByRole('button', { name: '浏览目录', exact: true }).click();
   await page.getByRole('button', { name: 'trips', exact: true }).click();
   await expect(page.getByText('Mountain.png', { exact: true })).toBeVisible();
-  await page.screenshot({ path: 'test-results/management-storage.png' });
+  await page.screenshot({ path: test.info().outputPath('management-storage.png') });
   await page.getByRole('button', { name: '从此目录建立图片库' }).click();
   await expect(page.getByLabel('源内目录（可选）')).toHaveValue('trips/');
+  await expect(page.getByRole('combobox', {name: '自动检测新文件'})).toContainText('仅手动点击扫描更新');
   await page.getByLabel('图片库名称').fill('旅行归档');
   await page.getByRole('button', { name: '建立并扫描' }).click();
   await expect(page.getByRole('heading', { name: '旅行归档' })).toBeVisible();
@@ -667,6 +416,7 @@ test('a failed connection is reported, stored credentials can browse, and a dire
     prefix: 'trips/',
     pair_raw_jpeg: false,
   });
+  expect(calls.filter((call) => call.command === 'storage.write_check')).toHaveLength(0);
   await expect
     .poll(() =>
       calls.some(
@@ -677,7 +427,107 @@ test('a failed connection is reported, stored credentials can browse, and a dire
   // After the scan the grid's tier is rendered in the background (210px at 1x is t256).
   await expect
     .poll(() => calls.find((call) => call.command === '$native/pregenerate_previews')?.params)
-    .toEqual({ libraryId: 'new-library', tier: 't256' });
+    .toEqual({ libraryId: 'new-library', tier: 't256', jobId: expect.any(String) });
+});
+
+test('an offline location can be retested without writing or losing diagnostic context', async ({
+  page,
+}) => {
+  let checks = 0;
+  const calls = await fixture(page, (call) => {
+    if (call.command === 'storage.list')
+      return [{ ...nas, connected: false, availability: 'offline' }];
+    if (call.command === 'storage.check') {
+      checks++;
+      return {
+        id: nas.id,
+        connected: checks > 2,
+        availability: checks === 1 ? 'auth_required' : checks === 2 ? 'trust_required' : 'online',
+        credential_status: 'system',
+        checked_at: '2026-12-12',
+        error: checks === 1 ? 'HTTP 401 Unauthorized' : checks === 2 ? 'UnknownIssuer' : null,
+      };
+    }
+  });
+  await nav(page, '位置').click();
+  const row = page.locator('.source-row');
+  const status = row.locator('.source-status');
+  await expect(status).toHaveText('离线');
+  expect(checks).toBe(0);
+  const retry = row.getByRole('button', { name: '测试连接', exact: true });
+  await retry.click();
+  await expect(status).toHaveText('需要认证');
+  await expect(page.getByRole('alert')).toContainText(nas.name);
+  await expect(page.getByRole('alert')).toContainText('账号认证失败');
+  await retry.click();
+  await expect(status).toHaveText('需核对证书');
+  await expect(page.getByRole('alert')).toContainText('无法验证设备证书');
+  await retry.click();
+  await expect(status).toHaveText('已验证');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(row).toContainText('写入未验证');
+  expect(calls.some((c) => c.command === 'storage.write_check')).toBe(false);
+});
+
+test('location checks require a click, scope writes to the displayed root, and retain cleanup warnings', async ({
+  page,
+}) => {
+  let writes = 0;
+  const calls = await fixture(page, (call) => {
+    if (call.command === 'storage.list')
+      return [{ ...nas, connected: true, availability: 'online', root: 'Collections' }];
+    if (call.command === 'storage.write_check') {
+      writes++;
+      const base = { id: nas.id, prefix: '', checked_at: '2026-12-12' };
+      if (writes === 1)
+        return { ...base, write_capability: 'unverified', error: 'HTTP 403 Forbidden' };
+      if (writes === 2) return { ...base, write_capability: 'unsupported', error: 'E_UNSUPPORTED' };
+      return {
+        ...base,
+        write_capability: 'verified',
+        leftover: '.nebulume-write-test-fixture.txt',
+      };
+    }
+  });
+  await nav(page, '位置').click();
+  const row = page.locator('.source-row');
+  await expect(row).toContainText('写入未验证');
+  expect(calls.some((c) => ['storage.check', 'storage.write_check'].includes(c.command))).toBe(
+    false,
+  );
+  await row.getByRole('button', { name: '测试连接' }).click();
+  await expect(page.getByText(/可读取目录。未测试写入/)).toBeVisible();
+  await expect(row).toContainText('写入未验证');
+  const review = row.getByRole('button', { name: '验证写入', exact: true });
+  await review.click();
+  const dialog = page.getByRole('dialog', { name: '验证根目录写入' });
+  await expect(dialog).toContainText('https://nas.local/dav/Collections');
+  await expect(dialog).toContainText('同名文件');
+  await expect(dialog).toContainText('删除测试文件');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  expect(writes).toBe(0);
+  async function confirmWrite() {
+    await review.click();
+    await dialog.getByRole('button', { name: '开始写入验证' }).click();
+    await expect(review).toBeEnabled();
+  }
+  await confirmWrite();
+  await expect(page.getByRole('alert')).toContainText('服务器拒绝访问');
+  await expect(row.locator('.source-status')).toHaveText('已验证');
+  await expect(row).toContainText('写入未验证');
+  await confirmWrite();
+  await expect(row).toContainText('不支持安全写入');
+  await expect(page.getByRole('alert')).toContainText('无法保证同名保护');
+  await confirmWrite();
+  await expect(row).toContainText('写入已验证');
+  await expect(page.getByRole('alert')).toContainText('.nebulume-write-test-fixture.txt');
+  await row.getByRole('button', { name: '测试连接' }).click();
+  await expect(page.getByText(/可读取目录。未测试写入/)).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('请手动清理');
+  expect(calls.filter((c) => c.command === 'storage.write_check').map((c) => c.params)).toEqual(
+    Array.from({ length: 3 }, () => ({ id: nas.id, prefix: '' })),
+  );
 });
 
 test('a failed browse revokes previous verification and refreshes missing credential state without losing its directory', async ({
@@ -707,6 +557,7 @@ test('a failed browse revokes previous verification and refreshes missing creden
   await expect(page.locator('.source-row .credential-status')).toHaveText('需要连接凭据');
   await expect(page.getByRole('alert')).toContainText('此连接没有可用的登录信息');
   await expect(page.locator('.directory-path code')).toHaveText('trips/');
+  await expect(page.getByRole('button', { name: '从此目录建立图片库' })).toBeDisabled();
   await expect(page.getByRole('button', { name: '打开连接设置', exact: true })).toBeEnabled();
 });
 
@@ -959,17 +810,17 @@ test('card imports target local libraries, retain review across navigation and c
   await expect(page.locator('.import-history-item')).toContainText('部分完成');
 });
 
-test('viewer holds navigation during an edit and explicitly refreshing the original invalidates image resources', async ({
+test('a slow rating never blocks navigation and refreshing the original invalidates image resources', async ({
   page,
 }) => {
-  let releaseRating!: (asset: Asset) => void;
-  const pendingRating = new Promise<Asset>((resolve) => {
+  let releaseRating!: () => void;
+  const pendingRating = new Promise<void>((resolve) => {
     releaseRating = resolve;
   });
   const calls = await fixture(page, (call) => {
     if (call.command === '$native/viewer_context')
       return { asset_id: photo.id, asset_ids: [photo.id, 'photo-b'] };
-    if (call.command === 'asset.rate') return pendingRating;
+    if (call.command === 'asset.mark_batch') return pendingRating;
     if (call.command === 'asset.get' && call.params.id === 'photo-b')
       return { ...photo, id: 'photo-b', filename: 'Second.png' };
     if (call.command === 'asset.refresh')
@@ -980,14 +831,17 @@ test('viewer holds navigation during an edit and explicitly refreshing the origi
   await expect(page.locator('.main-photo')).toBeVisible();
   await page.keyboard.press('i');
   await page.getByRole('button', { name: '评为 4 星' }).click();
-  await expect.poll(() => calls.some((call) => call.command === 'asset.rate')).toBe(true);
+  await expect.poll(() => calls.some((call) => call.command === 'asset.mark_batch')).toBe(true);
   await expect(page.getByRole('button', { name: '评为 4 星' })).toBeVisible();
   await page.keyboard.press('ArrowRight');
+  try {
+    await expect(page.locator('.inspector-heading h2')).toHaveText('Second.png');
+    await expect(page.getByRole('button', { name: '评为 4 星' })).toHaveAttribute('aria-pressed', 'false');
+  } finally {
+    releaseRating();
+  }
+  await page.keyboard.press('ArrowLeft');
   await expect(page.locator('.inspector-heading h2')).toHaveText(photo.filename);
-  expect(calls.some((call) => call.command === 'asset.preview' && call.params.id === 'photo-b')).toBe(
-    false,
-  );
-  releaseRating({ ...photo, rating: 4 });
   await expect(page.getByRole('button', { name: '评为 4 星' })).toHaveAttribute(
     'aria-pressed',
     'true',
@@ -1013,27 +867,52 @@ test('viewer holds navigation during an edit and explicitly refreshing the origi
         .filter((call) => call.command === '$native/plugin:window|set_title')
         .map((call) => call.params.value),
     )
-    .toEqual(['Mountain.png — Lumen', 'Second.png — Lumen']);
+    .toEqual(['Mountain.png — Lumen', 'Second.png — Lumen', 'Mountain.png — Lumen', 'Second.png — Lumen']);
   await expect(page).toHaveTitle('Second.png — Lumen');
 });
 test.describe('high-DPI grid', () => {
   test.use({ deviceScaleFactor: 2 });
-  test('grid requests tier from slider and dpr', async ({ page }) => {
+  test('grid upgrades with the slider and reuses the decoded high-DPI thumbnail on shrink', async ({
+    page,
+  }) => {
     const requested: string[] = [];
     page.on('request', (request) => {
       if (request.url().startsWith('http://neb.localhost/')) requested.push(request.url());
     });
-    await page.addInitScript(() => localStorage.setItem('nebulume.thumbnail-size', '320'));
+    await page.addInitScript(() => localStorage.setItem('nebulume.thumbnail-size', '150'));
     const calls = await fixture(page);
     await page.getByRole('button', { name: /打开图片库 本地摄影/ }).click();
-    await expect(page.locator('.photo-grid .thumbnail img')).toHaveCount(1);
+    const slider = page.getByLabel('缩略图大小');
+    const tile = page.locator('.photo-grid .thumbnail');
+    const expectDecoded = async (tier: 't512' | 't1024') => {
+      // The old layer can stay mounted while the sharper one decodes.
+      const image = tile.locator(`img[src*="${tier}"]`);
+      await expect(image).toBeVisible();
+      await expect(image).toHaveCSS('opacity', '1');
+      await expect(image).toHaveJSProperty('complete', true);
+      await expect
+        .poll(() => image.evaluate((img) => (img as HTMLImageElement).naturalWidth))
+        .toBeGreaterThan(0);
+      await expect(tile).not.toHaveAttribute('aria-busy', 'true');
+    };
+    await expect(slider).toHaveValue('150');
+    await expectDecoded('t512');
     expect(requested.length).toBeGreaterThan(0);
-    expect(requested.every((url) => url.includes('%2Ft1024%2F'))).toBe(true);
-    const before = requested.length;
-    await page.getByLabel('缩略图大小').fill('150');
-    await expect.poll(() => requested.slice(before).length).toBeGreaterThan(0);
-    expect(requested.slice(before).every((url) => url.includes('%2Ft512%2F'))).toBe(true);
-    await expect(page.locator('.photo-grid .thumbnail img')).toHaveAttribute('src', /t512/);
+    expect(requested.every((url) => url.includes('%2Ft512%2F'))).toBe(true);
+    const beforeUpgrade = requested.length;
+    await slider.fill('320');
+    await expectDecoded('t1024');
+    expect(requested.length).toBeGreaterThan(beforeUpgrade);
+    expect(requested.slice(beforeUpgrade).every((url) => url.includes('%2Ft1024%2F'))).toBe(true);
+    const beforeShrink = requested.length;
+    await slider.fill('150');
+    await expect(slider).toHaveValue('150');
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+    );
+    await expectDecoded('t1024');
+    expect(requested).toHaveLength(beforeShrink);
     expect(calls.filter((call) => call.command === 'asset.preview')).toEqual([]);
   });
 });
@@ -1075,6 +954,7 @@ test('an offline NAS library is greyed, explains why, keeps marks usable and blo
 test('a registered card applies its default preset, and import leads straight into culling the batch', async ({
   page,
 }) => {
+  await page.addInitScript(() => localStorage.setItem('nebulume.viewer.separate-window', '1'));
   const card = {
     id: '6f1c2a3b-0000-4000-8000-000000000001',
     name: 'Z8 主卡',
@@ -1169,6 +1049,7 @@ test('a registered card applies its default preset, and import leads straight in
   });
   await nav(page, '导入').click();
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
+  await page.getByRole('button', { name: '未登记的存储卡' }).click();
   await expect(page.getByText('未登记的存储卡')).toBeVisible();
   await page.getByLabel('卡名称').fill('Z8 主卡');
   await page.getByRole('button', { name: '登记这张卡' }).click();
@@ -1192,7 +1073,7 @@ test('a registered card applies its default preset, and import leads straight in
   expect(calls.find((call) => call.command === 'import.execute')?.params).toMatchObject({
     card_id: card.id,
   });
-  await page.getByRole('button', { name: '开始选图（1 张）' }).click();
+  await page.getByRole('button', { name: '开始选片', exact: true }).click();
   await expect
     .poll(() => calls.find((call) => call.command === '$native/open_viewer')?.params)
     .toMatchObject({
@@ -1202,7 +1083,7 @@ test('a registered card applies its default preset, and import leads straight in
   await expect(page.getByLabel('导入批次')).toHaveAttribute('data-value', 'batch-1');
 });
 
-test('a NAS import automatically verifies write capability in place without jumping to Locations', async ({
+test('a NAS import offers an explicit scoped write check in place without jumping to Locations', async ({
   page,
 }) => {
   let capability = 'unverified';
@@ -1255,6 +1136,9 @@ test('a NAS import automatically verifies write capability in place without jump
   });
   await nav(page, '导入').click();
   await selectChoice(page.getByLabel('目标图片库'), remote.id);
+  await expect(page.getByText(/在目标目录创建小型测试文件/)).toBeVisible();
+  expect(calls.filter((call) => call.command === 'storage.write_check')).toHaveLength(0);
+  await page.getByRole('button', { name: '验证写入' }).click();
   await expect
     .poll(() => calls.find((call) => call.command === 'storage.write_check')?.params)
     .toMatchObject({ id: nas.id, library_id: remote.id });
@@ -1329,9 +1213,34 @@ test('the library header has one entry per action', async ({ page }) => {
 
 test('with no libraries the page offers to create one', async ({ page }) => {
   await fixture(page, (call) => (call.command === 'library.list' ? [] : undefined));
-  await expect(page.getByRole('heading', { name: '还没有图片库' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '建立第一个图片库' })).toBeVisible();
+  await expect(page.locator('.library-sidebar')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '打开单张照片' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '从存储卡导入' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '连接网络位置' })).toBeVisible();
   await page.getByRole('button', { name: '新建图片库' }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
+});
+
+test('opening one file from first run works from the keyboard and respects modal dialogs', async ({ page }) => {
+  const calls = await fixture(page, (call) => {
+    if (call.command === 'library.list') return [];
+    if (call.command === '$native/plugin:dialog|open') return null;
+  });
+  const openCalls = () => calls.filter((call) => call.command === '$native/plugin:dialog|open');
+  await expect(page.getByRole('heading', { name: '建立第一个图片库' })).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+o');
+  await expect.poll(() => openCalls().length).toBe(1);
+  await page.getByRole('button', { name: '连接网络位置' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+o');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(openCalls()).toHaveLength(1);
+  await page.getByRole('button', { name: '打开单张照片' }).click();
+  await expect.poll(() => openCalls().length).toBe(2);
+  await page.getByRole('button', { name: '从存储卡导入' }).click();
+  await expect(page.locator('.import-workspace')).toBeVisible();
 });
 
 test('the app opens the last library and the sidebar menu holds the library actions', async ({
@@ -1401,9 +1310,17 @@ test('import uses a single-screen workbench with one primary action and history 
   // History moved into a drawer.
   await expect(page.getByRole('complementary', { name: '导入历史' })).toHaveCount(0);
   await header.getByRole('button', { name: '历史' }).click();
-  await expect(page.getByRole('dialog', { name: '导入历史' })).toBeVisible();
+  const history = page.getByRole('dialog', { name: '导入历史' });
+  await expect(history).toBeVisible();
+  const close = history.getByRole('button', { name: '关闭', exact: true });
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(history.locator(':focus')).toHaveCount(1);
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
   await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog', { name: '导入历史' })).toHaveCount(0);
+  await expect(history).toHaveCount(0);
+  await expect(header.getByRole('button', { name: '历史' })).toBeFocused();
 });
 
 test('the setup aside summarises the route and shows where files will land', async ({ page }) => {
@@ -1448,6 +1365,8 @@ test('a read-only or failing network target keeps 开始导入 disabled and refr
   await selectChoice(page.getByLabel('目标图片库'), remote.id);
   await page.getByRole('button', { name: /CAMERA CARD/ }).click();
   const aside = page.getByRole('complementary', { name: '导入设置与操作' });
+  await expect(aside.getByRole('button', { name: /开始导入/ })).toBeDisabled();
+  await aside.getByRole('button', { name: '验证写入' }).click();
   await expect(aside).toContainText('HTTP 403');
   await expect(aside.getByRole('button', { name: /开始导入/ })).toBeDisabled();
   writable = true;
@@ -1693,7 +1612,9 @@ test('全部图片库 at the foot of the sidebar opens a card overview of every 
   const cards = overview.getByRole('listitem');
   await expect(cards).toHaveCount(2);
   await expect(cards.nth(0)).toContainText('本地摄影');
-  await expect(cards.nth(0)).toContainText('1,284 张');
+  // library.list counts indexed files, including both members of a RAW + JPEG pair.
+  await expect(cards.nth(0)).toContainText('1,284 个文件');
+  await expect(cards.nth(1)).toContainText('9,120 个文件');
   await expect(cards.nth(0)).toContainText('最近拍摄 11月9日');
   await expect(cards.nth(1)).toContainText('需要登录');
   // Each card opens its library; the header creates one; each card has the library menu.
@@ -1805,7 +1726,7 @@ test('sidebar overflow menu floats in body portal without clipping or scrolling 
   await expect(sidebar.getByText('2026-11')).toBeVisible();
 });
 
-test('startup auto-probes remote connections, empty library scan shows loading state, and TaskPill renders accurate progress bar', async ({
+test('startup sends no remote probes, explicit connection checks retry, and empty library scans show progress', async ({
   page,
 }) => {
   let releaseScan!: (res: { indexed: number; skipped: number; errors: never[] }) => void;
@@ -1825,10 +1746,18 @@ test('startup auto-probes remote connections, empty library scan shows loading s
       });
   });
 
-  // 1. Startup auto-probe checks 'nas' automatically without opening Locations, turning NAS library dot green.
-  await expect
-    .poll(() => calls.some((c) => c.command === 'storage.check' && c.params.id === nas.id))
-    .toBe(true);
+  await expect(page.getByRole('heading', { name: '图片库尚无照片' })).toBeVisible();
+  const probes = () => calls.filter((call) => [
+    'storage.check', 'storage.probe', 'storage.write_check', 'storage.browse', 'storage.inspect_tls',
+  ].includes(call.command));
+  expect(probes()).toEqual([]);
+  await nav(page, '位置').click();
+  await expect(page.locator('.source-row .source-status')).toHaveText('未验证');
+  expect(probes()).toEqual([]);
+  await page.getByRole('button', { name: '测试连接', exact: true }).click();
+  await expect(page.locator('.source-row .source-status')).toHaveText('已验证');
+  expect(probes()).toEqual([{ command: 'storage.check', params: { id: nas.id } }]);
+  await nav(page, '图片库').click();
   await expect(page.getByRole('button', { name: /打开图片库 NAS 旅行/ })).toHaveAccessibleName(
     '打开图片库 NAS 旅行，在线',
   );
@@ -2094,9 +2023,10 @@ test('opening a photo from a 350-item library exposes the full queue past the 20
     id: `p-${index + 1}`,
     filename: `DSC_${String(index + 1).padStart(4, '0')}.JPG`,
     library_id: local.id,
+    flag: index === 349 ? 'pick' : 'none',
   }));
   const byId = new Map(allPhotos.map((item) => [item.id, item]));
-  await fixture(page, (call) => {
+  const calls = await fixture(page, (call) => {
     if (call.command === 'asset.list') {
       const offset = Number(call.params.offset || 0);
       const limit = Number(call.params.limit || 200);
@@ -2105,6 +2035,7 @@ test('opening a photo from a 350-item library exposes the full queue past the 20
     if (call.command === 'asset.ids') {
       return { ids: allPhotos.map((item) => item.id), total: allPhotos.length };
     }
+    if (call.command === 'asset.cull_marks') return browserCullMarks(byId, call.params);
     if (call.command === 'asset.get') {
       return byId.get(String(call.params.id)) ?? allPhotos[0];
     }
@@ -2121,5 +2052,50 @@ test('opening a photo from a 350-item library exposes the full queue past the 20
     .getByRole('tablist', { name: '查看模式' })
     .getByRole('tab', { name: '选片', exact: true })
     .click();
-  await expect(page.getByRole('complementary', { name: '选片面板' })).toContainText('1 / 350');
+  const panel = page.getByRole('complementary', { name: '选片面板' });
+  await expect(panel).toContainText('1 / 350');
+  await expect(panel).toContainText('1 留用');
+  await expect
+    .poll(() => calls.find((call) => call.command === 'asset.cull_marks')?.params.ids)
+    .toEqual([...byId.keys()]);
+});
+
+test('Windows AutoPlay --import launches straight into ImportWorkspace, identifies the card, and plans import', async ({
+  page,
+}) => {
+  let pending: { seq: number; path: string } | null = { seq: 1, path: 'e:' };
+  const calls = await fixture(page, (call) => {
+    if (call.command === '$native/take_pending_import') {
+      const next = pending;
+      pending = null;
+      return next;
+    }
+    if (call.command === 'import.plan') {
+      return {
+        id: 'autoplay-plan',
+        source: call.params.source,
+        destination: call.params.destination,
+        duplicate_count: 0,
+        total_bytes: 20,
+        warnings: [],
+        items: [
+          { source: 'E:\\DCIM\\DSC_0001.NEF', relative_path: '2026-12-07/DSC_0001.NEF', size: 20, status: 'pending' },
+        ],
+      };
+    }
+    return undefined;
+  });
+
+  await expect(page.getByText('待复制', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /开始导入/ })).toBeEnabled();
+  expect(
+    calls.some(
+      (call) => call.command === 'card.identify' && call.params.mount_path === 'E:\\',
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (call) => call.command === 'import.plan' && call.params.source === 'E:\\',
+    ),
+  ).toBe(true);
 });

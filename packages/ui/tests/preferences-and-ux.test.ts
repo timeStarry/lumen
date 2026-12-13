@@ -155,8 +155,10 @@ describe('four-tier state memory preferences', () => {
     expect(readLastPairRawJpeg(storage)).toBe(true);
 
     expect(readLibrarySyncPolicy('lib-a', storage)).toBe('auto');
+    expect(readLibrarySyncPolicy('lib-a', storage, true)).toBe('manual');
     writeLibrarySyncPolicy('lib-a', 'on_open', storage);
     expect(readLibrarySyncPolicy('lib-a', storage)).toBe('on_open');
+    expect(readLibrarySyncPolicy('lib-a', storage, true)).toBe('on_open');
   });
 });
 

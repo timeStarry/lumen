@@ -74,7 +74,8 @@
 .nl-check input[type='radio'] {
   border-radius: 50%;
 }
-.nl-check input:checked {
+.nl-check input:checked,
+.nl-check input[type='checkbox']:indeterminate {
   border-color: var(--nl-text);
   background: var(--nl-text);
 }
@@ -86,6 +87,14 @@
   border-top: 0;
   border-right: 0;
   transform: translate(0, -1px) rotate(-45deg);
+}
+.nl-check input[type='checkbox']:indeterminate::after {
+  content: '';
+  width: 8px;
+  height: 2px;
+  border: 0;
+  background: var(--nl-inverse);
+  transform: none;
 }
 .nl-check input[type='radio']:checked::after {
   content: '';

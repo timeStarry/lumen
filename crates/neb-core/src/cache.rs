@@ -83,6 +83,7 @@ struct Object {
 }
 struct Inner {
     database: PathBuf,
+    default_preview_root: Option<PathBuf>,
     lock: PathBuf,
     owner: String,
     session: String,
@@ -229,6 +230,11 @@ impl CacheManager {
         )?;
         let manager = Self {
             inner: Arc::new(Inner {
+                default_preview_root: default_preview_root(
+                    default_root.as_ref(),
+                    database_path.as_ref(),
+                    &database,
+                ),
                 database,
                 lock,
                 owner,
@@ -606,6 +612,44 @@ impl CacheManager {
         lease
             .map(|lease| fs::read(lease.path()).map_err(Into::into))
             .transpose()
+    }
+    /// Restore a rendered grid image without entering a custom (possibly
+    /// network-backed) cache location, acquiring an original or running recovery.
+    pub fn default_preview_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let Some(root) = &self.inner.default_preview_root else {
+            return Ok(None);
+        };
+        // Keep the migration/eviction lock through this one read. No cache lease
+        // or last-used write: even lease cleanup can enter migrated roots.
+        let _guard = global_lock(&self.inner.lock)?;
+        let db = Connection::open_with_flags(
+            &self.inner.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if policy(&db)?.preview_policy == "memory_only" {
+            return Ok(None);
+        }
+        let object = db
+            .query_row(
+                &format!("{OBJECT_SELECT} WHERE o.cache_key=?1 AND o.kind='preview' AND r.path=?2"),
+                params![key, path_text(root)?],
+                object_row,
+            )
+            .optional()?;
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        if !object.relative.starts_with("objects/preview/") {
+            return Ok(None);
+        }
+        verify_root(&object.root, &self.inner.owner)
+            .context("E_CACHE_OFFLINE: Default cache location is unavailable")?;
+        let path = scoped_path(&object.root, &object.relative)?;
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
     /// Best-effort local preview lookup. A busy cache/SQLite writer is a miss,
     /// allowing local image rendering to proceed without joining that queue.
@@ -1262,6 +1306,12 @@ impl CacheManager {
         });
         self.migration_get(plan_id)
     }
+    /// Read only the migration state while deciding whether the desktop
+    /// process can exit. A committed cleanup may finish in the next session.
+    pub fn migration_in_progress(&self) -> Result<bool> {
+        self.locked(|db| migration_running(db))
+    }
+
     pub fn migration_get(&self, id: &str) -> Result<Value> {
         self.locked(|db| {
             self.cleanup_migrations(db)?;
@@ -1634,6 +1684,47 @@ fn object_leased(db: &Connection, id: &str) -> Result<bool> {
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
         .context("E_CACHE_PATH: Cache paths must be Unicode")
+}
+// Only the caller's default application cache is eligible. Do not canonicalize
+// a configured root to decide whether it is safe: that can itself contact SMB.
+fn default_preview_root(path: &Path, database: &Path, resolved_db: &Path) -> Option<PathBuf> {
+    // Anchor the sibling directory to the already-resolved catalog, including
+    // when the app was started with the Windows short name of its data folder.
+    let requested = std::path::absolute(path).ok()?;
+    let db = std::path::absolute(database).ok()?;
+    let parent = requested.parent()?;
+    let db_dir = db.parent()?;
+    let base = if db_dir == parent {
+        resolved_db.parent()?
+    } else if db_dir.parent() == Some(parent) {
+        resolved_db.parent()?.parent()?
+    } else {
+        return None;
+    };
+    let root = base.join(requested.file_name()?);
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+        let Component::Prefix(prefix) = root.components().next()? else {
+            return None;
+        };
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            return None;
+        };
+        let volume = [drive as u16, b':' as u16, b'\\' as u16, 0];
+        // SAFETY: volume is a NUL-terminated drive root, never a UNC path.
+        if unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) } != DRIVE_FIXED {
+            return None;
+        }
+    }
+    #[cfg(not(windows))]
+    if path.as_os_str().as_encoded_bytes().starts_with(b"//") {
+        return None;
+    }
+    Some(root)
 }
 fn absolute(path: &Path) -> Result<PathBuf> {
     let path = if path.is_absolute() {
@@ -2092,6 +2183,56 @@ mod tests {
             f.manager.try_preview_get("preview").unwrap(),
             Some(b"image".to_vec())
         );
+    }
+    #[test]
+    fn default_preview_reads_only_local_managed_previews_without_touching_lru() {
+        let f = fixture();
+        f.manager.preview_put("render", b"image").unwrap();
+        drop(put(&f.manager, "raw", "original", Some("photo"), b"raw"));
+        let db = connect(&f.database).unwrap();
+        db.execute("UPDATE cache_objects SET last_used=7", [])
+            .unwrap();
+        assert_eq!(
+            f.manager.default_preview_get("render").unwrap(),
+            Some(b"image".to_vec())
+        );
+        assert_eq!(f.manager.default_preview_get("raw").unwrap(), None);
+        assert_eq!(f.manager.default_preview_get("missing").unwrap(), None);
+        let last_used: i64 = db
+            .query_row(
+                "SELECT last_used FROM cache_objects WHERE cache_key='render'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_used, 7);
+        db.execute("UPDATE cache_objects SET last_used=?1", [now()])
+            .unwrap();
+        f.manager
+            .set_policy(json!({"preview_policy":"memory_only"}))
+            .unwrap();
+        assert_eq!(f.manager.default_preview_get("render").unwrap(), None);
+    }
+    #[test]
+    fn default_preview_never_follows_a_migration_but_authorized_reads_still_do() {
+        let f = fixture();
+        f.manager.preview_put("render", b"image").unwrap();
+        let to = f._dir.path().join("custom");
+        let plan = f.manager.migration_plan(&to, "all", false, &[]).unwrap();
+        let id = plan["plan_id"].as_str().unwrap();
+        f.manager.migration_start(id, true).unwrap();
+        assert_eq!(wait_job(&f.manager, id)["status"], "completed");
+        assert_eq!(f.manager.default_preview_get("render").unwrap(), None);
+        assert_eq!(
+            f.manager.preview_get("render").unwrap(),
+            Some(b"image".to_vec())
+        );
+        assert_eq!(
+            f.manager.try_preview_get("render").unwrap(),
+            Some(b"image".to_vec())
+        );
+        fs::rename(to, f._dir.path().join("offline")).unwrap();
+        assert_eq!(f.manager.default_preview_get("render").unwrap(), None);
     }
     #[test]
     fn preview_policy_lookup_never_reconciles_the_disk_inventory() {

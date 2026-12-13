@@ -1,8 +1,10 @@
 //! Read-only storage adapters and non-overwriting local publication.
+mod account;
 mod availability;
 mod credentials;
 mod full_reader;
 mod range_reader;
+mod registry_sync;
 mod remote;
 mod remote_write;
 mod safe;
@@ -50,9 +52,14 @@ use std::{
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub id: String,
+    /// Opaque edit token, also rotated when only the secret changes.
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default, skip_serializing)]
+    account_binding: Option<String>,
     pub name: String,
     pub kind: String,
     pub endpoint: String,
@@ -82,6 +89,17 @@ pub struct AddStorageRequest {
     pub name: String,
     pub kind: String,
     pub endpoint: String,
+    /// Fail before looking up credentials if the proposed location already exists.
+    #[serde(default)]
+    pub create_only: bool,
+    /// Restrict a probe or an update to this existing source. Mutually exclusive with create_only.
+    #[serde(default)]
+    pub expected_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    /// Only for a legacy, linked profile with no verifiable previous account.
+    #[serde(default)]
+    pub confirm_same_account: bool,
     #[serde(default)]
     pub root: Option<String>,
     #[serde(default)]
@@ -153,6 +171,7 @@ pub struct StorageCheck {
 }
 
 struct SourceState {
+    from_environment: bool,
     credentials: Option<Credentials>,
     credential_status: String,
     availability: Arc<AvailabilityCell>,
@@ -187,35 +206,10 @@ impl StorageRegistry {
         let canonical = fs::canonicalize(data_dir.as_ref())?;
         let credential_scope = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
         let config_path = data_dir.as_ref().join("storage.json");
-        let mut configs: Vec<StorageConfig> = if config_path.exists() {
-            serde_json::from_slice(&fs::read(&config_path)?)?
-        } else {
-            Vec::new()
-        };
+        let mut configs = registry_sync::read_configs(&config_path)?;
         let mut states = HashMap::new();
         for config in &mut configs {
-            config.connected = false;
-            let credential = environment_credentials(config);
-            config.credential_status = if config.kind == "local" {
-                "not_required"
-            } else if credential.is_some() {
-                "session"
-            } else if config.remember_credentials {
-                "system"
-            } else {
-                "missing"
-            }
-            .into();
-            states.insert(
-                config.id.clone(),
-                SourceState {
-                    credentials: credential,
-                    credential_status: config.credential_status.clone(),
-                    availability: Arc::new(AvailabilityCell::default()),
-                    write: Arc::default(),
-                    prefix_writes: Arc::default(),
-                },
-            );
+            states.insert(config.id.clone(), registry_sync::new_state(config));
         }
         Ok(Self {
             config_path,
@@ -255,6 +249,19 @@ impl StorageRegistry {
         request: AddStorageRequest,
         require_name: bool,
     ) -> Result<(StorageConfig, Credentials, Option<StorageConfig>)> {
+        if request.expected_revision.is_some() && request.expected_id.is_none() {
+            bail!("E_INVALID: expected_revision requires expected_id");
+        }
+        if request.create_only && request.expected_id.is_some() {
+            bail!("E_INVALID: Choose either create_only or expected_id");
+        }
+        if request
+            .expected_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            bail!("E_INVALID: expected_id cannot be empty");
+        }
         let trimmed_name = request.name.trim();
         if require_name && trimmed_name.is_empty() {
             bail!("Storage name is required");
@@ -293,25 +300,47 @@ impl StorageRegistry {
         if kind == "local" && tls_pin.is_some() {
             bail!("Certificate trust is only available for LAN HTTPS storage");
         }
-        // Reconnecting the same location retains its identity and does not accumulate duplicates.
-        let previous = self
+        // Guard identity before opening the vault or constructing a client. Older clients
+        // used a blank bucket for WebDAV; it is not part of a WebDAV location.
+        let guarded = request.create_only || request.expected_id.is_some();
+        let mut previous = self
             .configs
             .iter()
             .find(|c| {
                 c.kind == kind
                     && c.endpoint == endpoint
                     && c.root == root
-                    && c.bucket == request.bucket
+                    && (c.bucket == request.bucket || (guarded && kind != "s3"))
+                    && request.expected_id.as_ref().is_none_or(|id| &c.id == id)
             })
             .cloned();
+        if request.create_only && previous.is_some() {
+            bail!("E_CONFLICT: Storage location already exists; open its connection settings");
+        }
+        if request.expected_id.is_some() && previous.is_none()
+            || request.expected_revision.as_ref().is_some_and(|revision| {
+                previous
+                    .as_ref()
+                    .is_none_or(|old| &old.revision != revision)
+            })
+        {
+            bail!("E_CONFLICT: Storage location changed; reopen its connection settings");
+        }
         let id = previous
             .as_ref()
             .map(|c| c.id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let remember = kind != "local" && request.remember_credentials;
         let is_local = kind == "local";
-        let config = StorageConfig {
+        let bucket = if guarded && kind != "s3" {
+            previous.as_ref().and_then(|config| config.bucket.clone())
+        } else {
+            request.bucket
+        };
+        let mut config = StorageConfig {
             id,
+            account_binding: None,
+            revision: Uuid::new_v4().to_string(),
             name: if trimmed_name.is_empty() {
                 "probe".into()
             } else {
@@ -320,7 +349,7 @@ impl StorageRegistry {
             kind,
             endpoint,
             root,
-            bucket: request.bucket,
+            bucket,
             region: request.region,
             tls_certificate_sha256: tls_pin,
             connected: false,
@@ -352,7 +381,7 @@ impl StorageRegistry {
             };
             let previous_credentials = previous
                 .as_ref()
-                .map(|old| self.credentials_for(old))
+                .map(|old| self.credentials_for_edit(old))
                 .transpose();
             // Fully supplied replacement credentials can repair a missing/corrupt record.
             // Otherwise omitted fields must come from an actual available old record.
@@ -361,14 +390,23 @@ impl StorageRegistry {
             } else {
                 previous_credentials?
             };
-            merge_credentials(&config.kind, incoming, old)?
+            if let (Some(previous), Some(original)) = (previous.as_mut(), old.as_ref()) {
+                if previous.account_binding.is_none() {
+                    previous.account_binding = Some(account::tag(previous, original));
+                }
+            }
+            let merged = merge_credentials(&config.kind, incoming, old)?;
+            config.account_binding = Some(account::tag(&config, &merged));
+            transport::validate_settings(&config)?;
+            merged
         };
         Ok((config, credentials, previous))
     }
 
     /// Builds an isolated, non-persisting snapshot to test a candidate storage
     /// configuration before saving it to disk or the system credential store.
-    pub fn open_probe(&self, request: AddStorageRequest) -> Result<StorageBrowser> {
+    pub fn open_probe(&mut self, request: AddStorageRequest) -> Result<StorageBrowser> {
+        let _guard = self.locked_snapshot(false)?;
         let (config, credentials, _) = self.prepare_candidate(request, false)?;
         Ok(StorageBrowser::new(
             config,
@@ -379,14 +417,24 @@ impl StorageRegistry {
     }
 
     pub fn add(&mut self, request: AddStorageRequest) -> Result<StorageConfig> {
+        self.add_for_catalog(request, |_| Ok(false))
+    }
+
+    /// The command service holds the structural catalog lease throughout.
+    /// Never repoint a library's existing asset index to another account.
+    pub fn add_for_catalog(
+        &mut self,
+        request: AddStorageRequest,
+        is_bound: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<StorageConfig> {
+        let _guard = self.locked_snapshot(true)?;
+        let confirmed = request.confirm_same_account
+            && request.expected_id.is_some()
+            && request.expected_revision.is_some();
         let (config, credentials, previous) = self.prepare_candidate(request, true)?;
+        account::check_library(&config, previous.as_ref(), confirmed, is_bound)?;
         let id = config.id.clone();
         let remember = config.remember_credentials;
-        let client = if config.kind == "local" {
-            None
-        } else {
-            Some(transport::client(&config)?)
-        };
         let mut configs = self.configs.clone();
         configs.retain(|c| c.id != id);
         configs.push(config.clone());
@@ -431,7 +479,7 @@ impl StorageRegistry {
                 if verified.as_deref() != desired.as_deref() {
                     bail!("The system credential store did not retain the requested update");
                 }
-                atomic_json(&self.config_path, &saved)
+                account::save(&self.config_path, &saved)
             })();
             if let Err(error) = operation {
                 let restored = match prior {
@@ -444,21 +492,20 @@ impl StorageRegistry {
                 return Err(error);
             }
         } else {
-            atomic_json(&self.config_path, &saved)?;
+            account::save(&self.config_path, &saved)?;
         }
         self.configs = configs;
-        if let Some(client) = client {
-            self.clients
-                .get_mut()
-                .map_err(|_| anyhow::anyhow!("Storage connection lock is unavailable"))?
-                .insert(id.clone(), client);
-        }
+        self.clients
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("Storage connection lock is unavailable"))?
+            .remove(&id);
         self.states
             .get_mut()
             .map_err(|_| anyhow::anyhow!("Credential state is unavailable"))?
             .insert(
                 id,
                 SourceState {
+                    from_environment: false,
                     credentials: Some(credentials),
                     credential_status: config.credential_status.clone(),
                     availability: Arc::new(AvailabilityCell::default()),
@@ -472,7 +519,19 @@ impl StorageRegistry {
     /// Unregister a source and its saved credentials. Never touches source files.
     /// The service must reject removal while a catalog library references it.
     pub fn remove(&mut self, id: &str) -> Result<StorageConfig> {
+        self.remove_if_current(id, None)
+    }
+
+    pub fn remove_if_current(
+        &mut self,
+        id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<StorageConfig> {
+        let _guard = self.locked_snapshot(true)?;
         let config = self.config(id)?.clone();
+        if expected_revision.is_some_and(|rev| rev != config.revision) {
+            bail!("E_CONFLICT: Storage location changed; reopen its connection settings");
+        }
         // Detect poisoned process state before publishing a persistent change.
         self.states
             .get_mut()
@@ -503,7 +562,7 @@ impl StorageRegistry {
                 if self.credential_store.load(&key)?.is_some() {
                     bail!("The system credential store did not remove the saved record");
                 }
-                atomic_json(&self.config_path, &saved)
+                account::save(&self.config_path, &saved)
             })();
             if let Err(error) = operation {
                 let restored = match prior {
@@ -516,7 +575,7 @@ impl StorageRegistry {
                 return Err(error);
             }
         } else {
-            atomic_json(&self.config_path, &saved)?;
+            account::save(&self.config_path, &saved)?;
         }
         self.configs = saved;
         self.states
@@ -562,6 +621,10 @@ impl StorageRegistry {
             .get_mut(&config.id)
             .context("Storage credential state is unavailable")?;
         if let Some(credentials) = &state.credentials {
+            if let Err(error) = account::check_runtime(config, credentials) {
+                state.credential_status = "unavailable".into();
+                return Err(error);
+            }
             return Ok(credentials.clone());
         }
         if !config.remember_credentials {
@@ -572,6 +635,10 @@ impl StorageRegistry {
         match loaded {
             Ok(Some(secret)) => match credentials::decode(&secret) {
                 Ok(credentials) if credentials_valid(&config.kind, &credentials) => {
+                    if let Err(error) = account::check_runtime(config, &credentials) {
+                        state.credential_status = "unavailable".into();
+                        return Err(error);
+                    }
                     state.credential_status = "system".into();
                     state.credentials = Some(credentials.clone());
                     Ok(credentials)
@@ -615,28 +682,13 @@ impl StorageRegistry {
 
     /// Write capability for a specific prefix (such as a library's `source_prefix`).
     pub fn write_capability_at(&self, id: &str, prefix: &str) -> WriteCapability {
-        let trimmed = prefix.trim_matches('/');
         self.states
             .lock()
             .ok()
             .and_then(|states| {
-                let state = states.get(id)?;
-                if WriteCapability::load(&state.write) == WriteCapability::Unsupported {
-                    return Some(WriteCapability::Unsupported);
-                }
-                if let Ok(map) = state.prefix_writes.lock() {
-                    if let Some(capability) = map.get(trimmed).copied() {
-                        return Some(capability);
-                    }
-                    if !trimmed.is_empty() && map.get("") == Some(&WriteCapability::Verified) {
-                        return Some(WriteCapability::Verified);
-                    }
-                }
-                if trimmed.is_empty() {
-                    Some(WriteCapability::load(&state.write))
-                } else {
-                    Some(WriteCapability::Unverified)
-                }
+                states
+                    .get(id)
+                    .map(|s| WriteCapability::at(&s.write, &s.prefix_writes, prefix))
             })
             .unwrap_or(WriteCapability::Unverified)
     }
@@ -648,7 +700,12 @@ impl StorageRegistry {
             bail!("E_UNSUPPORTED: Only WebDAV and S3 locations accept remote writes");
         }
         let credentials = self.credentials_for(&config)?;
-        let client = self.client(&config)?;
+        let client = self
+            .clients
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Storage connection lock is unavailable"))?
+            .get(id)
+            .cloned();
         let states = self
             .states
             .lock()

@@ -17,11 +17,29 @@ struct MockVault {
     records: Mutex<HashMap<String, Zeroizing<Vec<u8>>>>,
     loads: AtomicUsize,
     writes: AtomicUsize,
+    deletes: AtomicUsize,
     fail_load: AtomicBool,
     fail_save: AtomicBool,
     fail_delete: AtomicBool,
     ignore_delete: AtomicBool,
+    block_next_publish: Mutex<Option<std::path::PathBuf>>,
 }
+
+impl MockVault {
+    fn fail_publication(&self, data: &std::path::Path) {
+        *self.block_next_publish.lock().unwrap() = Some(data.to_owned());
+    }
+
+    fn after_vault_change(&self) {
+        // The registry reloads under the process lock before touching the
+        // vault. Fail after the write so rollback is exercised, not preflight.
+        if let Some(dir) = self.block_next_publish.lock().unwrap().take() {
+            fs::rename(dir.join("storage.json"), dir.join("previous.json")).unwrap();
+            fs::create_dir(dir.join("storage.json")).unwrap();
+        }
+    }
+}
+
 impl CredentialStore for MockVault {
     fn load(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialStoreError> {
         self.loads.fetch_add(1, Ordering::SeqCst);
@@ -39,14 +57,17 @@ impl CredentialStore for MockVault {
             .lock()
             .unwrap()
             .insert(key.into(), Zeroizing::new(secret.to_vec()));
+        self.after_vault_change();
         Ok(())
     }
     fn delete(&self, key: &str) -> Result<(), CredentialStoreError> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
         if self.fail_delete.load(Ordering::SeqCst) {
             return Err(CredentialStoreError::Unavailable);
         }
         if !self.ignore_delete.load(Ordering::SeqCst) {
             self.records.lock().unwrap().remove(key);
+            self.after_vault_change();
         }
         Ok(())
     }
@@ -94,6 +115,60 @@ fn authenticated_server(statuses: Vec<u16>) -> (String, JoinHandle<()>) {
         }
     });
     (endpoint, thread)
+}
+
+#[test]
+fn guarded_probe_and_save_reject_an_existing_or_changed_location_before_vault_access() {
+    let data = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MockVault::default());
+    let mut registry =
+        StorageRegistry::open_with_credential_store(data.path(), vault.clone()).unwrap();
+    let mut original = request("https://example.invalid/dav", None);
+    original.bucket = Some(String::new()); // Legacy WebDAV profile.
+    original.root = Some("photos".into());
+    let config = registry.add(original).unwrap();
+    drop(registry);
+    let mut registry =
+        StorageRegistry::open_with_credential_store(data.path(), vault.clone()).unwrap();
+    let saved = fs::read(data.path().join("storage.json")).unwrap();
+    let loads = vault.loads.load(Ordering::SeqCst);
+    let writes = vault.writes.load(Ordering::SeqCst);
+    let deletes = vault.deletes.load(Ordering::SeqCst);
+    let candidate = |create_only: bool, expected_id: Option<&str>, root: &str| {
+        serde_json::from_value(serde_json::json!({
+            "name": "Duplicate", "kind": "webdav", "endpoint": "https://EXAMPLE.invalid:443/dav/",
+            "root": root, "remember_credentials": false, "create_only": create_only,
+            "expected_id": expected_id,
+        }))
+        .unwrap()
+    };
+    for (create_only, expected_id, root, code) in [
+        (true, None, "/photos/", "E_CONFLICT"),
+        (false, Some("another-source"), "photos", "E_CONFLICT"),
+        (false, Some(config.id.as_str()), "other", "E_CONFLICT"),
+        (true, Some(config.id.as_str()), "/photos/", "E_INVALID"),
+        (false, Some(" "), "photos", "E_INVALID"),
+    ] {
+        let probe = registry.open_probe(candidate(create_only, expected_id, root));
+        assert!(probe.err().unwrap().to_string().starts_with(code));
+        let add = registry.add(candidate(create_only, expected_id, root));
+        assert!(add.unwrap_err().to_string().starts_with(code));
+    }
+    assert_eq!(vault.loads.load(Ordering::SeqCst), loads);
+    assert_eq!(vault.writes.load(Ordering::SeqCst), writes);
+    assert_eq!(vault.deletes.load(Ordering::SeqCst), deletes);
+    assert_eq!(vault.records.lock().unwrap().len(), 1);
+    assert_eq!(fs::read(data.path().join("storage.json")).unwrap(), saved);
+    assert_eq!(registry.list().len(), 1);
+
+    let mut edit = candidate(false, Some(&config.id), "/photos/");
+    edit.remember_credentials = true;
+    let updated = registry.add(edit).unwrap();
+    assert_eq!(updated.id, config.id);
+    assert_eq!(updated.bucket, config.bucket);
+    let new = registry.add(candidate(true, None, "other")).unwrap();
+    assert_ne!(new.id, config.id);
+    assert_eq!(registry.list().len(), 2);
 }
 
 #[test]
@@ -314,12 +389,7 @@ fn failed_settings_publication_restores_the_previous_vault_record() {
         .next()
         .unwrap()
         .clone();
-    fs::rename(
-        data.path().join("storage.json"),
-        data.path().join("previous.json"),
-    )
-    .unwrap();
-    fs::create_dir(data.path().join("storage.json")).unwrap();
+    vault.fail_publication(data.path());
     let mut update = request("https://example.invalid", None);
     update.password = Some("synthetic-new-secret".into());
     assert!(registry.add(update).is_err());
@@ -374,12 +444,7 @@ fn removal_failure_keeps_source_and_restores_credentials() {
             "load" => vault.fail_load.store(true, Ordering::SeqCst),
             "delete" => vault.fail_delete.store(true, Ordering::SeqCst),
             _ => {
-                fs::rename(
-                    data.path().join("storage.json"),
-                    data.path().join("before.json"),
-                )
-                .unwrap();
-                fs::create_dir(data.path().join("storage.json")).unwrap();
+                vault.fail_publication(data.path());
             }
         }
         assert!(registry.remove(&config.id).is_err(), "{failure}");
@@ -405,12 +470,7 @@ fn removal_verifies_vault_deletion_and_reports_failed_rollback() {
         if failure == "silent-delete" {
             vault.ignore_delete.store(true, Ordering::SeqCst);
         } else {
-            fs::rename(
-                data.path().join("storage.json"),
-                data.path().join("before.json"),
-            )
-            .unwrap();
-            fs::create_dir(data.path().join("storage.json")).unwrap();
+            vault.fail_publication(data.path());
             vault.fail_save.store(true, Ordering::SeqCst);
         }
         let error = format!("{:#}", registry.remove(&config.id).unwrap_err());
@@ -544,4 +604,186 @@ fn environment_credentials_override_a_locked_vault_without_being_saved() {
     assert_eq!(result.credential_status, "session");
     assert_eq!(vault.writes.load(Ordering::SeqCst), writes);
     server.join().unwrap();
+}
+
+#[test]
+fn competing_registries_merge_independent_changes_and_do_not_resurrect_sources() {
+    let data = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MockVault::default());
+    let open = || StorageRegistry::open_with_credential_store(data.path(), vault.clone()).unwrap();
+    let mut desktop = open();
+    let mut cli = open();
+    let barrier = std::sync::Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            barrier.wait();
+            desktop
+                .add(request("https://one.invalid/dav", None))
+                .unwrap()
+        });
+        barrier.wait();
+        let other = cli.add(request("https://two.invalid/dav", None)).unwrap();
+        (pending.join().unwrap(), other)
+    });
+    assert_eq!(open().list().len(), 2);
+    desktop.refresh().unwrap();
+    assert_eq!(desktop.list().len(), 2);
+    cli.remove_if_current(&first.id, Some(&first.revision))
+        .unwrap();
+    let third = desktop
+        .add(request("https://three.invalid/dav", None))
+        .unwrap();
+    cli.refresh().unwrap();
+    let ids: Vec<_> = cli.list().into_iter().map(|source| source.id).collect();
+    assert_eq!(ids, [second.id, third.id]);
+    assert_eq!(vault.records.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn another_process_rotating_only_the_secret_invalidates_stale_edits_and_probes() {
+    let data = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MockVault::default());
+    let open = || StorageRegistry::open_with_credential_store(data.path(), vault.clone()).unwrap();
+    let mut desktop = open();
+    let endpoint = "https://rotation.invalid/dav";
+    let initial = desktop.add(request(endpoint, None)).unwrap();
+    let mut cli = open();
+    let guarded = || {
+        let mut edit = request(endpoint, None);
+        edit.expected_id = Some(initial.id.clone());
+        edit.expected_revision = Some(initial.revision.clone());
+        edit
+    };
+    let mut replacement = guarded();
+    replacement.password = Some("synthetic-replacement".into());
+    let changed = cli.add(replacement).unwrap();
+    assert_eq!(changed.id, initial.id);
+    assert_ne!(changed.revision, initial.revision);
+    let counts = || {
+        (
+            vault.loads.load(Ordering::SeqCst),
+            vault.writes.load(Ordering::SeqCst),
+            vault.deletes.load(Ordering::SeqCst),
+        )
+    };
+    let before = counts();
+    assert!(desktop
+        .open_probe(guarded())
+        .err()
+        .unwrap()
+        .to_string()
+        .starts_with("E_CONFLICT"));
+    assert!(desktop
+        .add(guarded())
+        .unwrap_err()
+        .to_string()
+        .starts_with("E_CONFLICT"));
+    assert!(desktop
+        .remove_if_current(&initial.id, Some(&initial.revision))
+        .unwrap_err()
+        .to_string()
+        .starts_with("E_CONFLICT"));
+    let mut invalid = guarded();
+    invalid.expected_id = None;
+    assert!(desktop
+        .add(invalid)
+        .unwrap_err()
+        .to_string()
+        .starts_with("E_INVALID"));
+    assert_eq!(counts(), before);
+    assert_eq!(desktop.list()[0].revision, changed.revision);
+    // The stale in-memory password must no longer satisfy a credentials lookup.
+    let mut reuse = guarded();
+    reuse.expected_revision = Some(changed.revision);
+    reuse.password = None;
+    desktop.open_probe(reuse).unwrap();
+    assert_eq!(counts().0, before.0 + 1);
+}
+
+#[test]
+fn unreadable_settings_abort_before_a_vault_change_and_can_be_retried() {
+    let data = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MockVault::default());
+    let mut registry =
+        StorageRegistry::open_with_credential_store(data.path(), vault.clone()).unwrap();
+    let first = registry.add(request("https://one.invalid", None)).unwrap();
+    let settings = data.path().join("storage.json");
+    let original = fs::read(&settings).unwrap();
+    fs::write(&settings, b"[").unwrap();
+    let loads = vault.loads.load(Ordering::SeqCst);
+    assert!(registry.add(request("https://two.invalid", None)).is_err());
+    assert!(registry.remove(&first.id).is_err());
+    assert_eq!(vault.loads.load(Ordering::SeqCst), loads);
+    assert_eq!(fs::read(&settings).unwrap(), b"[");
+    fs::write(&settings, original).unwrap();
+    registry.refresh().unwrap();
+    assert_eq!(registry.list()[0].revision, first.revision);
+    registry.remove(&first.id).unwrap();
+    assert!(vault.records.lock().unwrap().is_empty());
+}
+
+#[test]
+fn renaming_with_an_environment_override_never_writes_it_to_the_vault() {
+    for runtime_user in ["fixture-user", "another-fixture-user"] {
+        let data = tempfile::tempdir().unwrap();
+        let vault = Arc::new(MockVault::default());
+        let open =
+            || StorageRegistry::open_with_credential_store(data.path(), vault.clone()).unwrap();
+        let endpoint = "https://local-fixture.invalid/dav";
+        let config = open().add(request(endpoint, None)).unwrap();
+        let saved = vault.records.lock().unwrap().clone();
+        let prefix = format!(
+            "NEBULUME_STORAGE_{}_",
+            config.id.replace('-', "_").to_ascii_uppercase()
+        );
+        std::env::set_var(format!("{prefix}USERNAME"), runtime_user);
+        std::env::set_var(format!("{prefix}PASSWORD"), "only-in-process");
+        let mut registry = open();
+        std::env::remove_var(format!("{prefix}USERNAME"));
+        std::env::remove_var(format!("{prefix}PASSWORD"));
+        if runtime_user != "fixture-user" {
+            let error = registry.open_browser(&config.id).err().unwrap();
+            assert!(error.to_string().starts_with("E_CONFLICT"));
+            assert!(!error.to_string().contains(runtime_user));
+        }
+        let edit = || {
+            serde_json::from_value(serde_json::json!({
+                "name":"Renamed", "kind":"webdav", "endpoint":endpoint,
+                "expected_id":config.id, "expected_revision":config.revision,
+                "remember_credentials":true
+            }))
+            .unwrap()
+        };
+        vault.fail_load.store(true, Ordering::SeqCst);
+        assert!(registry.add(edit()).is_err());
+        vault.fail_load.store(false, Ordering::SeqCst);
+        let new = registry.add_for_catalog(edit(), |_| Ok(true)).unwrap();
+        assert_eq!(config.id, new.id);
+        assert_eq!(*vault.records.lock().unwrap(), saved);
+        let settings = fs::read_to_string(data.path().join("storage.json")).unwrap();
+        let api = serde_json::to_string(&registry.list()).unwrap();
+        for secret in ["only-in-process", "fixture-user", "fixture-pass"] {
+            assert!(!settings.contains(secret));
+            assert!(!api.contains(secret));
+        }
+        assert!(!api.contains("account_binding"));
+    }
+}
+
+#[test]
+fn saving_or_snapshotting_an_offline_lan_hostname_never_requires_dns() {
+    let data = tempfile::tempdir().unwrap();
+    let mut registry =
+        StorageRegistry::open_with_credential_store(data.path(), Arc::new(MockVault::default()))
+            .unwrap();
+    let config = registry
+        .add(request("http://offline-nebulume.invalid", Some(false)))
+        .unwrap();
+    registry
+        .capture(&config.id, Some(&config.revision), |s| {
+            s.open_writer(&config.id)
+        })
+        .unwrap();
+    registry.open_browser(&config.id).unwrap();
+    assert_eq!(registry.list()[0].availability, "unchecked");
 }

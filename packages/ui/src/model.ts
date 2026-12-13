@@ -8,13 +8,16 @@ export interface Library {
   source_kind?: 'local' | 'webdav' | 's3';
   source_name?: string;
   source_endpoint?: string;
+  source_revision?: string;
+  /** A filesystem library over a UNC path or mapped network drive. */
+  network_path?: boolean;
   connected?: boolean;
   availability?: Availability;
   /** Per-library write capability for remote targets, scoped to `source_prefix`. */
   write_capability?: WriteCapability;
   hidden?: boolean;
   pair_raw_jpeg?: boolean;
-  /** From library.list: photos in the index that are not missing. */
+  /** Indexed file rows excluding missing and trashed files. RAW + JPEG counts twice. */
   asset_count?: number;
   /** Newest camera-local capture day, YYYY-MM-DD. */
   latest_capture?: string | null;
@@ -61,7 +64,10 @@ export function formatDurationSeconds(seconds: number): string {
 
 import type { EditRecipe } from './edit/recipe';
 
-export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind' | 'has_edits'>;
+export type PairVariant = Pick<Asset, 'id' | 'filename' | 'extension' | 'kind' | 'has_edits'> & {
+  size?: number;
+  missing?: boolean;
+};
 
 export interface PairBadgeInfo {
   isPair: boolean;
@@ -78,7 +84,9 @@ export interface PairBadgeInfo {
  * Computes consistent RAW+JPEG pair badge presentation across Gallery, Filmstrip, Viewer, and Inspector.
  * Always keeps pair identity stable (never flips from JPG to NEF) while highlighting whichever side has edits.
  */
-export function describePairBadge(asset: Pick<Asset, 'id' | 'extension' | 'kind' | 'has_edits' | 'crop' | 'variants'>): PairBadgeInfo {
+export function describePairBadge(
+  asset: Pick<Asset, 'id' | 'extension' | 'kind' | 'has_edits' | 'crop' | 'variants'>,
+): PairBadgeInfo {
   const variants = asset.variants;
   if (!Array.isArray(variants) || variants.length !== 2) {
     const edited = Boolean(asset.has_edits || asset.crop);
@@ -154,6 +162,8 @@ export interface Asset {
   external_xmp_advanced?: boolean;
   availability: string;
   source_key?: string | null;
+  /** File-backed UNC or mapped network location, as classified for this read. */
+  network_path?: boolean;
   cache_pinned?: boolean;
   cache_update_available?: boolean;
   /** Client-side refresh token for rendered previews (bumped on edit/crop/refresh); never persisted. */
@@ -173,14 +183,17 @@ export interface Collection {
   name: string;
   kind: CollectionKind;
   rules?: SmartCollectionRules | null;
+  rule_error?: string;
   item_count: number;
   created_at: string;
 }
 export type SmartCollectionRules = Partial<
-  Omit<AssetListOptions, 'limit' | 'offset' | 'collection_id' | 'library_id'>
+  Omit<AssetListOptions, 'limit' | 'offset' | 'collection_id' | 'library_id' | 'review_state' | 'workflow_id'>
 >;
 export interface AssetListOptions {
   library_id?: string;
+  /** Validate a temporary work binding in the same read as the photos. */
+  workflow_id?: string;
   flag?: FlagFilter;
   color_label?: ColorLabelFilter;
   collection_id?: string;
@@ -200,6 +213,8 @@ export interface AssetListOptions {
   offset?: number;
   /** Library-relative folder such as `Kyoto/01 岚山`, including its subfolders. */
   folder?: string;
+  /** Applied after ordinary filters and pair collapse, exactly as counted on Overview. */
+  review_state?: 'pick' | 'reject' | 'rated' | 'unmarked';
   /** Highest rating to include; with `flag: 'none'` and 0 this is "not yet processed". */
   rating_max?: number;
   /** Inclusive EXIF focal length range in mm. */
@@ -236,6 +251,7 @@ export interface LibraryStats {
   unprocessed: number;
   undated: number;
   days: { day: string; count: number }[];
+  timeline_overlaps?: { week: Record<string, number>; month: Record<string, number> };
   cameras: { name: string; count: number }[];
   lenses: { name: string; count: number }[];
   focal: StatsBin[];
@@ -243,6 +259,7 @@ export interface LibraryStats {
 }
 export interface TrashResult {
   trashed: string[];
+  tokens?: Record<string, string>;
   failed: { id: string; message: string }[];
 }
 export interface AssetFacets {
@@ -256,6 +273,7 @@ export interface AssetListResult {
   file_total?: number;
 }
 export interface AssetIdsResult {
+  companions?: Record<string, string>;
   ids: string[];
   total: number;
   file_total: number;
@@ -342,6 +360,7 @@ export interface Histogram {
 }
 export interface StorageConfig {
   id: string;
+  revision?: string;
   name: string;
   kind: 'local' | 'webdav' | 's3';
   endpoint: string;
@@ -511,6 +530,14 @@ export interface ImportResult {
   duplicates: number;
   failed: number;
   skipped_unselected?: number;
+  /** History summaries include all failure details but omit completed item payloads. */
+  receipt_counts?: {
+    copied: number;
+    duplicate: number;
+    likely_duplicate: number;
+    failed: number;
+    total: number;
+  };
   backup_destination?: string;
   backup_copied?: number;
   backup_failed?: number;
@@ -518,7 +545,7 @@ export interface ImportResult {
   items: {
     source: string;
     destination: string;
-    status: 'copied' | 'duplicate' | 'failed';
+    status: 'copied' | 'duplicate' | 'likely_duplicate' | 'failed';
     size: number;
     error?: string;
   }[];
@@ -528,6 +555,7 @@ export interface ImportResult {
   indexing_error?: string;
   batch?: ImportBatch;
   batch_error?: string;
+  journal_error?: string;
   [key: string]: unknown;
 }
 
@@ -538,6 +566,8 @@ export interface ImportProgress {
   done_items: number;
   total_bytes: number;
   copied_bytes: number;
+  processed_bytes?: number;
+  staged?: { written_bytes: number; total_bytes: number };
   current_file?: string | null;
   backup_copied: number;
   cancelling: boolean;
@@ -545,12 +575,15 @@ export interface ImportProgress {
 
 export interface ImportStatus {
   active: boolean;
+  indexing?: { done: number; total: number } | null;
+  plan_id?: string | null;
   cancelling: boolean;
   progress?: ImportProgress | null;
 }
 
 export interface XmpPolicy {
   auto_write: boolean;
+  remote_auto_write?: boolean;
 }
 
 export interface XmpSyncReport {
@@ -596,9 +629,9 @@ export function cropFromPoints(
   };
 }
 export function resolveEffectivePreferRaw(
-  asset: Partial<
-    Pick<Asset, 'kind' | 'extension' | 'source_key' | 'availability' | 'cache_pinned'>
-  > | undefined,
+  asset:
+    | Partial<Pick<Asset, 'kind' | 'extension' | 'source_key' | 'availability' | 'cache_pinned'>>
+    | undefined,
   options: {
     editActive?: boolean;
     cropMode?: boolean;
@@ -639,6 +672,20 @@ export function imageRequestKey(
     ...(sr > 1 ? { sr } : {}),
   });
 }
+/** Request the same base, crop and sensor mode as the displayed frame. */
+export function histogramParams(key: string) {
+  const { id, preferRaw, uncropped } = JSON.parse(key) as {
+    id: string;
+    preferRaw?: boolean;
+    uncropped: boolean;
+  };
+  return {
+    id,
+    ...(preferRaw ? { prefer_raw: true } : {}),
+    ...(uncropped ? { uncropped: true } : {}),
+  };
+}
+
 export function histogramFromPixels(data: ArrayLike<number>): Omit<Histogram, 'source'> {
   const red = Array(256).fill(0),
     green = Array(256).fill(0),
@@ -659,11 +706,10 @@ export function histogramPath(bins: number[], ceiling: number): string {
   if (!bins.length || !ceiling) return '';
   return `M0,80 ${bins.map((n, i) => `L${i},${80 - Math.min(1, n / ceiling) * 76}`).join(' ')} L255,80 Z`;
 }
-export function renderSourceLabel(source: string | undefined): string {
-  if (source === 'remote_embedded_jpeg') return '相机内嵌预览';
-  return source === 'embedded_jpeg'
-    ? '相机内嵌预览 · RAW 原始解码不可用'
-    : source === 'raw_demosaic'
+export function renderSourceLabel(source: string | undefined, rawUnavailable = false): string {
+  if (source === 'embedded_jpeg' || source === 'remote_embedded_jpeg')
+    return rawUnavailable ? '相机内嵌预览 · RAW 原始解码不可用' : '相机内嵌预览';
+  return source === 'raw_demosaic'
       ? 'RAW 基础显影 · 显示 RGB'
       : source === 'raster'
         ? '原图解码 · 显示 RGB'

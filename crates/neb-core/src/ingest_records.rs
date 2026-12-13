@@ -10,6 +10,25 @@ use uuid::Uuid;
 
 use crate::{catalog::path_key, Core};
 
+mod local_receipt;
+pub use local_receipt::LocalImportFile;
+pub(crate) use local_receipt::VerifiedFile;
+
+pub(crate) struct LocalImportTag {
+    pub verified: VerifiedFile,
+    pub path_key: String,
+    pub id: String,
+    pub stamp: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Default)]
+pub struct LocalImportIndex {
+    pub report: crate::ScanReport,
+    pub(crate) tags: Vec<LocalImportTag>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Card {
     /// Same value as the identity id written to the card.
@@ -358,6 +377,69 @@ impl Core {
         batch: &ImportBatch,
         copied: &[(String, String)],
     ) -> Result<ImportBatch> {
+        self.record_batch_with(batch, |transaction| {
+            // Keep the two exact lookups separate. An OR can turn each update
+            // into a scan of all rows in the destination library.
+            let mut local = transaction.prepare(
+                "UPDATE assets SET import_batch_id=?1,sha256=COALESCE(sha256,?2)
+                 WHERE library_id=?3 AND path_key=?4 AND source_key IS NULL AND trashed_at IS NULL",
+            )?;
+            let mut remote = transaction.prepare(
+                "UPDATE assets SET import_batch_id=?1,sha256=COALESCE(sha256,?2)
+                 WHERE library_id=?3 AND key=?4 AND source_key IS NOT NULL AND trashed_at IS NULL",
+            )?;
+            for (path, sha256) in copied {
+                if std::path::Path::new(path).is_absolute() {
+                    local.execute(params![batch.id, sha256, batch.library_id, path_key(path)])?;
+                } else {
+                    remote.execute(params![batch.id, sha256, batch.library_id, path])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Only tag the exact local rows accepted by the import indexer. A path
+    /// that disappeared or was rebound must never annotate another photo.
+    pub fn record_local_import_batch(
+        &self,
+        batch: &ImportBatch,
+        index: &LocalImportIndex,
+    ) -> Result<ImportBatch> {
+        // Earlier inspection chunks may have completed long before the last.
+        // Check their names before the transaction, never while holding SQLite.
+        for item in &index.tags {
+            item.verified.recheck(item.size, &item.sha256)?;
+        }
+        self.record_batch_with(batch, |transaction| {
+            let mut tag = transaction.prepare(
+                "UPDATE assets SET import_batch_id=?1,sha256=?2
+                 WHERE id=?3 AND library_id=?4 AND size=?5 AND modified_stamp=?6
+                 AND path_key=?7 AND source_key IS NULL AND trashed_at IS NULL AND availability<>'missing'",
+            )?;
+            for item in &index.tags {
+                ensure!(
+                    tag.execute(params![
+                        batch.id,
+                        item.sha256,
+                        item.id,
+                        batch.library_id,
+                        item.size,
+                        item.stamp,
+                        item.path_key
+                    ])? == 1,
+                    "E_CONFLICT: An imported photo changed before batch registration"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn record_batch_with(
+        &self,
+        batch: &ImportBatch,
+        tag: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<ImportBatch> {
         self.library(&batch.library_id)?;
         let mut db = self.db()?;
         let transaction = db.transaction()?;
@@ -366,21 +448,13 @@ impl Core {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![batch.id, batch.library_id, batch.card_id, batch.source, batch.rules.to_string(), batch.started_at, batch.finished_at, batch.status, batch.copied as i64, batch.duplicates as i64, batch.failed as i64],
         )?;
-        {
-            let mut tag = transaction.prepare(
-                "UPDATE assets SET import_batch_id=?1,sha256=COALESCE(sha256,?2) WHERE library_id=?3 AND (path_key=?4 OR key=?5)",
-            )?;
-            // Local imports pass canonical paths; remote imports pass location keys.
-            for (path, sha256) in copied {
-                tag.execute(params![
-                    batch.id,
-                    sha256,
-                    batch.library_id,
-                    path_key(path),
-                    path
-                ])?;
-            }
-        }
+        tag(&transaction)?;
+        // Pair membership depends on the registered import. The ordinary
+        // revision trigger only invalidates filtered queries for this column.
+        transaction.execute(
+            "UPDATE catalog_revision SET structural_value=structural_value+1 WHERE id=1",
+            [],
+        )?;
         if let Some(card) = &batch.card_id {
             transaction.execute(
                 "UPDATE cards SET last_import_at=?1 WHERE id=?2",
@@ -401,7 +475,7 @@ impl Core {
         self.library(library_id)?;
         let db = self.db()?;
         let mut statement = db.prepare(
-            "SELECT key,size,sha256,filename,captured_at FROM assets WHERE library_id=?1 AND key IS NOT NULL AND availability<>'missing'",
+            "SELECT key,size,sha256,filename,captured_at FROM assets WHERE library_id=?1 AND key IS NOT NULL AND availability<>'missing' AND trashed_at IS NULL",
         )?;
         let rows = statement
             .query_map([library_id], |row| {
@@ -415,6 +489,70 @@ impl Core {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Check only selected, previously verified duplicates against one snapshot.
+    /// The (library_id, key) index avoids loading the entire library again.
+    pub fn validate_import_matches(
+        &self,
+        library_id: &str,
+        matches: &[(&str, u64, &str)],
+    ) -> Result<()> {
+        if matches.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        {
+            let mut lookup = tx.prepare(
+                "SELECT 1 FROM assets
+                 WHERE library_id=?1 AND key=?2 AND size=?3 AND sha256=?4
+                   AND availability<>'missing' AND trashed_at IS NULL",
+            )?;
+            for &(key, size, sha256) in matches {
+                ensure!(
+                    !sha256.is_empty() && lookup.exists(params![library_id, key, size, sha256])?,
+                    "E_CONFLICT: A remote duplicate changed or is no longer verified; review a fresh import plan"
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Optional batch links for the journal reader. A separate read-only
+    /// connection avoids waiting for the catalog mutex held by a long index
+    /// or migration. A busy catalog must never obscure the receipts.
+    pub fn history_batches(
+        catalog_dir: &std::path::Path,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, ImportBatch>> {
+        use rusqlite::{Connection, OpenFlags};
+        let db = Connection::open_with_flags(
+            catalog_dir.join("catalog.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        Self::batches_for_ids(&db, ids)
+    }
+
+    /// Resolve exact IDs on the caller's catalog snapshot, independent of the
+    /// library's recent-batches limit. Repeated IDs count their assets just once.
+    pub(crate) fn batches_for_ids(
+        db: &rusqlite::Connection,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, ImportBatch>> {
+        let mut statement = db.prepare(&format!(
+            "{BATCH_SELECT} JOIN libraries l ON l.id=b.library_id
+             WHERE l.hidden=0 AND b.id IN (SELECT value FROM json_each(?1))"
+        ))?;
+        let mapped = statement.query_map([serde_json::to_string(ids)?], batch_row)?;
+        let mut batches = std::collections::HashMap::with_capacity(ids.len());
+        for row in mapped {
+            let batch = row?;
+            batches.insert(batch.id.clone(), batch);
+        }
+        Ok(batches)
     }
 
     pub fn import_batch(&self, id: &str) -> Result<ImportBatch> {
@@ -438,4 +576,4 @@ impl Core {
 }
 
 const BATCH_SELECT: &str = "SELECT b.id,b.library_id,b.card_id,b.source,b.rules_json,b.started_at,b.finished_at,b.status,b.copied,b.duplicates,b.failed,
-    (SELECT COUNT(*) FROM assets a WHERE a.import_batch_id=b.id) FROM import_batches b";
+    (SELECT COUNT(*) FROM assets a WHERE a.library_id=b.library_id AND a.import_batch_id=b.id) FROM import_batches b";

@@ -102,6 +102,21 @@ impl LanTarget {
     }
 }
 
+/// Save and candidate preparation are local operations. Literal IPs can
+/// be checked now. Hostnames are checked against every resolved address by
+/// client_with_timeout when the user actually starts an operation.
+pub(crate) fn validate_settings(config: &StorageConfig) -> Result<()> {
+    let url = validate_endpoint(&config.endpoint)?;
+    let pinned = config.tls_certificate_sha256.is_some();
+    if pinned && url.scheme() != "https" {
+        bail!("Certificate fingerprint trust requires a LAN HTTPS endpoint");
+    }
+    if (url.scheme() == "http" || pinned) && !matches!(url.host(), Some(Host::Domain(_))) {
+        LanTarget::resolve(&url)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn client(config: &StorageConfig) -> Result<reqwest::blocking::Client> {
     client_with_timeout(config, Some(Duration::from_secs(300)))
 }

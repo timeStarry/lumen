@@ -24,6 +24,7 @@ export default function VideoStage(props: {
   onNext: () => void;
   onOpenExternal?: () => void;
   onInspected?: (asset: Asset) => void;
+  onFrameReady?: (id?: string) => void;
   registerTogglePlay?: (toggle: (() => void) | undefined) => void;
   registerToggleMute?: (toggle: (() => void) | undefined) => void;
 }) {
@@ -47,6 +48,13 @@ export default function VideoStage(props: {
   const [volume, setVolume] = createSignal(initialAudio.volume);
   const [rate, setRate] = createSignal<number>(1);
   const [fullscreen, setFullscreen] = createSignal(false);
+
+  createEffect(
+    on([frameReady, failed], ([ready, error]) => {
+      props.onFrameReady?.(ready && !error ? props.asset.id : undefined);
+    }),
+  );
+  onCleanup(() => props.onFrameReady?.());
 
   const stopLoop = () => {
     if (rafId) cancelAnimationFrame(rafId);

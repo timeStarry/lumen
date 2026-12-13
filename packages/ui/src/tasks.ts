@@ -9,7 +9,7 @@ export type TaskKind =
   | 'export'
   | 'pin'
   | 'xmp';
-export type TaskStatus = 'running' | 'completed' | 'failed';
+export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'skipped';
 
 /** Formats a positive duration in seconds into a concise Chinese ETA string. */
 export function formatEtaSeconds(seconds: number): string {
@@ -95,6 +95,8 @@ export interface TaskCenter {
   start: (input: TaskStartInput) => string;
   progress: (id: string, patch: TaskProgressPatch) => void;
   complete: (id: string, detail?: string) => void;
+  cancelled: (id: string, detail?: string) => void;
+  skipped: (id: string, detail?: string) => void;
   fail: (id: string, error: string) => void;
   dismiss: (id: string) => void;
   clearFinished: () => void;
@@ -136,7 +138,9 @@ export function createTaskCenter(options?: { settleMs?: number }): TaskCenter {
     const active = items.filter((item) => item.status === 'running');
     const finished = items.filter((item) => item.status !== 'running');
     const keepFinished = Math.max(0, MAX_HISTORY - active.length);
-    return [...active, ...finished.slice(-keepFinished)];
+    const cutoff = Math.max(0, finished.length - keepFinished);
+    for (const item of finished.slice(0, cutoff)) clearTimer(item.id);
+    return [...active, ...finished.slice(cutoff)];
   }
 
   function start(input: TaskStartInput): string {
@@ -180,7 +184,8 @@ export function createTaskCenter(options?: { settleMs?: number }): TaskCenter {
     );
   }
 
-  function complete(id: string, detail?: string) {
+  function finish(id: string, status: Exclude<TaskStatus, 'running'>, detail?: string) {
+    if (!list().some((item) => item.id === id && item.status === 'running')) return;
     clearTimer(id);
     const finishedAt = Date.now();
     setList((prev) =>
@@ -188,17 +193,19 @@ export function createTaskCenter(options?: { settleMs?: number }): TaskCenter {
         item.id === id
           ? {
               ...item,
-              status: 'completed',
+              status,
               cancelling: undefined,
               onCancel: undefined,
-              ...(detail !== undefined ? { detail } : {}),
-              ...(item.total !== undefined ? { processed: item.total } : {}),
+              ...(status === 'failed' ? { error: detail } : detail !== undefined ? { detail } : {}),
+              ...(status === 'completed' && item.total !== undefined
+                ? { processed: item.total }
+                : {}),
               finishedAt,
             }
           : item,
       ),
     );
-    if (settleMs > 0) {
+    if (status !== 'failed' && settleMs > 0) {
       timers.set(
         id,
         setTimeout(() => dismiss(id), settleMs),
@@ -206,24 +213,10 @@ export function createTaskCenter(options?: { settleMs?: number }): TaskCenter {
     }
   }
 
-  function fail(id: string, error: string) {
-    clearTimer(id);
-    const finishedAt = Date.now();
-    setList((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              status: 'failed',
-              cancelling: undefined,
-              onCancel: undefined,
-              error,
-              finishedAt,
-            }
-          : item,
-      ),
-    );
-  }
+  const complete = (id: string, detail?: string) => finish(id, 'completed', detail);
+  const cancelled = (id: string, detail?: string) => finish(id, 'cancelled', detail);
+  const skipped = (id: string, detail?: string) => finish(id, 'skipped', detail);
+  const fail = (id: string, error: string) => finish(id, 'failed', error);
 
   function clearFinished() {
     for (const item of list()) {
@@ -277,6 +270,8 @@ export function createTaskCenter(options?: { settleMs?: number }): TaskCenter {
     start,
     progress,
     complete,
+    cancelled,
+    skipped,
     fail,
     dismiss,
     clearFinished,

@@ -5,9 +5,9 @@
 //! refused rather than written to best-effort.
 use crate::{
     availability::{classify, Availability, AvailabilityCell},
-    remote, validate_key, validate_xmp_key, Credentials, StorageConfig,
+    remote, transport, validate_key, validate_xmp_key, Credentials, StorageConfig,
 };
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use reqwest::{
     blocking::{Body, Client, RequestBuilder},
     Method, StatusCode,
@@ -76,6 +76,23 @@ impl WriteCapability {
             Self::Unsupported => "unsupported",
         }
     }
+    /// A verified root does not establish permissions or non-replacement
+    /// semantics on child shares. Readers and writers consult the same key.
+    pub(crate) fn at(
+        root: &AtomicU8,
+        checked: &Mutex<HashMap<String, Self>>,
+        prefix: &str,
+    ) -> Self {
+        if Self::load(root) == Self::Unsupported {
+            return Self::Unsupported;
+        }
+        checked
+            .lock()
+            .ok()
+            .and_then(|map| map.get(prefix.trim_matches('/')).copied())
+            .unwrap_or(Self::Unverified)
+    }
+
     pub(crate) fn load(cell: &AtomicU8) -> Self {
         match cell.load(Ordering::Relaxed) {
             1 => Self::Verified,
@@ -102,7 +119,7 @@ pub struct WriteCheck {
 pub struct RemoteWriter {
     config: StorageConfig,
     credentials: Credentials,
-    client: Client,
+    client: Mutex<Option<Client>>,
     availability: Arc<AvailabilityCell>,
     capability: Arc<AtomicU8>,
     prefix_capabilities: Arc<Mutex<HashMap<String, WriteCapability>>>,
@@ -121,7 +138,7 @@ impl RemoteWriter {
     pub(crate) fn new(
         config: StorageConfig,
         credentials: Credentials,
-        client: Client,
+        client: Option<Client>,
         availability: Arc<AvailabilityCell>,
         capability: Arc<AtomicU8>,
         prefix_capabilities: Arc<Mutex<HashMap<String, WriteCapability>>>,
@@ -129,13 +146,17 @@ impl RemoteWriter {
         Self {
             config,
             credentials,
-            client,
+            client: Mutex::new(client),
             availability,
             capability,
             prefix_capabilities,
             collections: Mutex::new(HashSet::new()),
             collection_gate: Mutex::new(()),
         }
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.config.revision
     }
 
     pub fn location_id(&self) -> &str {
@@ -151,23 +172,7 @@ impl RemoteWriter {
     }
 
     pub fn capability_at(&self, prefix: &str) -> WriteCapability {
-        let trimmed = prefix.trim_matches('/');
-        if WriteCapability::load(&self.capability) == WriteCapability::Unsupported {
-            return WriteCapability::Unsupported;
-        }
-        if let Ok(map) = self.prefix_capabilities.lock() {
-            if let Some(capability) = map.get(trimmed).copied() {
-                return capability;
-            }
-            if !trimmed.is_empty() && map.get("") == Some(&WriteCapability::Verified) {
-                return WriteCapability::Verified;
-            }
-        }
-        if trimmed.is_empty() {
-            WriteCapability::load(&self.capability)
-        } else {
-            WriteCapability::Unverified
-        }
+        WriteCapability::at(&self.capability, &self.prefix_capabilities, prefix)
     }
 
     /// Conflicts and verification failures are about content, not connectivity.
@@ -197,9 +202,22 @@ impl RemoteWriter {
         result
     }
 
+    /// Resolve the host only after the command has released the shared
+    /// registry lock. One batch reuses the first validated address set.
+    fn http_client(&self) -> Result<Client> {
+        let mut slot = self
+            .client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Storage snapshot connection is unavailable"))?;
+        if slot.is_none() {
+            *slot = Some(transport::client(&self.config)?);
+        }
+        Ok(slot.as_ref().expect("client initialized above").clone())
+    }
+
     fn dav(&self, method: Method, key: &str) -> Result<RequestBuilder> {
         Ok(remote::dav_request(
-            &self.client,
+            &self.http_client()?,
             &self.credentials,
             method,
             remote::url_for(&self.config, key)?,
@@ -208,7 +226,7 @@ impl RemoteWriter {
 
     fn s3(&self, method: Method, key: &str, payload: &str) -> Result<RequestBuilder> {
         remote::s3_signed(
-            &self.client,
+            &self.http_client()?,
             &self.credentials,
             &self.config,
             method,
@@ -219,6 +237,31 @@ impl RemoteWriter {
     }
 
     pub fn exists(&self, key: &str) -> Result<bool> {
+        Ok(self.head_object(key)?.is_some())
+    }
+
+    /// Revalidate the live location of a catalog digest at execution time.
+    /// A HEAD proves existence and size, not the content of an external
+    /// same-size replacement. Never fetch an entire original just to dedup.
+    pub fn check_catalog_size(&self, key: &str, size: u64) -> Result<()> {
+        let response = self.head_object(key)?.context(
+            "E_CONFLICT: Indexed remote file is missing; rescan the destination and review the import",
+        )?;
+        let length = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        ensure!(
+            response.status() == StatusCode::OK
+                && !response.headers().contains_key(reqwest::header::CONTENT_RANGE)
+                && length == Some(size),
+            "E_CONFLICT: Cannot verify the indexed remote file size; rescan the destination and review the import"
+        );
+        Ok(())
+    }
+
+    fn head_object(&self, key: &str) -> Result<Option<reqwest::blocking::Response>> {
         validate_key(key, false)?;
         self.track((|| {
             let request = if self.config.kind == "s3" {
@@ -228,8 +271,8 @@ impl RemoteWriter {
             };
             let response = request.send()?;
             match response.status() {
-                status if status.is_success() => Ok(true),
-                StatusCode::NOT_FOUND => Ok(false),
+                status if status.is_success() => Ok(Some(response)),
+                StatusCode::NOT_FOUND => Ok(None),
                 status => bail!("Storage request failed with HTTP {}", status.as_u16()),
             }
         })())
@@ -310,7 +353,10 @@ impl RemoteWriter {
         let Ok(propfind) = Method::from_bytes(b"PROPFIND") else {
             return false;
         };
-        remote::dav_request(&self.client, &self.credentials, propfind, url)
+        let Ok(client) = self.http_client() else {
+            return false;
+        };
+        remote::dav_request(&client, &self.credentials, propfind, url)
             .header("Depth", "0")
             .send()
             .is_ok_and(|response| response.status().is_success())
@@ -374,7 +420,7 @@ impl RemoteWriter {
         validate_xmp_key(key)?;
         self.track(
             remote::read_sidecar_bytes(
-                &self.client,
+                &self.http_client()?,
                 &self.config,
                 &self.credentials,
                 key,
@@ -715,11 +761,6 @@ impl RemoteWriter {
         }
         if trimmed.is_empty() || capability == WriteCapability::Unsupported {
             self.capability.store(capability as u8, Ordering::Relaxed);
-        } else if capability == WriteCapability::Verified
-            && WriteCapability::load(&self.capability) == WriteCapability::Unverified
-        {
-            self.capability
-                .store(WriteCapability::Verified as u8, Ordering::Relaxed);
         }
         WriteCheck {
             id: self.config.id.clone(),

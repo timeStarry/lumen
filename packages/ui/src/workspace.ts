@@ -10,8 +10,9 @@ import type {
   OrganizeRules,
   StorageConfig,
   StorageCheck,
+  Volume,
 } from './model';
-export type WorkspaceSection = 'libraries' | 'sources' | 'cards' | 'settings';
+export type WorkspaceSection = 'libraries' | 'sources' | 'cards' | 'workflow' | 'settings';
 export function localLibraries(libraries: Library[]): Library[] {
   return libraries.filter(
     (library) => !library.hidden && (!library.source_kind || library.source_kind === 'local'),
@@ -63,10 +64,17 @@ export function parentPrefix(prefix: string): string {
   parts.pop();
   return parts.length ? `${parts.join('/')}/` : '';
 }
+// Reuse the locale rules across import histories and workflow sources.
+let displayTimestamp: Intl.DateTimeFormat | undefined;
 export function displayDate(value?: string): string {
   if (!value) return '—';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
+  if (Number.isNaN(date.getTime())) return value;
+  displayTimestamp ??= new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false,
+  });
+  return displayTimestamp.format(date);
 }
 export function viewerIds(selected: string, ids: string[]): string[] {
   return [...new Set([...(ids.includes(selected) ? ids : [selected, ...ids])])].filter(Boolean);
@@ -127,6 +135,11 @@ export function matchesKeyword(keywords: string[] | undefined, filter?: string):
   return keywords.some((item) => item === kw || item.startsWith(`${kw} > `));
 }
 
+function reviewState(item: Asset) {
+  if (item.flag === 'pick' || item.flag === 'reject') return item.flag;
+  return item.rating > 0 ? 'rated' : 'unmarked';
+}
+
 export function browserAssetList(
   items: Asset[],
   options: AssetListOptions,
@@ -184,12 +197,16 @@ export function browserAssetList(
   }
   const seen = new Set<string>();
   const listed: Asset[] = [];
+  let files = 0;
   for (const item of eligible) {
     if (seen.has(item.id)) continue;
     const pair = byId.get(item.id);
     if (pair) {
       pair.forEach((variant) => seen.add(variant.id));
-      const representative = [...pair].reverse().find(matches)!;
+      const candidates = pair.filter(matches);
+      const representative = candidates.find(member => member.has_edits && member.kind === 'raw') ?? candidates.at(-1)!;
+      if (options.review_state && reviewState(representative) !== options.review_state) continue;
+      files += candidates.length;
       listed.push({
         ...representative,
         variants: pair.map(({ id, filename, extension, kind }) => ({
@@ -199,7 +216,10 @@ export function browserAssetList(
           kind,
         })),
       });
-    } else listed.push({ ...item, variants: undefined });
+    } else if (!options.review_state || reviewState(item) === options.review_state) {
+      files++;
+      listed.push({ ...item, variants: undefined });
+    }
   }
   const field = options.sort_by || 'captured_at';
   const direction = options.sort_direction === 'asc' ? 1 : -1;
@@ -218,7 +238,7 @@ export function browserAssetList(
   return {
     items: listed.slice(offset, offset + (options.limit || 500)),
     total: listed.length,
-    file_total: eligible.length,
+    file_total: files,
   };
 }
 
@@ -232,7 +252,7 @@ export interface AvailabilityPresentation {
 }
 /** One source of truth for location state across cards, grid and dialogs. */
 export function availabilityPresentation(
-  library: Pick<Library, 'availability' | 'connected' | 'source_kind' | 'source_name' | 'name'>,
+  library: Pick<Library, 'availability' | 'connected' | 'source_kind' | 'source_name' | 'name' | 'network_path'>,
 ): AvailabilityPresentation {
   const state: Availability = library.availability || (library.connected ? 'online' : 'unchecked');
   const where = library.source_name || library.name;
@@ -241,6 +261,9 @@ export function availabilityPresentation(
     case 'online':
       return { usable: true, label: '在线', detail: '' };
     case 'unchecked':
+      if (library.network_path) return {
+        usable: true, label: '未检测', detail: '打开照片或扫描时才会访问网络文件夹。',
+      };
       return {
         usable: true,
         label: '未连接',
@@ -328,7 +351,7 @@ export function companionGroupKey(sourcePath: string): string {
   const name = slash >= 0 ? normalized.slice(slash + 1) : normalized;
   const dot = name.lastIndexOf('.');
   const stem = dot > 0 ? name.slice(0, dot) : name;
-  return `${parent}/${stem}`.toLowerCase();
+  return `${parent}/${stem}`;
 }
 /** A representative destination path, matching neb-ingest's target layout. */
 export function organizeExample(rules: OrganizeRules, day = '2026-10-22'): string {
@@ -383,4 +406,45 @@ export function pickInitialLibrary<T extends { id: string }>(
   last: string | null,
 ): T | undefined {
   return libraries.find((library) => library.id === last) ?? libraries[0];
+}
+
+function normalizeComparePath(value: string): string {
+  const stripped = value.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\/?$/.test(stripped)) {
+    return `${stripped[0].toLowerCase()}:/`;
+  }
+  const withoutTrailing = stripped.length > 1 ? stripped.replace(/\/+$/, '') : stripped;
+  return /^[a-zA-Z]:\//.test(withoutTrailing) ? withoutTrailing.toLowerCase() : withoutTrailing;
+}
+
+/** Match an OS-supplied drive/mount path (e.g. Windows AutoPlay `F:\` or `f:`) against enumerated volumes. */
+export function matchVolumeForPath(
+  volumes: readonly Volume[],
+  incomingPath: string,
+): Volume | undefined {
+  const target = normalizeComparePath(incomingPath);
+  if (!target) return undefined;
+  return volumes.find((volume) => normalizeComparePath(volume.path) === target);
+}
+
+/** Prefer an actual nested mount. Never infer a drive from a partial path prefix. */
+export function volumeForPath(volumes: readonly Volume[], path: string): Volume | undefined {
+  const source = normalizeComparePath(path);
+  if (!source || source.split('/').some((piece) => piece === '..')) return undefined;
+  let best: Volume | undefined;
+  let longest = 0;
+  for (const volume of volumes) {
+    const root = normalizeComparePath(volume.path);
+    if (!root || root.length <= longest) continue;
+    if (root === source || source.startsWith(root.endsWith('/') ? root : root + '/')) {
+      best = volume;
+      longest = root.length;
+    }
+  }
+  return best;
+}
+
+export function removableSourceForPath(volumes: readonly Volume[], path: string): string | undefined {
+  const best = volumeForPath(volumes, path);
+  return best?.removable ? best.path : undefined;
 }

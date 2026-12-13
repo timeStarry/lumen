@@ -339,10 +339,10 @@ class CollectValidationTest(unittest.TestCase):
 
         (self.dir / "cargo.log").write_text(cargo, encoding="utf-8")
         (self.dir / "vitest.json").write_text(
-            json.dumps({"numPassedTests": 232, "numFailedTests": vitest_failed}), encoding="utf-8"
+            json.dumps({"numPassedTests": 395, "numFailedTests": vitest_failed}), encoding="utf-8"
         )
         (self.dir / "pw.json").write_text(
-            json.dumps({"stats": {"expected": 179, "unexpected": 0, "flaky": 0}}), encoding="utf-8"
+            json.dumps({"stats": {"expected": 343, "unexpected": 0, "flaky": 0}}), encoding="utf-8"
         )
         return argparse.Namespace(
             version="0.2.0", commit="a" * 40, cargo_log=str(self.dir / "cargo.log"),
@@ -357,15 +357,24 @@ class CollectValidationTest(unittest.TestCase):
             self.args("test credentials::native_test::windows_native_vault_roundtrip_cleans_up_its_entry ... ignored, native only\n"
                       "test watch::live::platform_events_for_a_new_photo_match_the_canonical_root ... ignored\n"
                       "test list_pages_on_a_hundred_thousand_photos ... ignored\n"
-                      "test result: ok. 385 passed; 0 failed; 3 ignored; 0 measured\n")
+                      "test watch::live_import::indexed_import_does_not_rescan_but_later_external_files_do ... ignored, Windows file notifications\n"
+                      "test camera_card_without_sidecars_and_an_existing_archive ... ignored, local planning benchmark\n"
+                      "test paired_card_with_equal_size_files_and_an_existing_archive ... ignored, local planning benchmark\n"
+                      "test already_imported_card_with_distinct_file_sizes ... ignored, local comparison benchmark\n"
+                      "test result: ok. 734 passed; 0 failed; 7 ignored; 0 measured\n")
         )
         path = self.dir / "validation.json"
         path.write_text(json.dumps(validation), encoding="utf-8")
         package = load_script("package-release.py")
         selected, _ = package.read_validation(path, "0.2.0", "a" * 40)
-        self.assertEqual(selected["checks"]["rust_passed"], 385)
-        self.assertEqual(len(selected["checks"]["rust_ignored_tests"]), 3)
+        self.assertEqual(selected["checks"]["rust_passed"], 734)
+        self.assertEqual(len(selected["checks"]["rust_ignored_tests"]), 7)
         self.assertTrue(selected["unsigned"])
+        for key, minimum in package.MINIMUM_COUNTS.items():
+            with self.subTest(key=key), self.assertRaises(ReleaseError):
+                reduced = {**validation, "checks": {**validation["checks"], key: minimum - 1}}
+                path.write_text(json.dumps(reduced), encoding="utf-8")
+                package.read_validation(path, "0.2.0", "a" * 40)
         validation["checks"]["rust_ignored_tests"].append("unexpected")
         path.write_text(json.dumps(validation), encoding="utf-8")
         with self.assertRaises(ReleaseError):
