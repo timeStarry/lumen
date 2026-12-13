@@ -193,18 +193,32 @@ test('history opens an exact batch and continues only with its unflagged zero-st
   expect(calls.filter((c) => c.command === 'collection.create')).toHaveLength(0);
 });
 
-test('the header and Ctrl+2 start the whole batch from overview, without applying a suggested filter', async ({
-  page,
-}) => {
+test('whole-batch culling ignores Ctrl+2 only while opening', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('nebulume.viewer.separate-window', '1'));
-  const calls = await fixture(page, respond);
+  let finish!: () => void;
+  const firstWindow = new Promise<void>((resolve) => (finish = resolve));
+  const calls = await fixture(page, async (call) => {
+    if (call.command === '$native/open_viewer') await firstWindow;
+    return respond(call);
+  });
   await viewHistory(page);
   const opened = () => calls.filter((c) => c.command === '$native/open_viewer');
-  await page.getByRole('tab', { name: '选片', exact: true }).click();
-  await expect.poll(() => opened().length).toBe(1);
-  await expect(page.getByRole('region', { name: '图片库概览' })).toBeVisible();
+  const opening = page.getByText('正在打开查看窗口…', { exact: true });
+  try {
+    await page.getByRole('tab', { name: '选片', exact: true }).click();
+    await expect.poll(() => opened().length).toBe(1);
+    await expect(page.getByRole('region', { name: '图片库概览' })).toBeVisible();
+    await expect(opening).toBeVisible();
+    await page.keyboard.press('Control+2');
+  } finally {
+    finish();
+  }
+  await expect(opening).toBeHidden();
+  expect(opened()).toHaveLength(1);
   await page.keyboard.press('Control+2');
   await expect.poll(() => opened().length).toBe(2);
+  await expect(opening).toBeHidden();
+  expect(opened()).toHaveLength(2);
   for (const call of opened()) {
     expect(call.params).toMatchObject({
       mode: 'cull',
