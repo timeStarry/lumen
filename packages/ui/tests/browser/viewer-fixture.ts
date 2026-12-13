@@ -1,6 +1,9 @@
 import type { Page } from '@playwright/test';
 import type { Asset, Library } from '../../src/model';
+import { browserCullMarks } from '../../src/library/cull-snapshot';
+import { applyBrowserMarks } from '../../src/library/marks';
 import { servePreviewImages } from './fixtures';
+import { pregenerateResult } from './pregenerate-fixture';
 
 type Call = { command: string; params: Record<string, unknown> };
 export const library: Library = {
@@ -32,13 +35,15 @@ export async function fixture(
   page: Page,
   options: {
     failFlag?: boolean;
+    sharedAssets?: Map<string, Asset>;
+    beforeMark?: (params: Record<string, unknown>) => Promise<void>;
     fromFile?: boolean;
     metadata?: Record<string, string>;
     failHistogram?: boolean;
   } = {},
 ) {
   const calls: Call[] = [];
-  const assets = new Map(
+  const assets = options.sharedAssets ?? new Map(
     [1, 2, 3].map((index) => [
       `photo-${index}`,
       { ...photo(index), metadata: index === 1 ? (options.metadata ?? {}) : {} },
@@ -124,6 +129,9 @@ export async function fixture(
           result = { ids: items.map((item) => item.id), total: items.length };
           break;
         }
+        case 'asset.cull_marks':
+          result = browserCullMarks(assets, call.params);
+          break;
         case 'asset.facets':
           result = { cameras: [], lenses: [], captured: { first: null, last: null } };
           break;
@@ -131,6 +139,8 @@ export async function fixture(
           result = { total: assets.size, folders: [] };
           break;
         case '$native/pregenerate_previews':
+          result = pregenerateResult(call.params);
+          break;
         case '$native/watch_libraries':
         case '$native/take_pending_import':
           result = null;
@@ -138,22 +148,10 @@ export async function fixture(
         case 'asset.get':
           result = { ...target };
           break;
-        case 'asset.rate':
-          target!.rating = Number(call.params.rating);
-          result = { ...target };
-          break;
-        case 'asset.flag':
-          if (options.failFlag) throw new Error('catalog is read-only');
-          target!.flag = call.params.flag as Asset['flag'];
-          result = { ...target };
-          break;
         case 'asset.mark_batch':
-          for (const id of call.params.ids as string[]) {
-            const item = assets.get(id)!;
-            if (call.params.rating !== undefined) item.rating = Number(call.params.rating);
-            if (call.params.flag !== undefined) item.flag = call.params.flag as Asset['flag'];
-          }
-          result = { updated: (call.params.ids as string[]).length };
+          await options.beforeMark?.(call.params);
+          if (options.failFlag && call.params.flag) throw new Error('catalog is read-only');
+          result = applyBrowserMarks((call.params.ids as string[]).map((id) => assets.get(id)!), call.params);
           break;
         case 'asset.focus':
           result = {
@@ -181,9 +179,13 @@ export async function fixture(
           break;
         case 'asset.trash': {
           const ids = call.params.ids as string[];
-          for (const id of ids) trashed.set(id, assets.get(id)!);
-          for (const id of ids) assets.delete(id);
-          result = { trashed: ids, failed: [] };
+          const failed = ids
+            .filter((id) => call.params.expected_flag === 'reject' && assets.get(id)?.flag !== 'reject')
+            .map((id) => ({ id, message: 'E_CONFLICT: 淘汰标记已更改，已保留该文件。' }));
+          const moved = ids.filter((id) => !failed.some((item) => item.id === id));
+          for (const id of moved) trashed.set(id, assets.get(id)!);
+          for (const id of moved) assets.delete(id);
+          result = { trashed: moved, failed };
           break;
         }
         case 'asset.restore': {
@@ -213,6 +215,7 @@ export async function fixture(
           result = call.command.endsWith('is_fullscreen') ? false : null;
           break;
         case '$native/plugin:window|close':
+        case '$native/plugin:window|destroy':
           result = null;
           break;
         default:
@@ -225,18 +228,35 @@ export async function fixture(
   });
   await servePreviewImages(page);
   await page.addInitScript(() => {
+    const callbacks = new Map<number, (event: unknown) => Promise<void>>();
+    const listeners = new Map<string, number>();
+    let next = 0;
     Object.assign(window, {
       isTauri: true,
+      __requestViewerClose: () => {
+        const event = 'tauri://close-requested';
+        const handler = callbacks.get(listeners.get(event)!);
+        if (!handler) throw new Error('No close handler registered');
+        return handler({ event, id: 1, payload: null });
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string) => listeners.delete(event),
+      },
       __TAURI_INTERNALS__: {
         convertFileSrc: (path: string, scheme: string) =>
           'http://' + scheme + '.localhost/' + encodeURIComponent(path),
-        transformCallback: () => 1,
-        unregisterCallback: () => {},
+        transformCallback: (callback: (event: unknown) => Promise<void>) => {
+          callbacks.set(++next, callback);
+          return next;
+        },
+        unregisterCallback: (id: number) => callbacks.delete(id),
         metadata: {
           currentWindow: { label: 'viewer-test' },
           currentWebview: { label: 'viewer-test' },
         },
         invoke: async (command: string, params: Record<string, unknown>) => {
+          if (command === 'plugin:event|listen')
+            listeners.set(String(params.event), Number(params.handler));
           if (command.startsWith('plugin:event|')) return 1;
           const response = await fetch('/__culling_rpc', {
             method: 'POST',

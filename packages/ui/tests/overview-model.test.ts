@@ -180,17 +180,20 @@ describe('overview-model formatting & funnel helpers', () => {
     expect(pickRatePercent(stats)).toBe(17);
     const segments = cullFunnelSegments(stats);
     expect(segments.map((s) => [s.label, s.count, s.shareLabel])).toEqual([
-      ['留用', 2, '17%'],
-      ['已评星', 1, '8%'],
-      ['未处理', 8, '67%'],
-      ['淘汰', 1, '8%'],
+      ['留用', 2, '16.7%'],
+      ['已评星，未打旗', 1, '8.3%'],
+      ['未标记', 8, '66.7%'],
+      ['淘汰', 1, '8.3%'],
     ]);
     expect(segments[2].pick).toEqual({
-      label: '未处理',
-      options: { flag: 'none', rating_max: 0 },
+      label: '未标记',
+      options: { review_state: 'unmarked' },
     });
-    expect(formatSharePercent(1, 500)).toBe('<1%');
-    expect(formatSharePercent(499, 500)).toBe('99%');
+    expect(formatSharePercent(1, 8)).toBe('12.5%');
+    expect(formatSharePercent(1, 500)).toBe('0.2%');
+    expect(formatSharePercent(499, 500)).toBe('99.8%');
+    expect(formatSharePercent(1, 10000)).toBe('<0.1%');
+    expect(formatSharePercent(9999, 10000)).toBe('>99.9%');
     expect(formatSharePercent(500, 500)).toBe('100%');
 
     const focalItems = statsBinItems(stats.focal, 'focal');
@@ -243,11 +246,21 @@ describe('overview-model formatting & funnel helpers', () => {
     expect(summarizeLibraries(libs)).toEqual({
       total: 3,
       online: 2,
+      unchecked: 0,
       offline: 1,
       removable: 1,
       remote: 1,
       totalPhotos: 5400,
     });
+  });
+
+  it('keeps a browsable but unprobed share out of the online count', () => {
+    const share: Library = {
+      id: 'share', name: 'NAS', root: 'Z:/photos', created_at: '2026-01-03',
+      source_kind: 'local', network_path: true, availability: 'unchecked',
+    };
+    expect(summarizeLibraries([share])).toMatchObject({ online: 0, unchecked: 1, offline: 0, remote: 1 });
+    expect(librarySourceBadge(share).label).toBe('网络文件夹');
   });
 
   it('maps single-field overview picks to first-class filters and resolves compound pick conflicts', () => {

@@ -1,5 +1,5 @@
 //! Classifies paths dropped on the main window. Nothing is read beyond file
-//! metadata: folders become library candidates, image files are opened.
+//! metadata. The active workspace decides how to handle a folder.
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -36,8 +36,11 @@ fn is_image(path: &Path) -> bool {
 }
 
 #[tauri::command]
-pub fn classify_dropped(paths: Vec<PathBuf>) -> DroppedPaths {
-    classify(&paths)
+pub async fn classify_dropped(paths: Vec<PathBuf>) -> Result<DroppedPaths, String> {
+    // Stat calls on removable media and shares must not block the window thread.
+    tauri::async_runtime::spawn_blocking(move || classify(&paths))
+        .await
+        .map_err(|_| "无法读取拖入的文件，请重新选择来源。".to_owned())
 }
 
 #[cfg(test)]

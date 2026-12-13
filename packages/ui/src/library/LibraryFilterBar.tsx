@@ -1,3 +1,5 @@
+import { batchLabel } from './batch-navigation';
+import { FLAG_OPTIONS } from './photo-scope';
 import { Show } from 'solid-js';
 import type {
   AssetFacets,
@@ -60,13 +62,7 @@ export default function LibraryFilterBar(props: {
         aria-label="旗标筛选"
         value={props.flag}
         onChange={(value) => props.onFlag(value as FlagFilter)}
-        options={[
-          { value: 'any', label: '所有旗标' },
-          { value: 'pick', label: '留用' },
-          { value: 'none', label: '未标记' },
-          { value: 'reject', label: '淘汰' },
-          { value: 'not_reject', label: '隐藏淘汰' },
-        ]}
+        options={FLAG_OPTIONS}
       />
       <Select
         size="sm"
@@ -133,6 +129,9 @@ export default function LibraryFilterBar(props: {
           onChange={props.onKeyword}
           options={[
             { value: '', label: '所有关键词' },
+            ...(props.keyword && !props.keywords.some((item) => item.path === props.keyword)
+              ? [{ value: props.keyword, label: `${props.keyword}（当前筛选）` }]
+              : []),
             ...props.keywords.map((item) => ({
               value: item.path,
               label: `${item.path}（${item.count}）`,
@@ -144,6 +143,7 @@ export default function LibraryFilterBar(props: {
         <TextInput
           size="sm"
           type="date"
+          dateHint="起始日期"
           value={props.capturedFrom}
           min={props.facets?.captured.first ?? undefined}
           max={props.capturedTo || props.facets?.captured.last || undefined}
@@ -154,6 +154,7 @@ export default function LibraryFilterBar(props: {
         <TextInput
           size="sm"
           type="date"
+          dateHint="结束日期"
           value={props.capturedTo}
           min={props.capturedFrom || props.facets?.captured.first || undefined}
           max={props.facets?.captured.last ?? undefined}
@@ -171,7 +172,7 @@ export default function LibraryFilterBar(props: {
             { value: '', label: '所有导入' },
             ...props.batches.map((batch) => ({
               value: batch.id,
-              label: `${batch.started_at.slice(0, 16).replace('T', ' ')} · ${batch.asset_count} 张`,
+              label: `${batchLabel(batch)} · ${batch.asset_count.toLocaleString()} 个文件`,
             })),
           ]}
         />

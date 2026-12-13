@@ -1,7 +1,12 @@
 //! Re-indexes local libraries when files change in their folders. Events are
 //! debounced per library; the scan is the same incremental `library.scan` the
 //! user can run, so moves and renames keep their marks.
+mod imports;
+#[cfg(all(test, windows))]
+mod live_import;
 use crate::viewer;
+pub use imports::ImportWatch;
+use imports::{Change, Changes, Notice};
 use neb_service::{CommandError, Service};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -18,7 +23,25 @@ const SETTLE: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub struct LibraryWatch {
     // Dropping the watcher closes the channel, which ends the worker.
-    current: Mutex<Option<RecommendedWatcher>>,
+    current: Mutex<Option<Subscription>>,
+}
+
+struct Subscription {
+    _watcher: RecommendedWatcher,
+    watched: Vec<String>,
+    sender: mpsc::Sender<Notice>,
+}
+
+impl LibraryWatch {
+    pub fn begin_import(&self, params: &Value) -> Option<ImportWatch> {
+        let id = params["library_id"].as_str()?;
+        let current = self.current.try_lock().ok()?;
+        let subscription = current.as_ref()?;
+        if !subscription.watched.iter().any(|watched| watched == id) {
+            return None;
+        }
+        ImportWatch::begin(subscription.sender.clone(), id)
+    }
 }
 
 /// A change worth a scan: a supported image appeared, changed or went away, or a
@@ -49,7 +72,26 @@ fn relevant(kind: &EventKind, path: &Path, root: &Path) -> bool {
     }
 }
 
-/// Watches every online local library, replacing any previous watch. Returns the
+fn watch_root(
+    library: &Value,
+    resolve: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<(String, PathBuf)> {
+    let root = library["root"].as_str()?;
+    if library["source_kind"] != "local"
+        || library["availability"] != "online"
+        || library["network_path"] == true
+        || neb_core::is_network_path(root)
+    {
+        return None;
+    }
+    let resolved = resolve(root)?;
+    if neb_core::is_network_path(resolved.to_str()?) {
+        return None;
+    }
+    Some((library["id"].as_str()?.to_owned(), resolved))
+}
+
+/// Watches online local disks only, replacing any previous watch. Returns the
 /// ids being watched. `enabled: false` stops watching.
 #[tauri::command]
 pub fn watch_libraries(
@@ -71,18 +113,13 @@ pub fn watch_libraries(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|library| library["source_kind"] == "local" && library["availability"] == "online")
-        .filter_map(|library| {
-            Some((
-                library["id"].as_str()?.to_owned(),
-                dunce::canonicalize(library["root"].as_str()?).ok()?,
-            ))
-        })
+        .filter_map(|library| watch_root(library, |root| dunce::canonicalize(root).ok()))
         .collect();
     if roots.is_empty() {
         return Ok(Vec::new());
     }
-    let (sender, receiver) = mpsc::channel::<String>();
+    let (sender, receiver) = mpsc::channel::<Notice>();
+    let events = sender.clone();
     let matching = roots.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let Ok(event) = result else { return };
@@ -93,7 +130,7 @@ pub fn watch_libraries(
                 .filter(|(_, root)| relevant(&event.kind, path, root))
                 .max_by_key(|(_, root)| root.as_os_str().len())
             {
-                let _ = sender.send(id.clone());
+                let _ = events.send((id.clone(), Change::classify(&event.kind, path)));
             }
         }
     })
@@ -110,29 +147,37 @@ pub fn watch_libraries(
         .name("library-watch".into())
         .spawn(move || settle_and_scan(&receiver, &service, &app))
         .map_err(|error| viewer::error("E_WORKER", error.to_string()))?;
-    *current = Some(watcher);
+    *current = Some(Subscription {
+        _watcher: watcher,
+        watched: watched.clone(),
+        sender,
+    });
     Ok(watched)
 }
 
-fn settle_and_scan(receiver: &mpsc::Receiver<String>, service: &Service, app: &AppHandle) {
-    let mut pending: HashMap<String, Instant> = HashMap::new();
+fn settle_and_scan(receiver: &mpsc::Receiver<Notice>, service: &Service, app: &AppHandle) {
+    let mut pending: HashMap<String, Changes> = HashMap::new();
     loop {
         let wait = pending
             .values()
-            .map(|last| (*last + SETTLE).saturating_duration_since(Instant::now()))
+            .filter_map(Changes::due)
+            .map(|due| due.saturating_duration_since(Instant::now()))
             .min()
             .unwrap_or(Duration::from_secs(3600));
         match receiver.recv_timeout(wait) {
-            Ok(id) => {
-                pending.insert(id, Instant::now());
+            Ok((id, change)) => {
+                if !pending.entry(id.clone()).or_default().observe(change) {
+                    pending.remove(&id);
+                }
                 continue;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        let now = Instant::now();
         let due: Vec<String> = pending
             .iter()
-            .filter(|(_, last)| last.elapsed() >= SETTLE)
+            .filter(|(_, changes)| changes.due().is_some_and(|due| due <= now))
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
@@ -152,6 +197,28 @@ fn changed(id: &str, report: &Value) -> Value {
 mod tests {
     use super::*;
     use notify::event::{CreateKind, ModifyKind, RemoveKind};
+
+    #[test]
+    fn automatic_watch_skips_shares_before_resolution_even_with_stale_online_status() {
+        let mut library = json!({"id":"photos", "source_kind":"local", "availability":"online"});
+        for root in [
+            r"\\server\photos",
+            r"\\?\UNC\server\photos",
+            "//server/photos",
+        ] {
+            library["root"] = json!(root);
+            assert!(watch_root(&library, |_| panic!("must not probe a share")).is_none());
+        }
+        library["root"] = json!("/photos");
+        library["network_path"] = json!(true);
+        assert!(watch_root(&library, |_| panic!("must not probe a mapped drive")).is_none());
+        library["network_path"] = json!(false);
+        assert!(watch_root(&library, |_| Some(PathBuf::from(r"\\server\alias"))).is_none());
+        assert_eq!(
+            watch_root(&library, |path| Some(PathBuf::from(path))),
+            Some(("photos".into(), PathBuf::from("/photos")))
+        );
+    }
 
     #[test]
     fn only_visible_images_and_folder_moves_trigger_a_scan() {

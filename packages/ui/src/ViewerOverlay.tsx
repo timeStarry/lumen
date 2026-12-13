@@ -33,7 +33,7 @@ import {
   type WidgetContext,
   type WidgetGroup,
 } from './viewer-widgets';
-import { imageRequestKey, type Asset, type Histogram } from './model';
+import { histogramParams, imageRequestKey, type Asset, type Histogram } from './model';
 import './ViewerOverlay.css';
 
 const GROUPS: WidgetGroup[] = ['文件', '曝光', '器材', '评价', '其他'];
@@ -50,6 +50,7 @@ export default function ViewerOverlay(props: {
   editing: boolean;
   suppressHistogram?: boolean;
   deferHistogram?: boolean;
+  previewKey?: string;
   onEditing: (value: boolean) => void;
 }) {
   const [layout, setLayout] = createSignal<OverlayLayout>(readOverlay(localStorage, WIDGET_IDS));
@@ -69,14 +70,14 @@ export default function ViewerOverlay(props: {
   const [histogram] = createResource(
     () =>
       props.visible && usesHistogram() && !props.deferHistogram && props.asset.kind !== 'video'
-        ? imageRequestKey(props.asset)
+        ? props.previewKey ?? imageRequestKey(props.asset)
         : undefined,
     (key) =>
-      execute<Histogram>('asset.histogram', { id: JSON.parse(key).id }).catch(() => undefined),
+      execute<Histogram>('asset.histogram', histogramParams(key)).catch(() => undefined),
   );
   const context = (): WidgetContext => ({
     ...props.context,
-    histogram: props.asset.kind === 'video' ? undefined : histogram(),
+    histogram: props.asset.kind === 'video' || props.deferHistogram || histogram.loading ? undefined : histogram(),
   });
   const content = (id: string): JSX.Element | null => {
     const widget = widgetById(id);

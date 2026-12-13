@@ -1,14 +1,14 @@
 //! Update eligibility and pre-install quiescing. Windows NSIS installers and
 //! installed macOS `.app` bundles can self-update; portable, read-only disk
 //! images, AppTranslocation, Linux, and debug builds report why not.
-use neb_service::{CommandError, QuiesceReport, Service};
+use neb_service::{CommandError, Service, UpdatePreparation};
 use serde::Serialize;
 use std::{
     path::{Component, Path},
     sync::Arc,
     time::Duration,
 };
-use tauri::State;
+use tauri::{Manager, State, WebviewWindow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -102,7 +102,10 @@ pub fn install_kind(executable: &Path, debug: bool, platform: Platform) -> Insta
     }
 }
 
-fn support(kind: InstallKind) -> UpdateSupport {
+fn support(kind: InstallKind, review: bool) -> UpdateSupport {
+    // An unrelated uninstall.exe beside an unpackaged review must not make
+    // that copy eligible for updates from the normal distribution channel.
+    let kind = if review { InstallKind::Portable } else { kind };
     UpdateSupport {
         supported: kind == InstallKind::Installer,
         kind,
@@ -119,18 +122,35 @@ pub fn update_support() -> UpdateSupport {
         Err(_) if platform == Platform::Other => InstallKind::UnsupportedPlatform,
         Err(_) => InstallKind::Portable,
     };
-    support(kind)
+    support(kind, crate::REVIEW_IDENTIFIER.is_some())
 }
 
 #[tauri::command]
 pub async fn prepare_for_update(
+    window: WebviewWindow,
     service: State<'_, Arc<Service>>,
     pregeneration: State<'_, crate::pregenerate::Pregeneration>,
-) -> Result<QuiesceReport, CommandError> {
+) -> Result<UpdatePreparation, CommandError> {
+    if window.label() != "main" || !update_support().supported {
+        return Err(crate::viewer::error(
+            "E_UNSUPPORTED",
+            "此窗口无法安装更新。",
+        ));
+    }
+    if window
+        .webview_windows()
+        .keys()
+        .any(|label| label.starts_with("viewer-"))
+    {
+        return Err(crate::viewer::error(
+            "E_IN_USE",
+            "请先在独立查看器中保存编辑并关闭窗口，再安装更新。",
+        ));
+    }
     // Background rendering must not hold an asset lock while the installer runs.
     pregeneration.cancel();
     let service = Arc::clone(service.inner());
-    tauri::async_runtime::spawn_blocking(move || service.quiesce(Duration::from_secs(5)))
+    tauri::async_runtime::spawn_blocking(move || service.prepare_update(Duration::from_secs(5)))
         .await
         .map_err(|_| CommandError {
             code: "E_WORKER",
@@ -138,9 +158,25 @@ pub async fn prepare_for_update(
         })?
 }
 
+#[tauri::command]
+pub fn resume_after_update(
+    window: WebviewWindow,
+    service: State<'_, Arc<Service>>,
+    ticket: String,
+) -> bool {
+    window.label() == "main" && service.resume_after_update(&ticket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_copy_never_uses_installer_updates() {
+        let status = support(InstallKind::Installer, true);
+        assert!(!status.supported);
+        assert_eq!(status.kind, InstallKind::Portable);
+    }
 
     #[test]
     fn install_kind_uses_uninstaller_beside_executable_on_windows() {
@@ -215,15 +251,15 @@ mod tests {
     #[test]
     fn support_serializes_snake_case_and_only_installer_is_supported() {
         assert_eq!(
-            serde_json::to_value(support(InstallKind::UnsupportedPlatform)).unwrap(),
+            serde_json::to_value(support(InstallKind::UnsupportedPlatform, false)).unwrap(),
             serde_json::json!({"supported": false, "kind": "unsupported_platform"})
         );
         assert_eq!(
-            serde_json::to_value(support(InstallKind::Installer)).unwrap(),
+            serde_json::to_value(support(InstallKind::Installer, false)).unwrap(),
             serde_json::json!({"supported": true, "kind": "installer"})
         );
         for kind in [InstallKind::Portable, InstallKind::Development] {
-            assert!(!support(kind).supported);
+            assert!(!support(kind, false).supported);
         }
     }
 }

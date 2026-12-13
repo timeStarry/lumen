@@ -1,6 +1,11 @@
 //! Bundled `lumen-cli` discovery, safe user-level PATH registration, self-probe,
 //! and embedded Agent `SKILL.md` export for desktop Lumen.
 
+mod binary;
+mod path;
+
+use binary::{clean_display_path, find_bundled_cli, query_cli_version, validate_probe};
+
 use neb_service::{CommandError, Service};
 use serde::Serialize;
 use std::fs;
@@ -21,8 +26,12 @@ pub struct CliStatus {
     pub binary_path: Option<String>,
     pub bin_dir: Option<String>,
     pub on_path: bool,
+    pub path_registered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_identifier: Option<&'static str>,
     pub version: Option<String>,
     pub command_name: &'static str,
+    pub command_prefix: Option<String>,
     pub data_dir: String,
     pub skill_markdown: String,
     pub agent_prompt: String,
@@ -37,263 +46,82 @@ pub struct CliProbeResult {
     pub summary: String,
 }
 
-fn cli_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "lumen-cli.exe"
+fn shell_literal(value: &str) -> String {
+    #[cfg(windows)]
+    let escaped = {
+        // PowerShell treats typographic single quotes as string delimiters too.
+        let mut escaped = String::with_capacity(value.len());
+        for character in value.chars() {
+            if matches!(character, '\'' | '\u{2018}'..='\u{201b}') {
+                escaped.push(character);
+            }
+            escaped.push(character);
+        }
+        escaped
+    };
+    #[cfg(not(windows))]
+    let escaped = value.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+fn command_prefix(binary: &str, data_dir: &str) -> String {
+    let prefix = if cfg!(windows) { "& " } else { "" };
+    format!(
+        "{prefix}{} --data-dir {}",
+        shell_literal(binary),
+        shell_literal(data_dir)
+    )
+}
+
+fn build_agent_prompt(command_prefix: Option<&str>) -> String {
+    let Some(cmd) = command_prefix else {
+        return "请先在 Lumen 设置中检查随附的 lumen-cli 程序。".to_owned();
+    };
+    let shell = if cfg!(windows) {
+        "PowerShell"
     } else {
-        "lumen-cli"
-    }
-}
-
-fn clean_display_path(path: &Path) -> String {
-    let raw = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    raw.to_string_lossy().into_owned()
-}
-
-fn find_bundled_cli() -> Option<(PathBuf, PathBuf)> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.to_path_buf();
-    let candidate = dir.join(cli_binary_name());
-    if candidate.is_file() {
-        return Some((candidate, dir));
-    }
-    None
-}
-
-fn build_agent_prompt(binary_path: Option<&str>, on_path: bool) -> String {
-    let cmd = if on_path {
-        "lumen-cli".to_owned()
-    } else if let Some(path) = binary_path {
-        format!("\"{path}\"")
-    } else {
-        "lumen-cli".to_owned()
+        "终端"
     };
     format!(
-        "请使用 Lumen 内置的无损修图 CLI（`{cmd}`）协助我管理、选片或无损调色。\n\
-         开始前请先运行 `{cmd} skill` 读取完整命令规范与低体积 AI 视觉代理（`ai-triage` / `ai-edit` / `ai-detail` / `contact-sheet`）用法；\n\
-         严格遵守原片只读原则，批量修改前先抽样 `--compare-before` 视觉自检，并通过 `edit.batch_apply` 或 `edit.batch_auto` 保留可原子回滚的 `batch_id`。"
+        "请使用 Lumen 随附的命令行工具处理当前图片库。每次调用都保留以下程序路径和数据目录。\n\
+         请先在 {shell} 中运行 `{cmd} skill` 阅读操作指南，然后用 `{cmd} info` 核对图片库位置。\n\
+         请保留原片，批量调色前先抽样预览，执行 edit.batch_apply 或 edit.batch_auto 后记录 batch_id 以便撤销。"
     )
 }
 
-pub(crate) fn normalize_path_segment(segment: &str, case_insensitive: bool) -> String {
-    let trimmed = segment.trim().trim_matches('"');
-    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    let stripped = without_verbatim.trim_end_matches(['\\', '/']);
-    if case_insensitive {
-        stripped.to_ascii_lowercase()
-    } else {
-        stripped.to_owned()
-    }
-}
-
-pub(crate) fn path_contains_dir(
-    path_env: &str,
-    dir: &str,
-    sep: char,
-    case_insensitive: bool,
-) -> bool {
-    let target = normalize_path_segment(dir, case_insensitive);
-    if target.is_empty() {
-        return false;
-    }
-    path_env
-        .split(sep)
-        .any(|seg| normalize_path_segment(seg, case_insensitive) == target)
-}
-
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn add_dir_to_path_str(
-    path_env: &str,
-    dir: &str,
-    sep: char,
-    case_insensitive: bool,
-) -> (String, bool) {
-    let clean_dir = dir.trim().trim_matches('"').trim_end_matches(['\\', '/']);
-    if clean_dir.is_empty() || path_contains_dir(path_env, clean_dir, sep, case_insensitive) {
-        return (path_env.to_owned(), false);
-    }
-    let mut parts: Vec<&str> = path_env
-        .split(sep)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    parts.push(clean_dir);
-    (parts.join(&sep.to_string()), true)
-}
-
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn remove_dir_from_path_str(
-    path_env: &str,
-    dir: &str,
-    sep: char,
-    case_insensitive: bool,
-) -> (String, bool) {
-    let target = normalize_path_segment(dir, case_insensitive);
-    if target.is_empty() {
-        return (path_env.to_owned(), false);
-    }
-    let mut kept = Vec::new();
-    let mut removed = false;
-    for seg in path_env.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
-        if normalize_path_segment(seg, case_insensitive) == target {
-            removed = true;
-        } else {
-            kept.push(seg);
+impl CliStatus {
+    fn for_catalog(data_dir: &Path, binary: Option<&Path>) -> Self {
+        let data_dir = clean_display_path(data_dir);
+        let binary_path = binary.map(clean_display_path);
+        let command_prefix = binary_path
+            .as_deref()
+            .map(|bin| command_prefix(bin, &data_dir));
+        let agent_prompt = build_agent_prompt(command_prefix.as_deref());
+        Self {
+            bundled: binary.is_some(),
+            binary_path,
+            bin_dir: binary.and_then(Path::parent).map(clean_display_path),
+            on_path: false,
+            path_registered: false,
+            review_identifier: crate::REVIEW_IDENTIFIER,
+            version: None,
+            command_name: "lumen-cli",
+            command_prefix,
+            data_dir,
+            skill_markdown: EMBEDDED_SKILL_MD.to_owned(),
+            agent_prompt,
         }
-    }
-    (kept.join(&sep.to_string()), removed)
-}
-
-#[cfg(target_os = "windows")]
-fn run_hidden_powershell(script: &str, extra_env: Option<(&str, &str)>) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        script,
-    ])
-    .creation_flags(CREATE_NO_WINDOW);
-    if let Some((k, v)) = extra_env {
-        cmd.env(k, v);
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("无法启动 PowerShell：{e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("PowerShell 退出码 {:?}", output.status.code())
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-#[cfg(target_os = "windows")]
-fn read_user_path() -> Result<String, String> {
-    // Read raw unexpanded HKCU\Environment\Path directly so `%USERPROFILE%` tokens
-    // are never flattened and we NEVER fall back to the merged Machine+User process PATH.
-    run_hidden_powershell(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-         $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$false); \
-         if ($null -eq $k) { '' } else { \
-           $v=$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
-           $k.Close(); \
-           if ($null -eq $v) { '' } else { [string]$v } \
-         }",
-        None,
-    )
-}
-
-#[cfg(target_os = "windows")]
-fn write_user_path(next: &str) -> Result<(), String> {
-    // Preserve REG_EXPAND_SZ when writing back (handling empty string cleanly since
-    // empty env vars evaluate to $null in Windows PowerShell 5.1) and best-effort
-    // broadcast WM_SETTINGCHANGE without failing a completed registry write.
-    run_hidden_powershell(
-        "$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); \
-         $v=if ($null -eq $env:LUMEN_NEXT_PATH) { '' } else { [string]$env:LUMEN_NEXT_PATH }; \
-         $kind=[Microsoft.Win32.RegistryValueKind]::ExpandString; \
-         $k.SetValue('Path',$v,$kind); \
-         $k.Close(); \
-         try { \
-           Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\",SetLastError=true,CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);'; \
-           $res=[UIntPtr]::Zero; \
-           [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,1000,[ref]$res) \
-         } catch {}",
-        Some(("LUMEN_NEXT_PATH", next)),
-    )?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn unix_symlink_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| {
-        PathBuf::from(h)
-            .join(".local")
-            .join("bin")
-            .join("lumen-cli")
-    })
-}
-
-fn check_on_path(bin_dir: &Path) -> bool {
-    let dir_str = clean_display_path(bin_dir);
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(user_path) = read_user_path() {
-            if path_contains_dir(&user_path, &dir_str, ';', true) {
-                return true;
-            }
-        }
-        let proc_path = std::env::var("PATH").unwrap_or_default();
-        path_contains_dir(&proc_path, &dir_str, ';', true)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let proc_path = std::env::var("PATH").unwrap_or_default();
-        if path_contains_dir(&proc_path, &dir_str, ':', false) {
-            return true;
-        }
-        if let Some(link) = unix_symlink_path() {
-            if link.exists() {
-                if let Some(parent) = link.parent().and_then(|p| p.to_str()) {
-                    return path_contains_dir(&proc_path, parent, ':', false);
-                }
-            }
-        }
-        false
-    }
-}
-
-fn query_cli_version(binary: &Path) -> Option<String> {
-    let mut cmd = Command::new(binary);
-    cmd.arg("--version");
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
     }
 }
 
 fn build_status(data_dir: &Path) -> CliStatus {
     let found = find_bundled_cli();
-    let (bundled, binary_path, bin_dir, on_path, version) = match found {
-        Some((bin, dir)) => {
-            let bin_str = clean_display_path(&bin);
-            let dir_str = clean_display_path(&dir);
-            let on_path = check_on_path(&dir);
-            let version = query_cli_version(&bin);
-            (true, Some(bin_str), Some(dir_str), on_path, version)
-        }
-        None => (false, None, None, false, None),
-    };
-    let agent_prompt = build_agent_prompt(binary_path.as_deref(), on_path);
-    CliStatus {
-        bundled,
-        binary_path,
-        bin_dir,
-        on_path,
-        version,
-        command_name: "lumen-cli",
-        data_dir: clean_display_path(data_dir),
-        skill_markdown: EMBEDDED_SKILL_MD.to_owned(),
-        agent_prompt,
+    let mut status = CliStatus::for_catalog(data_dir, found.as_ref().map(|(bin, _)| bin.as_path()));
+    if let Some((bin, dir)) = found {
+        (status.path_registered, status.on_path) = path::status(&bin, &dir);
+        status.version = query_cli_version(&bin);
     }
+    status
 }
 
 fn err(code: &'static str, message: impl Into<String>) -> CommandError {
@@ -311,125 +139,88 @@ pub async fn cli_status(service: State<'_, Arc<Service>>) -> Result<CliStatus, C
         .map_err(|_| err("E_WORKER", "CLI 状态检测意外中断"))
 }
 
-#[tauri::command]
-pub async fn cli_install_path(service: State<'_, Arc<Service>>) -> Result<CliStatus, CommandError> {
-    let data_dir = service.data_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || -> Result<CliStatus, CommandError> {
-        let Some((bin, dir)) = find_bundled_cli() else {
-            return Err(err(
+fn check_registration_allowed(review: Option<&str>) -> Result<(), CommandError> {
+    if review.is_some() {
+        return Err(err(
+            "E_UNSUPPORTED",
+            "独立预览版不修改用户 PATH 或命令行链接。请复制完整命令。",
+        ));
+    }
+    Ok(())
+}
+
+async fn update_registration(data_dir: PathBuf, install: bool) -> Result<CliStatus, CommandError> {
+    check_registration_allowed(crate::REVIEW_IDENTIFIER)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (binary, dir) = find_bundled_cli().ok_or_else(|| {
+            err(
                 "E_NOT_FOUND",
                 "未在 Lumen 安装目录找到随附的 lumen-cli 命令行工具",
+            )
+        })?;
+        path::set_registered(&binary, &dir, install)?;
+        let status = build_status(&data_dir);
+        if status.path_registered != install {
+            return Err(err(
+                "E_OPERATION",
+                "未能确认用户 PATH 注册状态，请刷新后重试。",
             ));
-        };
-        #[cfg(target_os = "windows")]
-        {
-            let _ = bin;
-            let dir_str = clean_display_path(&dir);
-            let current = read_user_path().map_err(|m| {
-                err(
-                    "E_OPERATION",
-                    format!("读取用户 PATH 失败，已中止写入：{m}"),
-                )
-            })?;
-            let (next, changed) = add_dir_to_path_str(&current, &dir_str, ';', true);
-            if changed {
-                write_user_path(&next).map_err(|m| err("E_OPERATION", m))?;
-            }
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = dir;
-            let Some(link) = unix_symlink_path() else {
-                return Err(err("E_OPERATION", "无法定位用户主目录"));
-            };
-            if let Some(parent) = link.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| err("E_IO", format!("无法创建目录：{e}")))?;
-            }
-            if link.exists() || link.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&link);
-            }
-            std::os::unix::fs::symlink(&bin, &link)
-                .map_err(|e| err("E_IO", format!("无法创建软链接：{e}")))?;
-        }
-        Ok(build_status(&data_dir))
+        Ok(status)
     })
     .await
-    .map_err(|_| err("E_WORKER", "注册 PATH 意外中断"))?
+    .map_err(|_| err("E_WORKER", "更新用户 PATH 意外中断"))?
+}
+
+#[tauri::command]
+pub async fn cli_install_path(service: State<'_, Arc<Service>>) -> Result<CliStatus, CommandError> {
+    update_registration(service.data_dir().to_owned(), true).await
 }
 
 #[tauri::command]
 pub async fn cli_uninstall_path(
     service: State<'_, Arc<Service>>,
 ) -> Result<CliStatus, CommandError> {
-    let data_dir = service.data_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || -> Result<CliStatus, CommandError> {
-        let Some((_bin, dir)) = find_bundled_cli() else {
-            return Ok(build_status(&data_dir));
-        };
-        #[cfg(target_os = "windows")]
+    update_registration(service.data_dir().to_owned(), false).await
+}
+
+fn save_skill(target: &Path) -> Result<String, CommandError> {
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(err(
+            "E_INVALID",
+            "导出路径必须是完整路径，且不能包含上级目录。",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.is_file()
+            && meta.len() == EMBEDDED_SKILL_MD.len() as u64
+            && fs::read(target).is_ok_and(|bytes| bytes == EMBEDDED_SKILL_MD.as_bytes())
         {
-            let dir_str = clean_display_path(&dir);
-            let current = read_user_path().map_err(|m| {
-                err(
-                    "E_OPERATION",
-                    format!("读取用户 PATH 失败，已中止移出：{m}"),
-                )
-            })?;
-            let (next, changed) = remove_dir_from_path_str(&current, &dir_str, ';', true);
-            if changed {
-                write_user_path(&next).map_err(|m| err("E_OPERATION", m))?;
-            }
+            return Ok(clean_display_path(target));
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = dir;
-            if let Some(link) = unix_symlink_path() {
-                if link.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&link);
-                }
-            }
-        }
-        Ok(build_status(&data_dir))
-    })
-    .await
-    .map_err(|_| err("E_WORKER", "移出 PATH 意外中断"))?
+        return Err(err(
+            "E_EXISTS",
+            "目标已存在，未覆盖任何文件。请换一个文件名导出指南。",
+        ));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| err("E_IO", format!("无法创建目标目录：{e}")))?;
+    }
+    let bytes = EMBEDDED_SKILL_MD.as_bytes();
+    neb_core::export_original_from_reader(bytes, Some(bytes.len() as u64), target)
+        .map_err(|e| err("E_IO", format!("导出指南失败，未覆盖已有文件：{e}")))?;
+    Ok(clean_display_path(target))
 }
 
 #[tauri::command]
 pub async fn cli_export_skill(path: String) -> Result<String, CommandError> {
-    let trimmed = path.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err(err("E_INVALID", "导出路径不能为空"));
-    }
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, CommandError> {
-        let target = PathBuf::from(&trimmed);
-        if !target.is_absolute() {
-            return Err(err("E_INVALID", "导出路径必须是绝对路径"));
-        }
-        if target
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(err("E_INVALID", "导出路径不允许包含相对上级目录（..）"));
-        }
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() || meta.is_dir() {
-                return Err(err("E_INVALID", "目标路径不能是符号链接或目录"));
-            }
-        }
-        if let Some(parent) = target.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| err("E_IO", format!("无法创建目标目录：{e}")))?;
-            }
-        }
-        fs::write(&target, EMBEDDED_SKILL_MD.as_bytes())
-            .map_err(|e| err("E_IO", format!("写入 SKILL.md 失败：{e}")))?;
-        Ok(clean_display_path(&target))
-    })
-    .await
-    .map_err(|_| err("E_WORKER", "导出 SKILL.md 意外中断"))?
+    tauri::async_runtime::spawn_blocking(move || save_skill(Path::new(&path)))
+        .await
+        .map_err(|_| err("E_WORKER", "导出 SKILL.md 意外中断"))?
 }
 
 #[tauri::command]
@@ -454,27 +245,20 @@ pub async fn cli_probe(service: State<'_, Arc<Service>>) -> Result<CliProbeResul
             .output()
             .map_err(|e| err("E_OPERATION", format!("启动 lumen-cli 失败：{e}")))?;
         let latency_ms = started.elapsed().as_millis() as u64;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Ok(CliProbeResult {
-                ok: false,
-                binary_path: clean_display_path(&bin),
-                latency_ms,
-                version: query_cli_version(&bin),
-                summary: if stderr.is_empty() {
-                    "lumen-cli 自检返回非零状态".to_owned()
-                } else {
-                    stderr
-                },
-            });
-        }
-        let version = query_cli_version(&bin);
+        let probe = if output.status.success() {
+            validate_probe(&output.stdout, &data_dir, crate::REVIEW_IDENTIFIER)
+        } else {
+            Err("命令行工具自检失败，请确认当前数据目录可访问。")
+        };
         Ok(CliProbeResult {
-            ok: true,
+            ok: probe.is_ok(),
             binary_path: clean_display_path(&bin),
             latency_ms,
-            version,
-            summary: format!("CLI 通道正常（响应 {latency_ms} ms）"),
+            summary: match &probe {
+                Ok(_) => format!("CLI 通道正常（响应 {latency_ms} ms）"),
+                Err(message) => message.to_string(),
+            },
+            version: probe.ok(),
         })
     })
     .await
@@ -482,37 +266,4 @@ pub async fn cli_probe(service: State<'_, Arc<Service>>) -> Result<CliProbeResul
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_path_helpers_add_dedup_and_remove_cleanly() {
-        let orig = r"C:\Tools;C:\Users\me\AppData\Local\Lumen\;D:\Bin";
-        assert!(path_contains_dir(
-            orig,
-            r"c:\users\me\appdata\local\lumen",
-            ';',
-            true
-        ));
-        let (unchanged, added) =
-            add_dir_to_path_str(orig, r"C:\Users\me\AppData\Local\Lumen", ';', true);
-        assert!(!added);
-        assert_eq!(unchanged, orig);
-
-        let (removed_str, removed) =
-            remove_dir_from_path_str(orig, r"C:\Users\me\AppData\Local\Lumen", ';', true);
-        assert!(removed);
-        assert_eq!(removed_str, r"C:\Tools;D:\Bin");
-
-        let (readded, added_again) =
-            add_dir_to_path_str(&removed_str, r"C:\Users\me\AppData\Local\Lumen", ';', true);
-        assert!(added_again);
-        assert_eq!(readded, r"C:\Tools;D:\Bin;C:\Users\me\AppData\Local\Lumen");
-    }
-
-    #[test]
-    fn embedded_skill_guide_is_nonempty_and_mentions_self_bootstrap() {
-        assert!(EMBEDDED_SKILL_MD.contains("lumen-cli skill"));
-        assert!(EMBEDDED_SKILL_MD.contains("edit.batch_undo"));
-    }
-}
+mod tests;

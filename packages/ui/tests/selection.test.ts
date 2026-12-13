@@ -33,7 +33,8 @@ describe('grid selection state', () => {
     const sel = createSelection(() => pageOne);
 
     sel.select('p2');
-    sel.selectAll(fullFilter);
+    const companions = new Map([['p6', 'r6']]);
+    sel.selectAll(fullFilter, companions);
 
     expect(sel.selectedIds()).toEqual(fullFilter);
     expect(sel.selectedId()).toBe('p2');
@@ -43,7 +44,9 @@ describe('grid selection state', () => {
     sel.select('p2', { metaKey: true });
     expect(sel.selectedIds()).toEqual(['p1', 'p3', 'p4', 'p5', 'p6']);
 
+    expect(sel.fullCompanions()?.get('p6')).toBe('r6');
     sel.clearPicked();
+    expect(sel.fullCompanions()).toBeUndefined();
     expect(sel.selectedIds()).toEqual([sel.selectedId()!]);
   });
 

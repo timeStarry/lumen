@@ -1,63 +1,27 @@
-import { Show, createSignal, onCleanup, onMount } from 'solid-js';
-import { execute } from './api';
-import { bytes, errorMessage, type FingerprintStatus } from './model';
+import { Show, createSignal, onMount } from 'solid-js';
+import { bytes, type Library } from './model';
+import { indexRunning, type FingerprintJob } from './library/index-job';
+import { isRemoteLibrary } from './workspace';
 import { Banner, Button, FieldHint } from './ui';
 
 /** Explicit content-fingerprint task for one library, shown in library settings. */
-export default function FingerprintControl(props: {
-  libraryId: string;
-  onStatus?: (status: FingerprintStatus) => void;
-}) {
-  const [state, setState] = createSignal<FingerprintStatus>();
+export default function FingerprintControl(props: { library: Library; job: FingerprintJob }) {
   const [confirm, setConfirm] = createSignal(false);
-  const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal('');
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let disposed = false;
-  const running = () => ['running', 'stopping'].includes(state()?.job?.status || '');
-  async function read() {
-    try {
-      const value = await execute<FingerprintStatus>('library.fingerprint.status', {
-        library_id: props.libraryId,
-      });
-      if (disposed) return;
-      setState(value);
-      props.onStatus?.(value);
-      if (value.job?.status === 'failed') setError(value.job.error || '内容指纹任务未完成。');
-    } catch (e) {
-      if (!disposed) setError(errorMessage(e));
-    }
-    if (!disposed && running()) timer = setTimeout(() => void read(), 1000);
-  }
-  async function operate(command: 'start' | 'cancel') {
-    clearTimeout(timer);
-    setBusy(true);
-    setError('');
-    setConfirm(false);
-    try {
-      const next = await execute<FingerprintStatus>(`library.fingerprint.${command}`, {
-        library_id: props.libraryId,
-        ...(command === 'cancel' ? { job_id: state()?.job?.id } : {}),
-      });
-      setState(next);
-      props.onStatus?.(next);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-    void read();
-  }
+  const snapshot = () => props.job.state(props.library.id);
+  const busy = () => snapshot().busy;
+  const state = () => snapshot().status;
+  const running = () => indexRunning(state());
+  const error = () => snapshot().error;
   function start() {
-    // Remote libraries download every unhashed original in full: confirm first.
-    if (state()?.remote && !confirm()) setConfirm(true);
-    else void operate('start');
+    if (busy() || running() || !state()?.pending) return;
+    if ((state()?.remote || isRemoteLibrary(props.library)) && !confirm()) {
+      setConfirm(true);
+      return;
+    }
+    setConfirm(false);
+    void props.job.start(props.library);
   }
-  onMount(() => void read());
-  onCleanup(() => {
-    disposed = true;
-    clearTimeout(timer);
-  });
+  onMount(() => void props.job.probe(props.library));
   return (
     <section class="fingerprint-control" aria-label="内容指纹">
       <div class="fingerprint-head">
@@ -70,24 +34,24 @@ export default function FingerprintControl(props: {
         <Show
           when={running()}
           fallback={
-            <button
-              class="button small"
-              type="button"
-              onClick={start}
-              disabled={busy() || !state()?.pending}
-            >
-              {state()?.pending ? '建立内容指纹' : '已全部建立'}
-            </button>
+            <Button size="sm" onClick={start} disabled={busy() || !state()?.pending || confirm()}>
+              {!state()
+                ? busy()
+                  ? '正在读取…'
+                  : '状态未知'
+                : state()?.pending
+                  ? '建立内容指纹'
+                  : '已全部建立'}
+            </Button>
           }
         >
-          <button
-            class="button small"
-            type="button"
-            onClick={() => void operate('cancel')}
+          <Button
+            size="sm"
+            onClick={() => void props.job.cancel(props.library)}
             disabled={busy() || state()?.job?.status === 'stopping'}
           >
             {state()?.job?.status === 'stopping' ? '正在停止…' : '停止'}
-          </button>
+          </Button>
         </Show>
       </div>
       <Show when={state()}>
@@ -118,7 +82,7 @@ export default function FingerprintControl(props: {
           detail="下载内容不进入缓存，可随时停止，已完成的结果会保留。"
           action={
             <div class="fingerprint-confirm-actions">
-              <Button size="sm" variant="primary" onClick={() => void operate('start')}>
+              <Button size="sm" variant="primary" onClick={start}>
                 开始下载并建立
               </Button>
               <Button size="sm" onClick={() => setConfirm(false)}>
@@ -132,7 +96,16 @@ export default function FingerprintControl(props: {
         <FieldHint>已停止，已完成的指纹已保留。</FieldHint>
       </Show>
       <Show when={error()}>
-        <Banner tone="error" role="alert" message={error()} />
+        <Banner
+          tone="error"
+          role="alert"
+          message={error()!}
+          action={
+            <Button size="sm" disabled={busy()} onClick={() => void props.job.probe(props.library)}>
+              重新检查
+            </Button>
+          }
+        />
       </Show>
     </section>
   );

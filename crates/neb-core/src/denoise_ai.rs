@@ -499,5 +499,13 @@ pub fn fingerprint_for_path(path: &Path) -> String {
             (m.len(), mt)
         })
         .unwrap_or((0, 0));
-    format!("{}|{len}|{mtime}", canon.to_string_lossy())
+    let mut key = format!("{}|{len}|{mtime}", canon.to_string_lossy());
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| crate::image_kind(&ext.to_ascii_lowercase()) == Some("raw"))
+    {
+        key.push_str(crate::RAW_RENDER_REVISION);
+    }
+    key
 }

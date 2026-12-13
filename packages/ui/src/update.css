@@ -55,6 +55,8 @@
 }
 .update-note.error {
   color: var(--nl-reject);
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 .update-dot {
   flex: none;
@@ -113,6 +115,7 @@
 }
 .update-bar-summary.error {
   color: var(--nl-reject);
+  user-select: text;
 }
 .update-bar-actions {
   flex: none;

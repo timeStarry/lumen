@@ -3,7 +3,35 @@ import IconButton from './IconButton';
 import './Dialog.css';
 
 const FOCUSABLE =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]';
+  'button, input, select, textarea, a[href], summary, [tabindex], [contenteditable="true"]';
+
+function focusable(panel: HTMLElement) {
+  return [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (el) =>
+      el.tabIndex >= 0 &&
+      !el.matches(':disabled') &&
+      !el.closest('[inert]') &&
+      el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility === 'visible',
+  );
+}
+
+function trapTab(event: KeyboardEvent, panel: HTMLElement) {
+  if (event.key !== 'Tab' || event.defaultPrevented) return;
+  const nodes = focusable(panel);
+  const first = nodes[0];
+  const last = nodes.at(-1);
+  if (!first || !nodes.includes(document.activeElement as HTMLElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus();
+  } else if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last?.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
 
 /** Traps focus while open and returns it to the opener; Escape and the scrim close it unless busy. */
 export function Dialog(props: {
@@ -21,12 +49,11 @@ export function Dialog(props: {
   let previous: HTMLElement | null;
   onMount(() => {
     previous = document.activeElement as HTMLElement;
-    const body = dialog.querySelector<HTMLElement>('.nl-dialog-body');
-    (
-      body?.querySelector<HTMLElement>(
-        'input:not(:disabled), [role="combobox"]:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
-      ) ?? dialog.querySelector<HTMLElement>(FOCUSABLE)
-    )?.focus();
+    const nodes = focusable(dialog);
+    const input = nodes.find((el) =>
+      el.matches('.nl-dialog-body :is(input, [role="combobox"], select, textarea)'),
+    );
+    (input ?? nodes[0])?.focus();
   });
   onCleanup(() => previous?.focus());
   function keydown(event: KeyboardEvent) {
@@ -34,20 +61,7 @@ export function Dialog(props: {
       event.stopPropagation();
       if (!props.busy) props.onClose();
     }
-    if (event.key === 'Tab') {
-      const nodes = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-        (el) => el.offsetParent !== null,
-      );
-      const first = nodes[0];
-      const last = nodes.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
-      }
-    }
+    trapTab(event, dialog);
   }
   return (
     <div
@@ -102,7 +116,7 @@ export function Drawer(props: {
   let previous: HTMLElement | null;
   onMount(() => {
     previous = document.activeElement as HTMLElement;
-    panel.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    focusable(panel)[0]?.focus();
   });
   onCleanup(() => previous?.focus());
   return (
@@ -120,6 +134,7 @@ export function Drawer(props: {
         aria-modal="true"
         aria-label={props.title}
         onKeyDown={(event) => {
+          trapTab(event, panel);
           if (event.key === 'Escape') {
             event.stopPropagation();
             props.onClose();

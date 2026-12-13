@@ -25,5 +25,8 @@ x509-parser = "0.18"
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust", "vendored"] }
 zeroize = { version = "1", features = ["derive"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 rcgen = "0.13"

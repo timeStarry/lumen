@@ -1,6 +1,7 @@
 import { For, Show, onCleanup, onMount } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import Icon, { type IconName } from '../Icon';
+import { ariaShortcut, displayShortcut } from '../keymap';
 import './Menu.css';
 
 export interface OverflowItem {
@@ -93,7 +94,7 @@ export function MenuList(props: {
                 role="menuitem"
                 class={`nl-menu-item${item.danger ? ' nl-menu-item--danger' : ''}`}
                 aria-label={item.ariaLabel}
-                aria-keyshortcuts={item.shortcut}
+                aria-keyshortcuts={ariaShortcut(item.shortcut)}
                 title={item.title}
                 disabled={item.disabled}
                 onClick={(event) => {
@@ -109,7 +110,7 @@ export function MenuList(props: {
                 </Show>
                 <span class="nl-menu-label">{item.label}</span>
                 <Show when={item.shortcut}>
-                  <span class="nl-menu-shortcut">{item.shortcut}</span>
+                  <span class="nl-menu-shortcut">{displayShortcut(item.shortcut!)}</span>
                 </Show>
               </button>
             </>

@@ -9,6 +9,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(test)]
+mod open_tests;
+mod publish;
+mod transfer;
+
 /// Storage keys are portable relative paths, not filesystem paths or URLs.
 pub fn validate_key(key: &str, allow_empty: bool) -> Result<()> {
     if key.is_empty() {
@@ -55,6 +60,23 @@ pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
         let _ = metadata;
         false
     }
+}
+
+fn open_child_dir(parent: &Dir, name: &str) -> std::io::Result<Dir> {
+    let dir = parent.open_dir_nofollow(name)?;
+    // Windows has reparse tags that aren't symlinks. Inspect the pinned
+    // handle, never another lookup under a potentially changed name.
+    #[cfg(windows)]
+    let dir = {
+        let handle = dir.into_std_file();
+        // Only a missing child at open time should trigger directory creation.
+        let meta = handle.metadata().map_err(std::io::Error::other)?;
+        if is_reparse(&meta) {
+            return Err(std::io::Error::other("Directory is a reparse point"));
+        }
+        Dir::from_std_file(handle)
+    };
+    Ok(dir)
 }
 
 /// Reject links, reparse points and components outside the selected root.
@@ -140,42 +162,52 @@ impl ScopedSource {
         Ok(Self { directory })
     }
 
+    /// Capture the identity of the opened directory, without keeping the
+    /// volume open for the lifetime of an import review.
+    pub fn identity(&self) -> Result<(u64, u64)> {
+        use cap_fs_ext::MetadataExt;
+        let metadata = self.directory.dir_metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    /// The file must be the actual descriptor used for the subsequent read.
+    /// On Windows the volume serial and file index require handle metadata.
+    pub fn file_identity(file: &File) -> Result<(u64, u64)> {
+        use cap_fs_ext::MetadataExt;
+        let metadata = cap_std::fs::Metadata::from_file(file)?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     pub fn open_file(&self, key: &str) -> Result<File> {
+        self.open_file_with_metadata(key).map(|(file, _)| file)
+    }
+
+    /// Return the descriptor and its opening snapshot together. Callers that
+    /// read from it must still recheck the file after the read.
+    pub fn open_file_with_metadata(&self, key: &str) -> Result<(File, fs::Metadata)> {
         validate_key(key, false)?;
-        let mut parts: Vec<_> = key.split('/').collect();
-        let filename = parts.pop().context("Missing source filename")?;
+        let mut parts = key.split('/');
+        let filename = parts.next_back().context("Missing source filename")?;
+        let mut current = None;
+        for part in parts {
+            current = Some(
+                open_child_dir(current.as_ref().unwrap_or(&self.directory), part)
+                    .context("Source directory is unavailable or is a link")?,
+            );
+        }
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
-        if parts.is_empty() {
-            let file = self
-                .directory
-                .open_with(filename, &options)
-                .context("Links and reparse points are not followed")?
-                .into_std();
-            let meta = file.metadata()?;
-            if is_reparse(&meta) {
-                bail!("Links and reparse points are not followed");
-            }
-            return Ok(file);
-        }
-        let mut current = self
-            .directory
-            .open_dir_nofollow(parts[0])
-            .context("Source directory is unavailable or is a link")?;
-        for part in &parts[1..] {
-            current = current
-                .open_dir_nofollow(part)
-                .context("Source directory is unavailable or is a link")?;
-        }
         let file = current
+            .as_ref()
+            .unwrap_or(&self.directory)
             .open_with(filename, &options)
             .context("Links and reparse points are not followed")?
             .into_std();
         let meta = file.metadata()?;
-        if is_reparse(&meta) {
+        if meta.is_symlink() || is_reparse(&meta) {
             bail!("Links and reparse points are not followed");
         }
-        Ok(file)
+        Ok((file, meta))
     }
 }
 
@@ -302,7 +334,7 @@ impl PreparedDestination {
         let mut ancestor = Dir::open_ambient_dir(&anchor, cap_std::ambient_authority())?;
         let mut ancestor_path = anchor;
         for (index, name) in names.iter().enumerate() {
-            match ancestor.open_dir_nofollow(name) {
+            match open_child_dir(&ancestor, name) {
                 Ok(directory) => {
                     ancestor = directory;
                     ancestor_path.push(name);
@@ -347,8 +379,7 @@ impl PreparedDestination {
         let mut root_path = self.ancestor_path.clone();
         for name in &self.missing {
             create_child_dir(&directory, &root_path, self.is_unc, name)?;
-            directory = directory
-                .open_dir_nofollow(name)
+            directory = open_child_dir(&directory, name)
                 .context("Destination directory was replaced by a link")?;
             root_path.push(name);
         }
@@ -370,17 +401,29 @@ pub struct ScopedDestination {
 impl ScopedDestination {
     fn parent(&self, key: &str, create: bool) -> Result<(Dir, PathBuf, String)> {
         validate_key(key, false)?;
-        let mut parts: Vec<_> = key.split('/').collect();
-        let filename = parts.pop().context("Missing target filename")?.to_string();
+        let mut parts = key.split('/');
+        let filename = parts
+            .next_back()
+            .context("Missing target filename")?
+            .to_string();
         let mut directory = self.directory.try_clone()?;
         let mut current_path = self.root_path.clone();
         for part in parts {
-            if create {
+            // Keep the canonical-path checks on shares. For a local album,
+            // take the common existing-folder path without a failed mkdir.
+            if create && self.is_unc {
                 create_child_dir(&directory, &current_path, self.is_unc, part)?;
             }
-            directory = directory
-                .open_dir_nofollow(part)
-                .context("Target directory is unavailable or was replaced by a link")?;
+            directory = match open_child_dir(&directory, part) {
+                Err(error)
+                    if create && !self.is_unc && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    create_child_dir(&directory, &current_path, self.is_unc, part)?;
+                    open_child_dir(&directory, part)
+                }
+                result => result,
+            }
+            .context("Target directory is unavailable or was replaced by a link")?;
             current_path.push(part);
         }
         Ok((directory, current_path, filename))
@@ -429,9 +472,40 @@ impl ScopedDestination {
     where
         F: FnOnce(u64, &str) -> Result<()>,
     {
+        self.publish_observed(reader, key, expected, verify_source, |_| {})
+    }
+
+    /// Reports bytes accepted by the private staging file, before synchronization
+    /// and no-replace publication. Only the return value is a completed receipt.
+    pub fn publish_observed(
+        &self,
+        reader: &mut dyn Read,
+        key: &str,
+        expected: Option<&str>,
+        verify_source: impl FnOnce(u64, &str) -> Result<()>,
+        written: impl FnMut(u64),
+    ) -> Result<(u64, String)> {
+        self.publish_inspected(reader, key, expected, verify_source, |_| (), written)
+            .map(|(size, sha, ())| (size, sha))
+    }
+
+    /// Inspect the private, synced file descriptor rather than a path that may
+    /// have been rebound after publication. The witness is returned only if
+    /// source verification and the no-replace commit both succeed.
+    pub fn publish_inspected<T>(
+        &self,
+        reader: &mut dyn Read,
+        key: &str,
+        expected: Option<&str>,
+        verify_source: impl FnOnce(u64, &str) -> Result<()>,
+        inspect: impl FnOnce(&File) -> T,
+        written: impl FnMut(u64),
+    ) -> Result<(u64, String, T)> {
         let (parent, parent_path, name) = self.parent(key, true)?;
-        if parent.symlink_metadata(&name).is_ok() {
-            bail!("Destination already exists; replacement is forbidden");
+        match parent.symlink_metadata(&name) {
+            Ok(_) => bail!("Destination already exists; replacement is forbidden"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Cannot inspect the destination"),
         }
         let temporary_name = format!(".nebulume-{}.partial", uuid::Uuid::new_v4());
         let mut options = OpenOptions::new();
@@ -440,37 +514,31 @@ impl ScopedDestination {
             .create_new(true)
             .follow(FollowSymlinks::No);
         let mut temporary = Some(parent.open_with(&temporary_name, &options)?.into_std());
-        let outcome = (|| -> Result<(u64, String)> {
-            let mut hasher = Sha256::new();
-            let mut size = 0;
-            let mut buffer = vec![0u8; 256 * 1024];
-            {
+        let mut cleanup = true;
+        let outcome = (|| -> Result<(u64, String, T)> {
+            let (size, hash, witness) = {
                 let file = temporary.as_mut().expect("temporary file is open");
-                loop {
-                    let count = reader.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    file.write_all(&buffer[..count])?;
-                    hasher.update(&buffer[..count]);
-                    size += count as u64;
-                }
-                file.sync_all()?;
-            }
+                let (size, hash) = transfer::stage(reader, file, written)?;
+                (size, hash, inspect(file))
+            };
             // Close the temporary descriptor before linking/renaming (required on Windows/SMB).
             drop(temporary.take());
-            let hash = hex::encode(hasher.finalize());
             if expected.is_some_and(|expected| expected != hash) {
                 bail!("Source content changed after planning");
             }
             verify_source(size, &hash)?;
-            publish_temp_no_overwrite(&parent, &parent_path, self.is_unc, &temporary_name, &name)?;
-            Ok((size, hash))
+            cleanup = matches!(
+                publish::commit(&parent, &parent_path, self.is_unc, &temporary_name, &name)?,
+                publish::Commit::Linked
+            );
+            Ok((size, hash, witness))
         })();
         drop(temporary);
         // Only this operation's randomized temporary name is removed, through
         // the same pinned parent capability; no ambient or discovered paths.
-        remove_child_file(&parent, &parent_path, self.is_unc, &temporary_name);
+        if cleanup {
+            remove_child_file(&parent, &parent_path, self.is_unc, &temporary_name);
+        }
         outcome
     }
 }
@@ -503,61 +571,18 @@ fn hard_link_unsupported(error: &std::io::Error) -> bool {
     false
 }
 
-fn publish_temp_no_overwrite(
-    parent: &Dir,
-    parent_path: &Path,
-    is_unc: bool,
-    temporary_name: &str,
-    name: &str,
-) -> Result<()> {
-    #[cfg(windows)]
-    if is_unc {
-        ensure_dir_not_reparse(parent_path)?;
-        let temp_path = parent_path.join(temporary_name);
-        let final_path = parent_path.join(name);
-        return match fs::hard_link(&temp_path, &final_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                bail!("Destination already exists; replacement is forbidden")
-            }
-            // Fallback for SMB / NAS shares that reject NTFS hard links.
-            Err(error) if hard_link_unsupported(&error) => {
-                if parent.symlink_metadata(name).is_ok() {
-                    bail!("Destination already exists; replacement is forbidden");
-                }
-                fs::rename(&temp_path, &final_path)
-                    .context("Safe publication failed while committing temporary file")
-            }
-            Err(error) => {
-                Err(error).context("Safe publication failed while linking temporary file")
-            }
-        };
-    }
-    let _ = (parent_path, is_unc);
-    match parent.hard_link(temporary_name, parent, name) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            bail!("Destination already exists; replacement is forbidden")
-        }
-        // Fallback for exFAT / FAT32 / SMB / mounted WebDAV volumes that reject hard links.
-        Err(error) if hard_link_unsupported(&error) => {
-            if parent.symlink_metadata(name).is_ok() {
-                bail!("Destination already exists; replacement is forbidden");
-            }
-            parent
-                .rename(temporary_name, parent, name)
-                .context("Safe publication failed while committing temporary file")
-        }
-        Err(error) => Err(error).context("Safe publication failed while linking temporary file"),
-    }
-}
-
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("JSON destination needs a parent")?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, value)?;
-    temporary.write_all(b"\n")?;
+    {
+        // Import journals include one receipt per file. Coalesce the serializer's
+        // tiny writes, and propagate flush errors before sync and atomic replace.
+        let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, &mut temporary);
+        serde_json::to_writer_pretty(&mut buffered, value)?;
+        buffered.write_all(b"\n")?;
+        buffered.flush()?;
+    }
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -571,9 +596,9 @@ mod unc_and_publish_tests {
     fn windows_unc_detection_and_hard_link_fallback_codes() {
         #[cfg(windows)]
         {
-            assert!(is_windows_unc(Path::new(r"\\192.168.177.149\Photos\Z30")));
+            assert!(is_windows_unc(Path::new(r"\\192.0.2.10\photos\project")));
             assert!(is_windows_unc(Path::new(
-                r"\\?\UNC\192.168.177.149\Photos\Z30"
+                r"\\?\UNC\192.0.2.10\photos\project"
             )));
             assert!(!is_windows_unc(Path::new(r"C:\Photos\Z30")));
             assert!(!is_windows_unc(Path::new(r"\\?\C:\Photos\Z30")));

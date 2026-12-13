@@ -135,7 +135,8 @@ fn dispatch(app: AppHandle, action: LaunchAction) {
     }
 }
 
-pub fn normalize_windows_import_arg(raw: &str) -> String {
+#[cfg(any(windows, test))]
+fn normalize_windows_import_arg(raw: &str) -> String {
     let mut trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         trimmed = &trimmed[1..trimmed.len() - 1];
@@ -520,7 +521,7 @@ mod tests {
             "!macro NSIS_HOOK_POSTUNINSTALL",
             "LumenImportAutoPlayHandler",
             "Lumen.ImportDrive",
-            "--import $\"%L$\"",
+            r#"'"$INSTDIR\${MAINBINARYNAME}.exe" --import "%L"'"#,
             "ShowPicturesOnArrival",
             "MixedContentOnArrival",
             "PlayVideoFilesOnArrival",

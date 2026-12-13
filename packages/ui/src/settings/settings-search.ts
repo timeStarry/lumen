@@ -152,11 +152,20 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
 
   // 浏览与选片
   {
+    id: 'browsing-viewer-window',
+    sectionId: 'settings-browsing',
+    groupTitle: '查看与选片',
+    title: '在独立窗口中查看照片',
+    summary: '设置预览和选片时使用当前窗口或打开新窗口',
+    keywords: ['viewer', 'window', 'preview', '双击', '独立窗口', '查看器', '新窗口', '预览', '选片', '双屏'],
+    settingId: 'browsing-viewer-window',
+  },
+  {
     id: 'browsing-prefetch',
     sectionId: 'settings-browsing',
     groupTitle: '查看与选片',
     title: '查看器预加载',
-    summary: '沿翻页方向提前解码后续照片，切换几乎零等待',
+    summary: '沿翻页方向提前加载后续照片',
     keywords: ['prefetch', 'preload', 'viewer', 'decode', '预加载', '预取', '查看器', '翻页'],
     settingId: 'browsing-prefetch',
   },
@@ -232,9 +241,19 @@ const STATIC_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     sectionId: 'settings-edit',
     groupTitle: '编辑与元数据',
     title: '自动同步 .xmp 伴随文件',
-    summary: '修改星级、旗标或裁剪时自动无损更新同名 .xmp 伴随文件',
+    summary: '打标、编辑或交给外部编辑器时，更新同名 .xmp 伴随文件',
     keywords: ['xmp', 'sidecar', 'metadata', 'lightroom', 'acr', '伴随文件', '元数据', '同步'],
     settingId: 'edit-xmp-sync',
+  },
+  {
+    id: 'edit-xmp-network',
+    sectionId: 'settings-edit',
+    groupTitle: '编辑与元数据',
+    title: '同步网络图片库的 .xmp',
+    summary: '选择是否自动联网读写 WebDAV 或 S3 伴随文件',
+    keywords: ['xmp', 'webdav', 's3', 'nas', '同步', '远端', '联网', '写入'],
+    settingId: 'edit-xmp-network',
+    desktopOnly: true,
   },
   {
     id: 'edit-save-mode',

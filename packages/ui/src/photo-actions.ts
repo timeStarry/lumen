@@ -1,4 +1,5 @@
 import { execute } from './api';
+import { trashMembers, type TrashScope } from './library/trash-review';
 import {
   DEFAULT_EXPORT_RECIPE,
   clampExportRecipe,
@@ -7,6 +8,14 @@ import {
 } from './export-presets';
 import { errorMessage, type Asset, type TrashResult } from './model';
 
+/** Structured codes take precedence over incidental text in backend errors. */
+export function isNameCollision(error: unknown) {
+  if (typeof error === 'object' && error && 'code' in error && typeof error.code === 'string')
+    return error.code === 'E_EXISTS';
+  return /^E_EXISTS(?:\s*:|$)/.test(errorMessage(error));
+}
+
+export type ExportAsset = Pick<Asset, 'id' | 'filename' | 'kind' | 'variants' | 'captured_at'>;
 export type OriginalFormatChoice = 'raw' | 'jpeg' | 'both';
 
 export interface OriginalExportTarget {
@@ -32,7 +41,7 @@ export interface OriginalExportPlan {
  */
 export async function resolveOriginalExportPlan(
   ids: string[],
-  known: Map<string, Asset>,
+  known: ReadonlyMap<string, ExportAsset>,
 ): Promise<OriginalExportPlan> {
   const rawTargets: OriginalExportTarget[] = [];
   const rasterTargets: OriginalExportTarget[] = [];
@@ -115,7 +124,7 @@ export async function exportOriginalUnique(id: string, directory: string, filena
         destination,
       });
     } catch (e) {
-      if (!errorMessage(e).includes('E_EXISTS')) throw e;
+      if (!isNameCollision(e)) throw e;
     }
   }
   throw new Error('E_EXISTS: 同名原片导出文件过多');
@@ -130,13 +139,13 @@ export async function exportOriginals(
   const failures: string[] = [];
   let exported = 0;
   for (const [index, target] of targets.entries()) {
-    progress(index + 1, targets.length);
     try {
       await exportOriginalUnique(target.id, directory, target.filename);
       exported++;
     } catch (e) {
       failures.push(`${target.filename}：${errorMessage(e)}`);
     }
+    progress(index + 1, targets.length);
   }
   return { exported, failures };
 }
@@ -184,7 +193,7 @@ export async function exportUnique(
       });
     } catch (e) {
       // Export never overwrites: a taken name is reported as E_EXISTS, so try the next one.
-      if (!errorMessage(e).includes('E_EXISTS')) throw e;
+      if (!isNameCollision(e)) throw e;
     }
   }
   throw new Error('E_EXISTS: 同名导出文件过多');
@@ -203,7 +212,6 @@ export async function exportPhotos(
   const paths: string[] = [];
   let exported = 0;
   for (const [index, id] of ids.entries()) {
-    progress(index + 1, ids.length);
     const cached = known.get(id);
     let filename = cached?.filename;
     let capturedAt = cached?.captured_at;
@@ -227,6 +235,7 @@ export async function exportPhotos(
     } catch (e) {
       failures.push(`${filename ?? id}：${errorMessage(e)}`);
     }
+    progress(index + 1, ids.length);
   }
   return { exported, failures, paths };
 }
@@ -247,25 +256,46 @@ export function exportSummary(
   };
 }
 
-/** Moves photos (and their paired JPEGs) to the system Trash in batches the service accepts. */
-export async function trashPhotos(ids: string[]): Promise<TrashResult> {
+/** Materialize the captured file groups per chunk, even on ordinary Delete. */
+export async function trashPhotos(
+  ids: string[],
+  scope: TrashScope = { companions: new Map() },
+): Promise<TrashResult> {
   const result: TrashResult = { trashed: [], failed: [] };
   for (let start = 0; start < ids.length; start += 1000) {
-    const part = await execute<TrashResult>('asset.trash', { ids: ids.slice(start, start + 1000) });
-    result.trashed.push(...part.trashed);
-    result.failed.push(...part.failed);
+    try {
+      const chunk = ids.slice(start, start + 1000);
+      const part = await execute<TrashResult>('asset.trash', {
+        ids: chunk,
+        ...(scope.onlyRejected ? { expected_flag: 'reject' } : {}),
+        expected_members: Object.fromEntries(chunk.map((id) => [id, trashMembers(scope, id)])),
+      });
+      result.trashed.push(...part.trashed);
+      if (part.tokens) Object.assign(result.tokens ??= {}, part.tokens);
+      result.failed.push(...part.failed);
+    } catch (error) {
+      for (const id of ids.slice(start)) result.failed.push({id, message:errorMessage(error)});
+      break;
+    }
   }
   return result;
 }
 
-export async function restorePhotos(ids: string[]) {
+export async function restorePhotos(ids: string[], tokens?: Record<string, string>) {
   const result = { restored: [] as string[], failed: [] as { id: string; message: string }[] };
   for (let start = 0; start < ids.length; start += 1000) {
-    const part = await execute<typeof result>('asset.restore', {
-      ids: ids.slice(start, start + 1000),
-    });
-    result.restored.push(...part.restored);
-    result.failed.push(...part.failed);
+    try {
+      const chunk = ids.slice(start, start + 1000);
+      const part = await execute<typeof result>('asset.restore', {
+        ids: chunk,
+        ...(tokens ? { expected: Object.fromEntries(chunk.map((id) => [id, tokens[id]])) } : {}),
+      });
+      result.restored.push(...part.restored);
+      result.failed.push(...part.failed);
+    } catch (error) {
+      for (const id of ids.slice(start)) result.failed.push({id, message:errorMessage(error)});
+      break;
+    }
   }
   return result;
 }

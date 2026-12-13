@@ -44,6 +44,7 @@ test('Appearance persists and renders every BrandMark cleanly under desktop img-
 
   await page.goto('/');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.getByRole('navigation', { name: '主导航' }).waitFor({ state: 'attached' });
   await expect(page.locator('.brand-mark:visible')).toHaveAttribute('src', /brand-mark.*\.svg/);
   await selectChoice(await appearance(page), 'light');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
@@ -236,10 +237,21 @@ test('compact navigation traps focus, closes with Escape and preserves narrow la
   const navigation = page.getByRole('navigation', { name: '主导航' });
   await expect(navigation.getByRole('button', { name: '图片库', exact: true })).toBeFocused();
   await page.keyboard.press('Shift+Tab');
-  await expect(navigation.getByRole('button', { name: '设置', exact: true })).toBeFocused();
+  const all = page.locator('.library-sidebar').getByRole('button', { name: /全部图片库/ });
+  await expect(all).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(navigation.getByRole('button', { name: '图片库', exact: true })).toBeFocused();
+  const settings = navigation.getByRole('button', { name: '设置', exact: true });
+  await settings.focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', {name: /打开命令面板/})).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(toggle).toBeFocused();
+  const rail = page.locator('#manager-navigation');
+  await expect(rail).toHaveJSProperty('inert', true);
+  await expect(rail).toHaveCSS('pointer-events', 'none');
   await toggle.click();
+  await expect(rail).toHaveJSProperty('inert', false);
   await navigation.getByRole('button', { name: '设置', exact: true }).click();
   await expect(page.getByLabel('外观主题')).toBeVisible();
   await expect(page.getByRole('button', { name: '打开主导航', exact: true })).toHaveAttribute(

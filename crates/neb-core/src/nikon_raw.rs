@@ -14,6 +14,11 @@ pub(crate) const DECODER: &str = "rawler 0.8.0 · basic sensor rendering";
 
 #[cfg(test)]
 mod regression;
+mod thumbnail;
+
+// The optional, bounded IFD0 thumbnail is only a metering reference. Keeping it
+// with the decode avoids a second NEF read and works for streamed sources too.
+type Decoded = (rawloader::RawImage, Option<image::RgbImage>);
 
 pub(crate) fn is_supported_model(model: &str) -> bool {
     SUPPORTED_MODELS.contains(&model)
@@ -34,11 +39,7 @@ pub(crate) fn supports(exif: &exif::Exif) -> bool {
             .is_some_and(is_supported_model)
 }
 
-pub(crate) fn decode_path(
-    path: &Path,
-    exif: &exif::Exif,
-    dummy: bool,
-) -> Result<rawloader::RawImage> {
+pub(crate) fn decode_path(path: &Path, exif: &exif::Exif, dummy: bool) -> Result<Decoded> {
     let info = path.metadata()?;
     ensure!(info.is_file(), "E_INVALID: Nikon RAW is not a regular file");
     check_size(info.len())?;
@@ -51,11 +52,7 @@ pub(crate) fn decode_path(
     })
 }
 
-pub(crate) fn decode_bytes(
-    bytes: &[u8],
-    exif: &exif::Exif,
-    dummy: bool,
-) -> Result<rawloader::RawImage> {
+pub(crate) fn decode_bytes(bytes: &[u8], exif: &exif::Exif, dummy: bool) -> Result<Decoded> {
     check_size(bytes.len() as u64)?;
     let orientation = orientation(exif)?;
     decoder_thread(|| decode_source(&RawSource::new_from_slice(bytes), orientation, dummy))
@@ -87,9 +84,7 @@ fn orientation(exif: &exif::Exif) -> Result<u16> {
 // rawler's camera-table initialization needs more than the default Windows
 // worker stack. Protect every caller, including Tauri blocking/pregenerate
 // workers. Stack overflow cannot be recovered with catch_unwind.
-fn decoder_thread(
-    decode: impl FnOnce() -> Result<rawloader::RawImage> + Send,
-) -> Result<rawloader::RawImage> {
+fn decoder_thread(decode: impl FnOnce() -> Result<Decoded> + Send) -> Result<Decoded> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("nikon-raw".into())
@@ -101,7 +96,7 @@ fn decoder_thread(
     })
 }
 
-fn decode_source(source: &RawSource, orientation: u16, dummy: bool) -> Result<rawloader::RawImage> {
+fn decode_source(source: &RawSource, orientation: u16, dummy: bool) -> Result<Decoded> {
     // Parse the TIFF and MakerNote once; reuse this decoder for both passes.
     let decoder = rawler::get_decoder(source)
         .context("E_UNSUPPORTED_CODEC: Nikon RAW metadata decoding failed")?;
@@ -120,7 +115,13 @@ fn decode_source(source: &RawSource, orientation: u16, dummy: bool) -> Result<ra
             .raw_image(source, &params, false)
             .context("E_UNSUPPORTED_CODEC: Nikon RAW sensor decoding failed")?
     };
-    adapt(raw, orientation)
+    let sensor = adapt(raw, orientation)?;
+    let meter = if dummy {
+        None
+    } else {
+        thumbnail::read(source.buf(), orientation)
+    };
+    Ok((sensor, meter))
 }
 
 fn validate(raw: &rawler::RawImage) -> Result<()> {

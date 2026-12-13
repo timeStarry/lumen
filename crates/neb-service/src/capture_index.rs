@@ -1,13 +1,13 @@
 //! Explicit background EXIF indexing. No image decoding, original publication,
 //! global catalog lease, or preview/download queue is involved.
-use super::*;
-use neb_core::{capture_time, Asset};
+use super::{library_job, library_job::JobSource, *};
+use neb_core::{capture_time, Asset, IndexCandidate, IndexKind};
 use serde::Serialize;
 use std::io::Cursor;
 
 #[derive(Default)]
 pub(super) struct CaptureIndexController {
-    jobs: Mutex<HashMap<String, Arc<Mutex<CaptureJob>>>>,
+    jobs: library_job::Jobs<CaptureJob>,
 }
 
 #[derive(Clone, Serialize)]
@@ -30,7 +30,7 @@ impl CaptureJob {
 
 struct IndexContext {
     core: Arc<Core>,
-    storage: Arc<Mutex<StorageRegistry>>,
+    source: JobSource,
     cache: Arc<CacheManager>,
     asset_operations: AssetOperations,
     data_dir: PathBuf,
@@ -38,24 +38,9 @@ struct IndexContext {
 
 impl Service {
     pub(super) fn capture_index_status(&self, id: &str) -> Result<Value> {
-        let mut stats = self.core.capture_index_stats(id)?;
-        let job = self
-            .capture_index
-            .jobs
-            .lock()
-            .map_err(|_| anyhow!("Capture index state unavailable"))?
-            .get(id)
-            .cloned();
-        stats["library_id"] = json!(id);
-        stats["job"] = match job {
-            Some(job) => serde_json::to_value(
-                &*job
-                    .lock()
-                    .map_err(|_| anyhow!("Capture index state unavailable"))?,
-            )?,
-            None => Value::Null,
-        };
-        Ok(stats)
+        library_job::snapshot(&self.capture_index.jobs, id, || {
+            self.core.capture_index_stats(id)
+        })
     }
 
     pub(super) fn start_capture_index(&self, id: &str) -> Result<Value> {
@@ -78,7 +63,8 @@ impl Service {
                 anyhow::bail!("E_IN_USE: 另一图片库正在索引拍摄时间，请等待完成或先停止。")
             }
         }
-        let candidates = self.core.capture_index_candidates(id)?;
+        let source = JobSource::bind(self, &library)?;
+        let candidates = self.core.index_queue(id, IndexKind::CaptureTime)?;
         let job = Arc::new(Mutex::new(CaptureJob {
             id: format!(
                 "capture-{}-{}",
@@ -106,7 +92,7 @@ impl Service {
         if !candidates.is_empty() {
             let context = IndexContext {
                 core: Arc::clone(&self.core),
-                storage: Arc::clone(&self.storage),
+                source,
                 cache: Arc::clone(&self.cache),
                 asset_operations: Arc::clone(&self.asset_operations),
                 data_dir: self.data_dir.clone(),
@@ -234,7 +220,7 @@ impl IndexContext {
     fn run(
         &self,
         library: &Library,
-        candidates: Vec<Asset>,
+        candidates: Vec<IndexCandidate>,
         state: &Mutex<CaptureJob>,
     ) -> Result<()> {
         for candidate in candidates {
@@ -300,7 +286,8 @@ impl IndexContext {
                     return Ok(None);
                 }
                 let fingerprint = self.core.asset_fingerprint(&asset.id)?;
-                let capture = self.read(&asset, library)?;
+                let capture = self.read(&asset)?;
+                self.source.verify()?;
                 // The user may stop during a network call; preserve the valid
                 // current result, then stop before issuing another request.
                 if !self
@@ -324,7 +311,12 @@ impl IndexContext {
                     if job.error.is_none() {
                         job.error = Some(format!("{error:#}"));
                     }
-                    if candidate.source_key.is_some() && remote_connection_failed(&error) {
+                    // Registry verification can wait on another process. Keep
+                    // cancellation, status and update checks available meanwhile.
+                    drop(job);
+                    if candidate.remote
+                        && (remote_connection_failed(&error) || self.source.verify().is_err())
+                    {
                         return Err(error);
                     }
                 }
@@ -333,7 +325,7 @@ impl IndexContext {
         Ok(())
     }
 
-    fn read(&self, asset: &Asset, library: &Library) -> Result<capture_time::CaptureTime> {
+    fn read(&self, asset: &Asset) -> Result<capture_time::CaptureTime> {
         if asset.source_key.is_none() {
             return self.core.read_local_capture_time(&asset.id);
         }
@@ -343,8 +335,10 @@ impl IndexContext {
             }
         }
         // Known non-EXIF/non-video containers need no remote bytes.
-        if !matches!(asset.extension.as_str(), "jpg" | "jpeg" | "tif" | "tiff")
-            && asset.kind != "raw"
+        if !matches!(
+            asset.extension.as_str(),
+            "jpg" | "jpeg" | "tif" | "tiff" | "heif" | "heic" | "avif"
+        ) && asset.kind != "raw"
             && asset.kind != "video"
         {
             return Ok(capture_time::CaptureTime {
@@ -353,19 +347,13 @@ impl IndexContext {
                 status: capture_time::CaptureStatus::Unsupported,
             });
         }
-        let source = library
-            .storage_id
-            .as_deref()
-            .context("E_NOT_FOUND: Remote library has no source")?;
         let key = asset
             .source_key
             .as_deref()
             .context("E_INVALID: Not a remote asset")?;
         let mut reader = self
-            .storage
-            .lock()
-            .map_err(|_| anyhow!("Storage state unavailable"))?
-            .open_range_reader(source, key)?;
+            .source
+            .capture(|storage, id| storage.open_range_reader(id, key))?;
         let ranged = (|| {
             let identity = reader.metadata()?;
             ensure!(
@@ -382,10 +370,8 @@ impl IndexContext {
                 // One HTTP response is one source snapshot. The prefix is never
                 // combined with another response or persisted as an original.
                 let mut stream = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?
-                    .open_reader(source, key)?;
+                    .source
+                    .capture(|storage, id| storage.open_reader(id, key))?;
                 let mut prefix = Vec::new();
                 loop {
                     let previous = prefix.len();
@@ -402,17 +388,19 @@ impl IndexContext {
                     } else {
                         1024 * 1024
                     };
-                    match capture_time::read(&mut Cursor::new(prefix.as_slice()), length) {
+                    // Box offsets are relative to the whole file. A TIFF item
+                    // beyond this prefix must produce a short read, not a
+                    // false "no EXIF" from an out-of-bounds extent.
+                    let extent = asset.size.max(length);
+                    match capture_time::read(&mut Cursor::new(prefix.as_slice()), extent) {
                         Ok(capture) => return Ok(capture),
                         Err(error) if prefix.len() == previous || prefix.len() >= prefix_cap => {
-                            if asset.kind == "video" {
-                                // When a remote server lacks Range support and `moov` is at EOF,
-                                // record missing capture date cleanly instead of failing the job.
-                                return Ok(capture_time::CaptureTime {
-                                    captured_at: String::new(),
-                                    metadata: Default::default(),
-                                    status: capture_time::CaptureStatus::Missing,
-                                });
+                            // A prefix may end before a video's moov box or a
+                            // HEIF Exif item. It proves nothing about later tags.
+                            if asset.kind == "video" && length < asset.size {
+                                return Err(error).context(
+                                    "视频元数据不在可读取的文件开头。请缓存原片或在支持分段读取的连接上重试。",
+                                );
                             }
                             return Err(error);
                         }

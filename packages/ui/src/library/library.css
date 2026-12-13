@@ -7,80 +7,19 @@
   container-type: inline-size;
   container-name: library-main;
 }
+.catalog-error {
+  user-select: text;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
 .library-banner {
   padding: var(--nl-s-3) var(--nl-s-5) 0;
-}
-.library-toolbar {
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-.library-toolbar > :not(.library-search):not(.library-chips):not(.nl-spacer) {
-  flex: none;
-}
-.library-search {
-  flex: 0 1 240px;
-  min-width: 112px;
-}
-.library-filter-count {
-  display: inline-grid;
-  place-items: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 var(--nl-s-1);
-  border-radius: var(--nl-r-pill);
-  background: var(--nl-raised);
-  color: var(--nl-text);
-  font-size: var(--nl-t-11);
-}
-.library-chips {
-  display: flex;
-  flex: 0 1 auto;
-  align-items: center;
-  gap: var(--nl-s-1);
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.library-chips::-webkit-scrollbar {
-  display: none;
-}
-.library-count {
-  flex: none;
-  color: var(--nl-text-3);
-  font-size: var(--nl-t-12);
-  white-space: nowrap;
-}
-.library-filters {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--nl-s-2);
-  padding: 0 var(--nl-s-5) var(--nl-s-3);
-}
-.library-filters .nl-select {
-  max-width: min(220px, 100%);
-}
-.library-dates {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--nl-s-1);
-  max-width: 100%;
-  color: var(--nl-text-3);
-}
-.library-dates .nl-input {
-  width: 140px;
 }
 .library-sidebar-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   margin-left: auto;
-}
-.library-empty {
-  display: grid;
-  place-items: center;
-  height: 100%;
 }
 .nav-library-row {
   position: relative;
@@ -114,6 +53,11 @@
 .nav-library-row:focus-within .nav-library-more,
 .nav-library-more:has([aria-expanded='true']) {
   opacity: 1;
+}
+.nav-library-list,
+.library-subnav,
+.collection-nav-list {
+  grid-template-columns: minmax(0, 1fr);
 }
 .nav-library-list {
   overflow-x: hidden;
@@ -197,20 +141,6 @@
   min-height: 0;
   padding: var(--nl-s-6);
   overflow: auto;
-}
-.library-toolbar .collection-status {
-  display: inline;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-}
-.library-toolbar .nl-select {
-  flex: none;
-  min-width: 112px;
-}
-.library-toolbar .nl-slider {
-  flex: none;
 }
 .library-view-anchor {
   display: inline-flex;

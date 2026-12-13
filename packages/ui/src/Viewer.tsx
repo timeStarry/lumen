@@ -1,16 +1,22 @@
+import { networkAsset } from './network-path';
 import {
   Show,
+  batch,
   createEffect,
   createMemo,
   createSignal,
   createUniqueId,
+  lazy,
   on,
   onCleanup,
   onMount,
 } from 'solid-js';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
+import { createViewerNotice } from './viewer-notice';
+import { ViewerFeedback } from './ViewerFeedback';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { readWorkQueue, workQueue, WORK_PHOTO_GONE, WORK_SCOPE_FAILED } from './library/work-viewer';
 import {
   cancelSuperRes,
   chooseDirectory,
@@ -32,8 +38,6 @@ import { previewCrossOrigin, previewUrl } from './preview-url';
 import AssetInspector from './AssetInspector';
 import CompareStage from './CompareStage';
 import { fitCropToAspect, resolveAspectRatio, type AspectPreset } from './crop-aspect';
-import EditLeftRail from './edit/EditLeftRail';
-import EditPanel from './edit/EditPanel';
 import {
   nextCropOverlay,
   type CropOverlayKind,
@@ -56,14 +60,13 @@ import {
   type EditRecipe,
   type SuperResScale,
 } from './edit/recipe';
-import type { LiveHistogram, ThresholdMode } from './edit/webgl-engine';
+import type { DevelopedSurface, LiveHistogram, ThresholdMode } from './edit/webgl-engine';
 import PhotoView, {
   decodedThumbnail,
   rememberDecodedPreview,
   type PhotoViewportController,
   type PhotoViewportState,
 } from './PhotoView';
-import VideoStage from './VideoStage';
 import { prefetchViewerImage, setViewerFramePoolLimit } from './viewer-frame-cache';
 import {
   VIEWER_PREFETCH_CHANGED_EVENT,
@@ -83,8 +86,6 @@ import {
   validCrop,
   type Asset,
   type AssetIdsResult,
-  type AssetListOptions,
-  type AssetListResult,
   type ColorLabel,
   type Crop,
   type Flag,
@@ -99,21 +100,27 @@ import {
   CULL_MARK_ANIMATION_MS,
   compareWindow,
   cullKeyAction,
-  markOf,
   nextAfterMark,
   ratingStepDelta,
   readAutoAdvanceMode,
   snapshotQueue,
-  stepRating,
   toggleAutoAdvanceMode,
   writeAutoAdvanceMode,
   type AutoAdvanceMode,
   type AutoAdvanceSpeed,
-  type Mark,
 } from './culling';
 import { CullBar } from './CullPanel';
 import { Button, IconButton, Segmented, Toggle, createHud } from './ui';
-import { createUndoHistory, keyToColorLabel, markHudText, type UndoEntry } from './undo';
+import { createUndoHistory, keyToColorLabel, type UndoEntry } from './undo';
+import { createViewerMarks } from './viewer-marks';
+import { createViewerCloseGuard } from './viewer-close';
+import { observeMarks } from './library/flag-sync';
+import type { ViewerSession } from './library/viewer-session';
+import type { MarkUpdate } from './library/marks';
+import { createCullCoverage } from './library/cull-coverage';
+import { createViewerProgress } from './library/viewer-progress';
+import { reviewScope } from './library/photo-scope';
+import type { CullResponse } from './library/cull-snapshot';
 import ViewerOverlay from './ViewerOverlay';
 import { readOverlayFades, readToolbarAutoHide } from './overlay-layout';
 import Filmstrip from './Filmstrip';
@@ -124,33 +131,36 @@ import {
   exportSummary,
   originalExportSummary,
   resolveOriginalExportPlan,
-  restorePhotos,
   targetsForOriginalChoice,
   trashPhotos,
   trashSummary,
   type OriginalExportPlan,
   type OriginalExportTarget,
 } from './photo-actions';
+import { afterRemoval, reserveTrashUndo } from './library/trash-actions';
+import { snapshotCompanions, type TrashScope } from './library/trash-review';
 import { FolderBrowser, listFolder } from './folder-browser';
 import ContextMenu, { type ContextMenuState } from './ContextMenu';
 import type { Library } from './model';
+import './viewer.css';
 import './viewer-focus.css';
 import './viewer-chrome.css';
 import './cull.css';
 
+const EditLeftRail = lazy(() => import('./edit/EditLeftRail'));
+const EditPanel = lazy(() => import('./edit/EditPanel'));
+const VideoStage = lazy(() => import('./VideoStage'));
+
 export type ViewerMode = 'view' | 'cull';
-export interface CullQueue {
-  library_id: string;
-  options: AssetListOptions;
-}
+export type CullQueue = import('./library/viewer-opening').ViewerQueue;
 
 export default function Viewer(props: {
+  session?: ViewerSession;
   initialAssetId?: string;
   initialAssetIds?: string[];
   initialAssets?: Asset[];
   initialMode?: ViewerMode;
   initialQueue?: CullQueue;
-  initialReplaceRepresentativeId?: string;
   onClose?: () => void;
   onAssetChanged?: (asset: Asset) => void;
   /** The photo on screen, so the library can return to it when the viewer closes. */
@@ -161,53 +171,28 @@ export default function Viewer(props: {
   onOpenAiSettings?: () => void;
 }) {
   const focusHelpId = createUniqueId();
+  const verifyFirst = workQueue(props.initialQueue);
   const initialMap: Record<string, Asset> = {};
-  if (props.initialAssets) {
+  if (!verifyFirst && props.initialAssets) {
     for (const each of props.initialAssets) initialMap[each.id] = each;
   }
   const initialKnown = props.initialAssetId ? initialMap[props.initialAssetId] : undefined;
-  const [ids, setIds] = createSignal<string[]>(props.initialAssetIds || []);
-  const [id, setId] = createSignal(props.initialAssetId);
+  const [ids, setIds] = createSignal<string[]>(verifyFirst ? [] : props.initialAssetIds || []);
+  const [id, setId] = createSignal(verifyFirst ? undefined : props.initialAssetId);
   const [asset, setAsset] = createSignal<Asset | undefined>(initialKnown);
   // The photo shown before the current load began; its frame stays dimmed behind the
   // spinner when the next photo has no decoded thumbnail yet, so the stage never flashes empty.
   const [previousFrame, setPreviousFrame] = createSignal<string>();
   const [loading, setLoading] = createSignal(!initialKnown);
+  // The previous frame and inspector stay mounted during navigation.
+  // Their data is not an action target until it matches the selected photo.
+  const currentAsset = () => {
+    const shown = asset();
+    return !loading() && shown?.id === id() ? shown : undefined;
+  };
   const [error, setError] = createSignal('');
-  const [notice, setNoticeRaw] = createSignal('');
-  const [noticeAction, setNoticeAction] = createSignal<{ label: string; onClick: () => void } | null>(
-    null,
-  );
-  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-  let noticePaused = false;
-  function clearNotice() {
-    clearTimeout(noticeTimer);
-    noticeTimer = undefined;
-    noticePaused = false;
-    setNoticeRaw('');
-    setNoticeAction(null);
-  }
-  function scheduleNoticeDismiss() {
-    clearTimeout(noticeTimer);
-    if (!notice() || noticePaused) return;
-    noticeTimer = setTimeout(() => {
-      noticeTimer = undefined;
-      noticePaused = false;
-      setNoticeRaw('');
-      setNoticeAction(null);
-    }, 3600);
-  }
-  function setNotice(msg: string, action?: { label: string; onClick: () => void }) {
-    clearTimeout(noticeTimer);
-    noticeTimer = undefined;
-    noticePaused = false;
-    setNoticeRaw(msg);
-    setNoticeAction(action ?? null);
-    if (msg) scheduleNoticeDismiss();
-  }
-  onCleanup(() => {
-    clearTimeout(noticeTimer);
-  });
+  const notice = createViewerNotice();
+  const setNotice = notice.show;
   const [busy, setBusy] = createSignal('');
   const [info, setInfo] = createSignal(false);
   const [editOpen, setEditOpen] = createSignal(false);
@@ -314,6 +299,10 @@ export default function Viewer(props: {
   const [photoViewport, setPhotoViewport] = createSignal<PhotoViewportState | null>(null);
   let viewportCtrl: PhotoViewportController | undefined;
   const [liveHistogram, setLiveHistogram] = createSignal<LiveHistogram | null>(null);
+  const [navigatorFrame, setNavigatorFrame] = createSignal<{ key: string; surface: DevelopedSurface }>();
+  const receiveNavigatorFrame = (key: string, surface: DevelopedSurface) => {
+    if (key === currentPreviewKey()) setNavigatorFrame({ key, surface });
+  };
   const [cropOverlay, setCropOverlay] = createSignal<CropOverlayKind>('thirds');
   const [straightenActive, setStraightenActive] = createSignal(false);
   const [eyedropperActive, setEyedropperActive] = createSignal(false);
@@ -341,6 +330,7 @@ export default function Viewer(props: {
   const [navDir, setNavDir] = createSignal<1 | -1>(1);
   const [previewPending, setPreviewPending] = createSignal(true);
   const [previewFailed, setPreviewFailed] = createSignal(false);
+  const [videoFrame, setVideoFrame] = createSignal<string>();
   const [previewKey, setPreviewKey] = createSignal('');
   const [previewMapping, setPreviewMapping] = createSignal<Preview['coordinate_mapping']>();
   const [focusEnabled, setFocusEnabled] = createSignal(false);
@@ -419,7 +409,9 @@ export default function Viewer(props: {
   const [pulse, setPulse] = createSignal<{ kind: 'rate' | 'flag'; value: string; key: number }>();
   const [zoomToggle, setZoomToggle] = createSignal(0);
   const [compareAssets, setCompareAssets] = createSignal<Record<string, Asset>>({});
-  const [queueLoading, setQueueLoading] = createSignal(false);
+  const [queueLoading, setQueueLoading] = createSignal(!!props.initialQueue);
+  const [workProblem, setWorkProblem] = createSignal('');
+  const verifyingWork = () => queueLoading() && !id();
   // Opened from a file: browse its folder, and offer to make the folder a library.
   const [folder, setFolder] = createSignal<FolderBrowser>();
   const [outside, setOutside] = createSignal(false);
@@ -432,32 +424,34 @@ export default function Viewer(props: {
   const [originalExportPlan, setOriginalExportPlan] = createSignal<OriginalExportPlan | null>(null);
   // Culling & instant navigation: known photos for the strip, counts, and zero-jump switching.
   const [items, setItems] = createSignal<Record<string, Asset>>(initialMap);
-  const [seen, setSeen] = createSignal(new Set<string>());
+  const visits = createViewerProgress(ids);
   const [review, setReview] = createSignal(false);
   const remember = (list: Asset[]) =>
     setItems((map) => {
       const next = { ...map };
-      for (const item of list) next[item.id] = item;
+      for (const item of list) next[item.id] = viewerMarks.overlay(item);
       return next;
     });
-  const queueItems = createMemo(() => ids().flatMap((each) => items()[each] ?? []));
-  const picks = createMemo(() => queueItems().filter((item) => item.flag === 'pick'));
-  const rejects = createMemo(() => queueItems().filter((item) => item.flag === 'reject'));
-  createEffect(
-    on([id, mode], ([current, now]) => {
-      if (!current || now !== 'cull' || seen().has(current)) return;
-      setSeen((set) => new Set(set).add(current));
-    }),
-  );
+  const coverage = createCullCoverage({
+    active: () => mode() === 'cull' && !queueLoading(),
+    ids,
+    reviewing: review,
+    indexed: (target) => !FolderBrowser.isPlaceholder(target),
+    flush: (): Promise<boolean> => viewerMarks.flush(),
+    read: (targets, details) =>
+      execute<CullResponse>('asset.cull_marks', { ids: targets, include_items: details }),
+  });
+  const picks = () => coverage.review()?.picks ?? [];
+  const rejects = () => coverage.review()?.rejects ?? [];
   // Hydrate nearby filmstrip items across View, Cull, and Edit modes whenever the filmstrip is visible.
   const requested = new Set<string>();
   const slotId = createMemo(() => {
     const cur = id();
     if (!cur) return '';
-    if (ids().includes(cur)) return cur;
+    if (visits.includes(cur)) return cur;
     return variantToSlot()[cur] || cur;
   });
-  const index = createMemo(() => ids().indexOf(slotId()));
+  const index = createMemo(() => visits.position(slotId()));
   createEffect(
     on([ids, index, stripVisible, mode], ([list, at, stripOn, now]) => {
       if ((list.length <= 1 && now !== 'cull') || (!stripOn && now !== 'cull') || queueLoading())
@@ -465,16 +459,51 @@ export default function Viewer(props: {
       const currentId = id();
       const missing = list
         .slice(Math.max(0, at - 20), at + 21)
-        .filter((each) => each !== currentId && !items()[each] && !requested.has(each));
+        .filter((each) => each !== currentId && !FolderBrowser.isPlaceholder(each) && !items()[each] && !requested.has(each));
       for (const each of missing) {
         requested.add(each);
-        void execute<Asset>('asset.get', { id: each })
+        void viewerMarks.readAsset(each)
           .then((loaded) => remember([loaded]))
           .catch(() => requested.delete(each));
       }
     }),
   );
-  const history = createUndoHistory(200);
+  const history = props.session?.history ?? createUndoHistory(200);
+  const viewerMarks = createViewerMarks({
+    execute,
+    history,
+    session: props.session,
+    currentId: id,
+    get: (target) => {
+      const known = (asset()?.id === target ? asset() : undefined) ?? items()[target] ?? compareAssets()[target];
+      const slot = variantToSlot()[target] ?? target;
+      const variants = known?.variants ?? items()[slot]?.variants;
+      return known && variants ? { ...known, variants } : known;
+    },
+    patch: patchMarks,
+    publish: publishChange,
+    revisit: (target) => {
+      if (id() !== target && (visits.includes(target) || visits.includes(variantToSlot()[target])))
+        setId(target);
+    },
+    error: setError,
+  });
+  function receiveMarks(updates: MarkUpdate[]) {
+    // Projection patches only hydrated rows. Counts include unseen members too.
+    coverage.receive(updates.filter(({ id: target }) =>
+      !items()[target] && asset()?.id !== target && !compareAssets()[target],
+    ));
+    viewerMarks.receive(updates);
+  }
+  if (props.session) onCleanup(props.session.observe(receiveMarks));
+  onCleanup(observeMarks(receiveMarks));
+  const closeGuard = createViewerCloseGuard({
+    pendingMarks: viewerMarks.pending,
+    flushMarks: viewerMarks.flush,
+    pendingEdits: () => !!pendingSaveSnapshot || !!activeSavePromise,
+    flushEdits: flushEditSave,
+    report: (cause) => setError(errorMessage(cause)),
+  });
   const hud = createHud();
   let toggleVideoPlay: (() => void) | undefined;
   let toggleVideoMute: (() => void) | undefined;
@@ -502,7 +531,7 @@ export default function Viewer(props: {
       setViewerFramePoolLimit(plan.poolLimit);
       if (!current || compareIds().length || plan.ahead + plan.behind === 0) return;
       if (pending && current.kind !== 'video') return;
-      const position = ids().indexOf(slotId());
+      const position = index();
       if (position < 0) return;
       const browser = folder();
       const firstAhead = ids()[position + dir] ?? ids()[position - dir];
@@ -520,7 +549,7 @@ export default function Viewer(props: {
         (each) => !FolderBrowser.isPlaceholder(each) && items()[each]?.kind !== 'video',
       );
       if (!neighbours.length) return;
-      const isRemote = !!current.source_key;
+      const isRemote = networkAsset(current);
       const tier = isRemote ? plan.remoteTier : plan.localTier;
       const sourceKind: 'local' | 'remote' = isRemote ? 'remote' : 'local';
       const controller = new AbortController();
@@ -571,6 +600,9 @@ export default function Viewer(props: {
     if (srPreviewBypassedIds().has(cur.id)) return 1;
     return editRecipe().super_res.scale;
   });
+  createEffect(() => {
+    if (!editOpen() || !leftRailOpen()) setNavigatorFrame(undefined);
+  });
   const currentPreviewKey = createMemo(() => {
     const current = asset();
     const wantBase = cropMode() || editOpen();
@@ -586,6 +618,16 @@ export default function Viewer(props: {
     return current?.id === id() && current
       ? imageRequestKey(current, wantBase, effectiveRaw, activeSuperResScale())
       : false;
+  });
+  createEffect(() => {
+    if (mode() !== 'cull' || queueLoading()) return;
+    const shown = currentAsset();
+    if (!shown) return;
+    // An old frame, an offline error and a skipped placeholder are not visits.
+    const ready = shown.kind === 'video'
+      ? videoFrame() === shown.id
+      : !previewPending() && !previewFailed() && previewKey() === currentPreviewKey();
+    if (ready) visits.visit(slotId());
   });
   createEffect(
     on(focusKey, (key) => {
@@ -688,7 +730,26 @@ export default function Viewer(props: {
       scheduleToolbarSleep();
     }
   }
+  // A cached photo is already on screen while its catalog detail is loading.
+  // Keep titles in that same order and isolate window-manager errors from decoding.
+  let titleWrite = Promise.resolve();
+  let lastTitle = '';
+  createEffect(() => {
+    const current = asset();
+    if (!current || current.id !== id() || props.onClose) return;
+    const title = `${current.filename} — Lumen`;
+    if (title === lastTitle) return;
+    lastTitle = title;
+    document.title = title;
+    if (desktop) {
+      titleWrite = titleWrite
+        .then(() => getCurrentWindow().setTitle(title))
+        .catch(() => undefined);
+    }
+  });
+
   async function loadAsset(nextId: string) {
+    setMenu(undefined);
     const runningSr = srJob();
     if (runningSr && runningSr.assetId !== nextId) {
       srAbortController?.abort();
@@ -710,6 +771,7 @@ export default function Viewer(props: {
     setSelectedMaskId(null);
     setMaskOverlayVisible(false);
     setLiveHistogram(null);
+    setNavigatorFrame(undefined);
     setCropPreset('free');
     setCropSwapped(false);
     setEditSaveError('');
@@ -717,10 +779,7 @@ export default function Viewer(props: {
     const browser = folder();
     const known = !FolderBrowser.isPlaceholder(nextId) ? items()[nextId] : undefined;
     if (known) {
-      const pending = optimistic.get(nextId);
-      const immediate = pending
-        ? { ...known, rating: pending.rating, flag: pending.flag }
-        : known;
+      const immediate = viewerMarks.overlay(known);
       const rev = revisions.get(nextId) ?? immediate.preview_revision;
       const srcRev = sourceRevisions.get(nextId) ?? immediate.source_revision;
       setAsset({
@@ -756,14 +815,12 @@ export default function Viewer(props: {
         setId(opened.id);
         return;
       }
-      const loaded = await execute<Asset>('asset.get', { id: nextId });
-      const pending = optimistic.get(nextId);
-      const next = pending ? { ...loaded, rating: pending.rating, flag: pending.flag } : loaded;
+      const next = await viewerMarks.readAsset(nextId);
       remember([next]);
       if (token === request && id() === nextId) {
         // When navigating inside Edit mode with prefer_raw enabled, seamlessly step onto the paired RAW variant
         // while preserving the queue slot index so the counter and next/prev navigation never lose track.
-        const currentSlot = ids().includes(next.id) ? next.id : variantToSlot()[next.id] || next.id;
+        const currentSlot = visits.includes(next.id) ? next.id : variantToSlot()[next.id] || next.id;
         const userExplicitForSlot =
           explicitVariantChoice &&
           explicitVariantChoice.slotId === currentSlot &&
@@ -814,9 +871,6 @@ export default function Viewer(props: {
           pendingStartCropForId = null;
           setCropMode(true);
         }
-        document.title = `${next.filename} — Lumen`;
-        // Only a viewer window names itself; inside the library window the title stays.
-        if (desktop && !props.onClose) await getCurrentWindow().setTitle(document.title);
       }
     } catch (e) {
       if (pendingStartCropForId === nextId) pendingStartCropForId = null;
@@ -836,7 +890,7 @@ export default function Viewer(props: {
   );
   async function adoptFolder(startId: string) {
     try {
-      const start = await execute<Asset>('asset.get', { id: startId });
+      const start = await viewerMarks.readAsset(startId);
       const [listing, libraries] = await Promise.all([
         listFolder(start.path),
         execute<Library[]>('library.list').catch(() => [] as Library[]),
@@ -853,7 +907,7 @@ export default function Viewer(props: {
   }
   async function addFolderToLibraries() {
     const browser = folder();
-    const target = asset();
+    const target = currentAsset();
     if (!target) return;
     const root = browser?.listing.folder ?? target.path.replace(/[\\/][^\\/]+$/, '');
     const name = root.split(/[\\/]/).filter(Boolean).at(-1) || root;
@@ -866,7 +920,9 @@ export default function Viewer(props: {
     });
   }
   function moreMenu(event: MouseEvent) {
-    const target = asset();
+    const target = currentAsset();
+    if (!target || review()) return;
+    cancelPulse();
     const button = event.currentTarget as HTMLElement;
     const rect = button.getBoundingClientRect();
     const local = !!target && !target.source_key;
@@ -981,7 +1037,7 @@ export default function Viewer(props: {
             setEditingOverlay(true);
           },
         },
-        ...(local
+        ...(target && !networkAsset(target)
           ? [
               'separator' as const,
               {
@@ -990,7 +1046,7 @@ export default function Viewer(props: {
                 shortcut: '⌘⌫',
                 danger: true,
                 disabled: !!busy() || cropMode(),
-                onSelect: () => void trash([target!.id]),
+                onSelect: () => trashCurrent(target.id),
               },
             ]
           : []),
@@ -1007,7 +1063,7 @@ export default function Viewer(props: {
     if (!queue || queueDisposed || pageIndex < 0 || hydratedPages.has(pageIndex)) return;
     hydratedPages.add(pageIndex);
     try {
-      const page = await execute<AssetListResult>('asset.list', {
+      const page = await viewerMarks.readPage({
         ...queue.options,
         library_id: queue.library_id,
         limit: HYDRATE_PAGE_SIZE,
@@ -1037,106 +1093,119 @@ export default function Viewer(props: {
     }
   }
 
-  let cullMetadataHydrated = false;
   createEffect(
-    on([id, ids, mode], ([_currentId, list, currentMode]) => {
+    on([id, ids], () => {
       const pos = index();
       if (pos >= 0 && activeQueue) hydrateAround(pos);
-      if (currentMode === 'cull' && activeQueue && !cullMetadataHydrated && list.length > 0) {
-        cullMetadataHydrated = true;
-        void hydrateCullMetadata(activeQueue, list.length);
-      }
     }),
   );
 
-  async function hydrateCullMetadata(queue: CullQueue, totalIds: number) {
-    // Hydrate full metadata in the background for moderate culling queues so pick/reject
-    // counters and CullReview include pre-existing marks across the entire queue.
-    const cap = Math.min(totalIds, 5000);
-    for (let offset = 0; offset < cap; offset += 1000) {
-      if (queueDisposed || activeQueue !== queue) return;
-      try {
-        const page = await execute<AssetListResult>('asset.list', {
-          ...queue.options,
-          library_id: queue.library_id,
-          limit: 1000,
-          offset,
-        });
-        if (queueDisposed || activeQueue !== queue) return;
-        if (page?.items?.length) remember(page.items);
-        if (!page?.items?.length || offset + page.items.length >= page.total) break;
-      } catch {
-        break;
-      }
-    }
+  function unavailableQueue(reason: string) {
+    request++;
+    activeQueue = undefined;
+    batch(() => {
+      setReview(false);
+      setIds([]);
+      setId(undefined);
+      setAsset(undefined);
+      setPreviousFrame(undefined);
+      setLoading(false);
+      setError(reason);
+    });
   }
 
   async function adoptQueue(
     startId: string,
     seedIds: string[],
     queue?: CullQueue | null,
-    replaceRepresentativeId?: string,
   ) {
+    const replaceRepresentativeId = queue?.replace_representative_id;
+    setQueueLoading(!!queue);
+    if (workQueue(queue)) {
+      // A selected thumbnail can leave a work before either viewer mounts. Until
+      // the snapshot is valid there is no current asset, preview, or mark target.
+      try {
+        const resolved = await readWorkQueue(queue, startId, (params) =>
+          execute<AssetIdsResult>('asset.ids', params),
+        );
+        if (queueDisposed) return;
+        activeQueue = queue;
+        batch(() => {
+          setIds(resolved);
+          setId(startId);
+          setQueueLoading(false);
+        });
+      } catch (cause) {
+        if (queueDisposed) return;
+        batch(() => {
+          unavailableQueue('');
+          setWorkProblem(
+            errorMessage(cause) === WORK_PHOTO_GONE ? WORK_PHOTO_GONE : WORK_SCOPE_FAILED,
+          );
+          setQueueLoading(false);
+        });
+      }
+      return;
+    }
     setIds(viewerIds(startId, seedIds));
     if (!queue) return;
     activeQueue = queue;
     hydratedPages.clear();
-    cullMetadataHydrated = false;
-    // Freeze membership once: marks made in this session never remove images.
-    setQueueLoading(true);
+    // Freeze membership once. A seed can have left the filter while the viewer opened.
+    const strict = mode() === 'cull';
     try {
-      // Fast path: fetch every ordered, pair-collapsed ID in a single lightweight SQLite query
-      // so viewing or culling never hits a 200-item grid page wall or a 10k hydration stall.
       let fastIds: string[] | undefined;
+      let expected: number | undefined;
       try {
         const res = await execute<AssetIdsResult>('asset.ids', {
           ...queue.options,
           library_id: queue.library_id,
         });
-        if (Array.isArray(res?.ids) && res.ids.length > 0) {
+        if (Array.isArray(res?.ids)) {
+          expected = res.total;
           fastIds = replaceRepresentativeId
             ? res.ids.map((each) => (each === replaceRepresentativeId ? startId : each))
             : res.ids;
         }
       } catch {
-        fastIds = undefined;
+        // Older providers can still return a paged list.
       }
-
-      if (fastIds) {
-        const resolved = viewerIds(startId, fastIds);
-        setIds(resolved);
-        const startPos = resolved.indexOf(startId);
-        hydrateAround(startPos >= 0 ? startPos : 0);
-        if (mode() === 'cull' && !cullMetadataHydrated) {
-          cullMetadataHydrated = true;
-          void hydrateCullMetadata(queue, resolved.length);
-        }
-      } else {
-        setIds(
-          await snapshotQueue(
-            (command, params) => execute<AssetListResult>(command, params),
+      if (queueDisposed) return;
+      const resolved = fastIds
+        ? strict ? [...new Set(fastIds)] : viewerIds(startId, fastIds)
+        : await snapshotQueue(
+            (_, params) => viewerMarks.readPage(params),
             queue.library_id,
             queue.options,
             startId,
             remember,
-            (partial) => {
-              const mapped = replaceRepresentativeId
-                ? partial.map((each) => (each === replaceRepresentativeId ? startId : each))
-                : partial;
-              setIds(viewerIds(startId, mapped));
-            },
-          ),
-        );
+            strict ? undefined : (partial) => setIds(viewerIds(startId, partial)),
+            replaceRepresentativeId,
+            strict,
+          );
+      if (queueDisposed) return;
+      if (strict && fastIds && (resolved.length !== fastIds.length ||
+          (expected !== undefined && expected !== resolved.length)))
+        throw new Error('选片范围不完整，请返回图库缩小范围后重试。');
+      if (!resolved.length) {
+        unavailableQueue('当前选片范围已没有照片，请返回图库重新选择。');
+        return;
       }
+      batch(() => {
+        setIds(resolved);
+        if (!resolved.includes(id() ?? '')) setId(resolved[0]);
+      });
+      hydrateAround(Math.max(0, index()));
     } catch (e) {
-      setError(`无法载入选图队列，仅显示已打开的照片：${errorMessage(e)}`);
+      if (queueDisposed) return;
+      if (strict) unavailableQueue(`无法载入选片范围。${errorMessage(e)}`);
+      else setError(`无法载入选图队列，仅显示已打开的照片：${errorMessage(e)}`);
     } finally {
-      setQueueLoading(false);
+      if (!queueDisposed) setQueueLoading(false);
     }
   }
   onMount(() => {
     const previousFocus = document.activeElement as HTMLElement | null;
-    const previousTitle = document.title;
     // Single-letter shortcuts are active only while focus belongs to this viewer.
     container.focus({ preventScroll: true });
     if (props.initialAssetId) {
@@ -1144,15 +1213,15 @@ export default function Viewer(props: {
         props.initialAssetId,
         props.initialAssetIds || [],
         props.initialQueue,
-        props.initialReplaceRepresentativeId,
       );
     } else if (desktop)
       void viewerContext()
         .then((context) => {
+          if (queueDisposed) return;
           setMode(context.mode === 'cull' ? 'cull' : 'view');
-          setId(context.asset_id);
+          if (!workQueue(context.queue)) setId(context.asset_id);
           void adoptQueue(context.asset_id, context.asset_ids, context.queue);
-          if (context.from_file && context.asset_ids.length <= 1)
+          if (!workQueue(context.queue) && context.from_file && context.asset_ids.length <= 1)
             void adoptFolder(context.asset_id);
         })
         .catch((e) => {
@@ -1202,13 +1271,14 @@ export default function Viewer(props: {
       void getCurrentWindow()
         .onCloseRequested(async (event) => {
           const running = srJob();
+          if (!running && !closeGuard.pending()) return;
+          event.preventDefault();
           if (running) {
-            event.preventDefault();
             srAbortController?.abort();
             await cancelSuperRes(running.jobId).catch(() => undefined);
             setSrJob(null);
-            await getCurrentWindow().destroy().catch(() => undefined);
           }
+          await requestClose(() => getCurrentWindow().destroy());
         })
         .then((unlisten) => {
           if (viewerDisposed) {
@@ -1236,7 +1306,6 @@ export default function Viewer(props: {
       clearTimeout(timer);
       clearTimeout(toolbarTimer);
       clearTimeout(pulseTimer);
-      clearTimeout(noticeTimer);
       window.removeEventListener('storage', syncStorage);
       window.removeEventListener(VIEWER_PREFETCH_CHANGED_EVENT, syncStorage);
       window.removeEventListener('keydown', keyboard);
@@ -1247,11 +1316,10 @@ export default function Viewer(props: {
       request++;
       focusRequest++;
       if (props.onClose) previousFocus?.focus();
-      if (props.onClose) document.title = previousTitle;
     });
   });
   function move(direction: number) {
-    if (cropMode() || busy() || srJob() || (mode() === 'view' && optimistic.size > 0)) return;
+    if (cropMode() || busy() || srJob()) return;
     if (!asset() && loading() && mode() !== 'cull') return;
     const next = ids()[index() + direction];
     if (!next) return;
@@ -1277,168 +1345,83 @@ export default function Viewer(props: {
     pendingAdvance = undefined;
     advance?.();
   }
-  // Marks not yet confirmed by the catalog; a reload of that photo must not show stale values.
-  const optimistic = new Map<string, Mark>();
-  const markSeq = new Map<string, number>();
+  function patchMarks(updates: MarkUpdate[]) {
+    if (!updates.length) return;
+    coverage.receive(updates);
+    const patch = (map: Record<string, Asset>) => {
+      let next = map;
+      for (const update of updates) {
+        if (!map[update.id]) continue;
+        if (next === map) next = { ...map };
+        next[update.id] = { ...map[update.id], ...update };
+      }
+      return next;
+    };
+    batch(() => {
+      setItems(patch);
+      setCompareAssets(patch);
+      setAsset((previous) => {
+        if (!previous) return previous;
+        const update = updates.find((item) => item.id === previous.id);
+        return update ? { ...previous, ...update } : previous;
+      });
+    });
+  }
   let pulseSeq = 0;
-  async function markTarget(targetId: string): Promise<Mark | undefined> {
-    const pending = optimistic.get(targetId);
-    if (pending) return pending;
-    const current = asset();
-    if (current?.id === targetId) return markOf(current);
-    const compared = compareAssets()[targetId];
-    if (compared) return markOf(compared);
-    // Rapid keys can arrive before the next photo has loaded; read its marks directly.
-    return markOf(await execute<Asset>('asset.get', { id: targetId }));
-  }
-  function applyLocal(updated: Mark) {
-    const patch = (item: Asset): Asset => ({
-      ...item,
-      rating: updated.rating,
-      flag: updated.flag,
-      ...(updated.color_label !== undefined ? { color_label: updated.color_label } : {}),
-    });
-    const mirrorSlot = updated.id === id() && slotId() && slotId() !== updated.id ? slotId() : undefined;
-    setItems((map) => {
-      let nextMap = map;
-      if (map[updated.id]) {
-        nextMap = { ...nextMap, [updated.id]: patch(map[updated.id]) };
-      }
-      if (mirrorSlot && map[mirrorSlot]) {
-        nextMap = { ...nextMap, [mirrorSlot]: patch(map[mirrorSlot]) };
-      }
-      return nextMap;
-    });
-    setAsset((previous) =>
-      previous && previous.id === updated.id ? patch(previous) : previous,
-    );
-    setCompareAssets((map) =>
-      map[updated.id] ? { ...map, [updated.id]: patch(map[updated.id]) } : map,
-    );
-  }
-  async function persistMark(target: Mark, next: Mark, seq: number) {
-    const colorChanged =
-      next.color_label !== undefined && next.color_label !== (target.color_label ?? 'none');
-    const flagChanged = next.flag !== target.flag;
-    const ratingChanged = next.rating !== target.rating;
-    const changedCount = Number(colorChanged) + Number(flagChanged) + Number(ratingChanged);
-    const result =
-      changedCount > 1
-        ? await execute<Asset>('asset.mark_batch', {
-            ids: [next.id],
-            rating: next.rating,
-            flag: next.flag,
-            ...(next.color_label !== undefined ? { color_label: next.color_label } : {}),
-          }).then(() => execute<Asset>('asset.get', { id: next.id }))
-        : colorChanged
-          ? await execute<Asset>('asset.label', { id: next.id, color_label: next.color_label })
-          : flagChanged
-            ? await execute<Asset>('asset.flag', { id: next.id, flag: next.flag })
-            : await execute<Asset>('asset.rate', { id: next.id, rating: next.rating });
-    if (markSeq.get(next.id) === seq) {
-      await changed(
-        result,
-        colorChanged ? 'color_label' : flagChanged ? 'flag' : 'rating',
-      );
-    }
-  }
-  async function mark(
+  function mark(
     kind: 'rate' | 'rate_step' | 'flag' | 'color_label',
     value: number | Flag | ColorLabel,
     fromKeyboard = false,
   ) {
-    // Subsequent marks while the photo is still in its dwell window refine/combine on the
-    // current photo and restart the idle countdown before advancing.
-    cancelPulse();
     const targetId = id();
-    if (!targetId) return;
-    let before: Mark | undefined;
-    try {
-      before = await markTarget(targetId);
-    } catch (e) {
-      setError(`标记未保存：${errorMessage(e)}`);
+    // A key is bound to the selected ID, including an unresolved folder file.
+    // Pointer controls can still show the previous frame, so wait for a match.
+    if (!targetId || cropMode() || review() || (!fromKeyboard && !currentAsset())) return;
+    if (mode() === 'cull' && queueLoading()) {
+      if (fromKeyboard) hud.show('正在载入选片范围，请稍后再标记', 'info');
       return;
     }
-    if (!before || id() !== targetId) return;
     cancelPulse();
-    const resolvedRating =
-      kind === 'rate_step' ? stepRating(before.rating, value as 1 | -1) : (value as number);
-    const nextColor =
-      kind === 'color_label'
-        ? ((before.color_label ?? 'none') === value ? 'none' : (value as ColorLabel))
-        : before.color_label;
+    const culling = mode() === 'cull';
+    const browser = folder();
+    const request = kind === 'rate' ? { rating: value as number }
+      : kind === 'rate_step' ? { rating_delta: value as 1 | -1 }
+      : kind === 'flag' ? { flag: value as Flag }
+      : { color_label: value as ColorLabel };
+    const { target, label, done } = viewerMarks.submit(targetId, request, {
+      toggleColor: fromKeyboard && kind === 'color_label',
+      revisit: culling,
+      resolveId: browser && FolderBrowser.isPlaceholder(targetId)
+        ? async () => (await browser.resolve(targetId)).id
+        : undefined,
+    });
     const isRating = kind === 'rate' || kind === 'rate_step';
-    const next: Mark = isRating
-      ? { ...before, rating: resolvedRating }
-      : kind === 'flag'
-        ? { ...before, flag: value as Flag }
-        : { ...before, color_label: nextColor };
-    const unchanged =
-      next.rating === before.rating &&
-      next.flag === before.flag &&
-      (next.color_label ?? 'none') === (before.color_label ?? 'none');
-    applyLocal(next);
-    const position = ids().indexOf(slotId());
+    if (fromKeyboard) hud.show(label, isRating ? 'star' : 'flag');
+    if (!culling || (!fromKeyboard && kind === 'color_label')) return;
+    // Repeated keys refine the current photo and restart the idle dwell. Manual
+    // navigation and undo cancel it without waiting for catalog I/O.
+    const position = index();
     const modeNow = autoAdvanceMode();
     const shouldAdvance = cullView() !== 'compare' && modeNow !== 'off';
     const step = nextAfterMark(position, ids().length, shouldAdvance);
     const dwellMs = shouldAdvance
       ? AUTO_ADVANCE_MS[modeNow as AutoAdvanceSpeed]
       : CULL_MARK_ANIMATION_MS;
+    const key = ++pulseSeq;
     setPulse({
       kind: isRating ? 'rate' : 'flag',
-      value: String(isRating ? resolvedRating : kind === 'color_label' ? nextColor : value),
-      key: ++pulseSeq,
+      value: String(target.rating ?? target.color_label ?? target.flag),
+      key,
     });
-    const hudMark = isRating
-      ? { rating: resolvedRating }
-      : kind === 'flag'
-        ? { flag: value as Flag }
-        : { color_label: nextColor };
-    if (fromKeyboard) hud.show(markHudText(hudMark), isRating ? 'star' : 'flag');
-    let failed = false;
-    if (!unchanged) {
-      const previous = before;
-      const seq = (markSeq.get(targetId) ?? 0) + 1;
-      markSeq.set(targetId, seq);
-      optimistic.set(targetId, next);
-      history.push({
-        label: markHudText(hudMark),
-        ids: [targetId],
-        revert: () => revertMark(previous),
-      });
-      void persistMark(previous, next, seq)
-        .catch((e) => {
-          failed = true;
-          if (markSeq.get(targetId) === seq) applyLocal(previous);
-          setError(`标记未保存：${errorMessage(e)}`);
-          if (id() !== targetId && ids().includes(targetId)) setId(targetId);
-        })
-        .finally(() => {
-          if (optimistic.get(targetId) === next) optimistic.delete(targetId);
-        });
-    }
-    // Advance after the idle dwell expires, not on catalog I/O, so culling stays responsive.
+    void done.then((saved) => {
+      if (!saved && key === pulseSeq) cancelPulse();
+    });
     pendingAdvance = () => {
-      if (failed || id() !== targetId) return;
+      if (id() !== targetId) return;
       if (step.atEnd) setNotice('已到最后一张。');
       else if (step.index !== position) setId(ids()[step.index]);
     };
     pulseTimer = setTimeout(finishPulse, dwellMs);
-  }
-  async function revertMark(previous: Mark) {
-    const seq = (markSeq.get(previous.id) ?? 0) + 1;
-    markSeq.set(previous.id, seq);
-    optimistic.delete(previous.id);
-    const updated = await execute<Asset>('asset.mark_batch', {
-      ids: [previous.id],
-      rating: previous.rating,
-      flag: previous.flag,
-      color_label: previous.color_label ?? 'none',
-    }).then(() => execute<Asset>('asset.get', { id: previous.id }));
-    if (id() !== previous.id && ids().includes(previous.id)) setId(previous.id);
-    applyLocal(previous);
-    await changed(updated, 'flag');
   }
   /** Ctrl/⌘+Z in either mode, and the toast's undo button (`entry`). */
   async function undoLatest(entry?: UndoEntry) {
@@ -1451,11 +1434,15 @@ export default function Viewer(props: {
       const done = await history.undo(entry);
       if (done) hud.show(`已撤销：${done.label}`, 'history');
     };
-    if (entry?.toast || (!entry && history.peek()?.toast)) await action('正在放回原处…', run);
-    else
-      await run().catch((e) => {
-        setError(`撤销失败：${errorMessage(e)}`);
-      });
+    const target = entry ?? history.peek();
+    if (target?.toast && !history.undoing()) await action('正在放回原处…', run);
+    else {
+      try {
+        await closeGuard.track(run().then(() => true));
+      } catch (e) {
+        if (!history.showsFailure(e)) setError(`撤销失败：${errorMessage(e)}`);
+      }
+    }
   }
   function toggleMode() {
     if (srJob()) return;
@@ -1499,7 +1486,7 @@ export default function Viewer(props: {
     on(compareIds, (list) => {
       for (const compareId of list) {
         if (compareAssets()[compareId]) continue;
-        void execute<Asset>('asset.get', { id: compareId })
+        void viewerMarks.readAsset(compareId)
           .then((loaded) => setCompareAssets((map) => ({ ...map, [compareId]: loaded })))
           .catch(() => undefined);
       }
@@ -1515,7 +1502,7 @@ export default function Viewer(props: {
     return !!target?.metadata['Decode Status']?.includes('不可用');
   }
   function toggleRawMode(fromKeyboard = false) {
-    const target = asset();
+    const target = currentAsset();
     if (!target || cropMode()) return;
     if (target.kind === 'video') {
       if (fromKeyboard) hud.show('当前为视频文件，已使用流式播放', 'player-play');
@@ -1526,7 +1513,7 @@ export default function Viewer(props: {
       return;
     }
     if (target.source_key && !target.cache_pinned) {
-      if (fromKeyboard) hud.show('远端原片未下载，当前使用机内快览', 'cloud');
+      if (fromKeyboard) hud.show('在信息面板开启离线保留后可选择 RAW 显影', 'cloud');
       return;
     }
     if (rawUnavailable(target) || isRawFallback(target.id)) {
@@ -1536,7 +1523,7 @@ export default function Viewer(props: {
     const next = !preferRaw();
     setPreferRaw(next);
     if (fromKeyboard) {
-      hud.show(next ? '已切换至 RAW 原片' : '已切换至机内快览', next ? 'aperture' : 'camera');
+      hud.show(next ? '优先使用 RAW 显影' : '自动选择预览来源', next ? 'aperture' : 'camera');
     }
     activity();
   }
@@ -1594,8 +1581,22 @@ export default function Viewer(props: {
     else if (action.kind === 'escape') void escape();
     return true;
   }
-  async function closeImmediate() {
-    try {
+  function requestClose(finish: () => Promise<void>) {
+    const previous = history.offer();
+    return closeGuard.request(async () => {
+      // A standalone window owns its only undo receipt. If a move just
+      // completed, leave the new offer visible until an explicit second close.
+      const receipt = history.offer();
+      if (!props.onClose && receipt && receipt !== previous) return;
+      await finish();
+    });
+  }
+  async function close() {
+    if (srJob()) {
+      await cancelActiveSuperRes();
+      return;
+    }
+    await requestClose(async () => {
       if (props.onClose) {
         if (desktop && viewerEnteredFullscreen) {
           viewerEnteredFullscreen = false;
@@ -1604,21 +1605,7 @@ export default function Viewer(props: {
         }
         props.onClose();
       } else if (desktop) await getCurrentWindow().close();
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  }
-  async function close() {
-    const activeSr = srJob();
-    if (activeSr) {
-      await cancelActiveSuperRes();
-      return;
-    }
-    if (editOpen()) {
-      await flushEditSave();
-      exitEditModeImmediate();
-    }
-    await closeImmediate();
+    });
   }
   function openAiSettingsSafely() {
     if (!props.onOpenAiSettings || srJob()) return;
@@ -1701,6 +1688,7 @@ export default function Viewer(props: {
     }
   }
   function keyboard(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.key === 'Process') return;
     const activeSr = srJob();
     if (activeSr) {
       event.preventDefault();
@@ -1721,6 +1709,25 @@ export default function Viewer(props: {
     if (exportTargets() || originalExportPlan()) return;
     recoverFocus();
     if (!container.contains(document.activeElement)) return;
+    if (verifyingWork() || workProblem()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        void close();
+      } else if (event.key !== 'Tab' && ![' ', 'Enter'].includes(event.key)) {
+        event.preventDefault();
+        if (verifyingWork() && /^[0-9pxu]$/i.test(event.key))
+          hud.show('正在核实工作范围，请稍后再标记', 'info');
+      }
+      return;
+    }
+    if (review()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setReview(false);
+        container.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (
       (event.ctrlKey || event.metaKey) &&
       event.shiftKey &&
@@ -1728,7 +1735,7 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      if (asset() && asset()!.kind !== 'video' && !cropMode() && !busy()) {
+      if (currentAsset() && !cropMode() && !busy()) {
         void saveEditedWork();
       }
       return;
@@ -1741,7 +1748,7 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      const cur = asset();
+      const cur = currentAsset();
       if (cur && cur.kind !== 'video') {
         const active = activeRecipeSections(editRecipe()).filter((s) => s !== 'super_res');
         if (!active.length) {
@@ -1765,6 +1772,7 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
+      if (!currentAsset()) return;
       const clip = readRecipeClipboard();
       if (!clip) {
         setNotice('剪贴板中尚未复制调色参数');
@@ -1793,7 +1801,7 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      setAutoTriggerSeq((v) => v + 1);
+      if (currentAsset()) setAutoTriggerSeq((v) => v + 1);
       return;
     }
     if (
@@ -1804,7 +1812,9 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      void flushEditSave(true).then((ok) => ok && setNotice('无损编辑配方已同步保存'));
+      if (currentAsset()) {
+        void flushEditSave(true).then((ok) => ok && setNotice('无损编辑配方已同步保存'));
+      }
       return;
     }
     if (editingOverlay()) {
@@ -1822,14 +1832,7 @@ export default function Viewer(props: {
       !isTextEntry(event.target)
     ) {
       event.preventDefault();
-      if (asset() && !cropMode()) void trash([asset()!.id]);
-      return;
-    }
-    if (review()) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setReview(false);
-      }
+      if (!event.repeat && !event.altKey && !event.shiftKey) trashCurrent(id());
       return;
     }
     if (
@@ -2002,7 +2005,7 @@ export default function Viewer(props: {
       !cropMode()
     ) {
       event.preventDefault();
-      void flagPhoto(key === 'p' ? 'pick' : key === 'x' ? 'reject' : 'none', true);
+      mark('flag', key === 'p' ? 'pick' : key === 'x' ? 'reject' : 'none', true);
     } else if (key === 'd') setOverlayVisible((value) => !value);
     else if (key === 'z' && !event.shiftKey && !cropMode()) {
       event.preventDefault();
@@ -2037,18 +2040,14 @@ export default function Viewer(props: {
       void escape();
     } else if (/^[0-5]$/.test(key) && !cropMode() && !event.repeat) {
       event.preventDefault();
-      void rate(Number(key), true);
+      mark('rate', Number(key), true);
     } else if (ratingStepDelta(event) !== null && !cropMode() && !event.repeat) {
       event.preventDefault();
-      const current = asset();
-      if (current) {
-        const base = optimistic.get(current.id)?.rating ?? current.rating;
-        void rate(stepRating(base, ratingStepDelta(event)!), true);
-      }
+      mark('rate_step', ratingStepDelta(event)!, true);
     } else if (/^[6-9]$/.test(key) && !cropMode() && !event.repeat) {
       event.preventDefault();
       const color = keyToColorLabel(key);
-      if (color) void colorLabelPhoto(color, true);
+      if (color) mark('color_label', color, true);
     } else if (key === 'c' && event.shiftKey) toggleMode();
   }
   function toggleFocus() {
@@ -2065,9 +2064,9 @@ export default function Viewer(props: {
     setError('');
     setNotice('');
     try {
-      await run();
+      await closeGuard.track(run().then(() => !error()));
     } catch (e) {
-      setError(errorMessage(e));
+      if (!history.showsFailure(e)) setError(errorMessage(e));
     } finally {
       setBusy('');
       activity();
@@ -2100,7 +2099,7 @@ export default function Viewer(props: {
     };
     if (revision) revisions.set(updated.id, revision);
     if (sourceRevision !== undefined) sourceRevisions.set(updated.id, sourceRevision);
-    if (updated.id === id()) setAsset(updated);
+    if (updated.id === id()) setAsset(viewerMarks.overlay(updated));
     if (items()[updated.id]) remember([updated]);
     // Keep the queue slot's cached `variants` in sync when editing a companion half (e.g. JPG while RAW is slot)
     const mappedSlot = variantToSlot()[updated.id];
@@ -2110,7 +2109,7 @@ export default function Viewer(props: {
     // Effective Pair Representative promotion: ONLY promote a paired RAW over an unedited companion JPEG
     // (matching backend RAW-first priority in catalog/query.rs; never demote an edited RAW slot to JPG).
     if ((change === 'edit' || change === 'crop') && updated.has_edits && updated.kind === 'raw') {
-      if (mappedSlot && mappedSlot !== updated.id && ids().includes(mappedSlot)) {
+      if (mappedSlot && mappedSlot !== updated.id && visits.includes(mappedSlot)) {
         remember([updated]);
         setIds((list) => list.map((each) => (each === mappedSlot ? updated.id : each)));
         setVariantToSlot((prev) => {
@@ -2120,6 +2119,13 @@ export default function Viewer(props: {
         });
       }
     }
+    await publishChange(updated, change, revision);
+  }
+  async function publishChange(
+    updated: Asset,
+    change: 'rating' | 'flag' | 'color_label' | 'keywords' | 'crop' | 'edit' | 'refresh',
+    revision?: number,
+  ) {
     props.onAssetChanged?.(updated);
     // Inside the library window the owner already received the change directly.
     if (desktop && !props.onClose)
@@ -2139,61 +2145,93 @@ export default function Viewer(props: {
         setError('编辑已保存，但未能通知图库更新。请在图库使用“扫描更新”。');
       }
   }
-  async function librarySynced() {
+  async function librarySynced(libraryId?: string) {
     if (props.onTrashed) props.onTrashed();
-    else if (desktop && asset())
-      await emit('library-changed', { library_id: asset()!.library_id }).catch(() => undefined);
+    else if (desktop && libraryId)
+      await emit('library-changed', { library_id: libraryId }).catch(() => undefined);
   }
-  /** Moves photos to the system Trash and out of this viewer; the notice can put them back. */
-  async function trash(targets: string[]) {
-    if (!targets.length || busy()) return;
-    const before = ids();
-    const position = Math.max(0, before.indexOf(slotId() || ''));
-    let result: Awaited<ReturnType<typeof trashPhotos>> | undefined;
-    await action(`正在移到废纸篓：${targets.length} 张…`, async () => {
-      result = await trashPhotos(targets);
-    });
-    if (!result) return;
-    const summary = trashSummary(result);
-    if (summary.error) setError(summary.error);
-    if (!result.trashed.length) return;
-    const gone = new Set(result.trashed);
-    const remaining = before.filter((each) => !gone.has(each));
-    const browser = folder();
-    if (browser)
-      for (const each of gone) {
-        const at = browser.ids.indexOf(each);
-        if (at >= 0) browser.ids.splice(at, 1);
-      }
-    setIds(remaining);
-    history.forget(gone);
-    if (gone.has(id() || '')) {
-      const next = remaining[Math.min(position, remaining.length - 1)];
-      if (next) setId(next);
-      else {
-        setAsset(undefined);
-        setId(undefined);
-      }
+  function trashCurrent(expectedId: string | undefined) {
+    const eligible = () => {
+      const current = currentAsset();
+      return (
+        current &&
+        current.id === expectedId &&
+        !networkAsset(current) &&
+        !busy() &&
+        !cropMode() &&
+        !review() &&
+        !editingOverlay() &&
+        !srJob() &&
+        !viewerDisposed
+      );
+    };
+    const photo = currentAsset();
+    if (photo && photo.id === expectedId && networkAsset(photo)) {
+      setNotice('网络位置的照片不能移到本机废纸篓。可按 X 标记淘汰。');
+      return;
     }
-    const moved = result.trashed;
-    history.push({
-      label: `已把 ${targets.length} 张照片移到废纸篓。`,
-      toast: true,
-      ids: moved,
-      revert: async () => {
-        const restored = await restorePhotos(moved);
-        const back = new Set(restored.restored);
-        setIds((list) => before.filter((each) => back.has(each) || list.includes(each)));
-        const browser = folder();
-        if (browser) browser.ids.splice(0, browser.ids.length, ...ids());
-        if (!id() && restored.restored[0]) setId(before.find((each) => back.has(each)));
-        if (restored.failed.length)
-          setError(`${restored.failed.length} 张未能放回：${restored.failed[0].message}`);
-        else setNotice(`已放回 ${restored.restored.length} 个文件。`);
-        await librarySynced();
-      },
+    if (!photo || !expectedId || !eligible()) return;
+    const companions = snapshotCompanions([photo]);
+    cancelPulse();
+    void flushEditAndProceed(() => {
+      if (eligible()) return trash([expectedId], { companions });
     });
-    await librarySynced();
+  }
+  /** Preserve the order and folder context even when the last photo is removed. */
+  async function trash(targets: string[], scope: TrashScope) {
+    if (!targets.length || busy()) return;
+    await closeGuard.track(movePhotos(targets, scope));
+  }
+  async function movePhotos(targets: string[], scope: TrashScope) {
+    const before = ids().slice();
+    const previous = slotId();
+    const library = asset()?.library_id;
+    const browser = folder();
+    const requested = new Set(targets);
+    const next = afterRemoval(before, previous, requested);
+    const update = (order: string[], focus?: string) => {
+      if (browser && browser === folder()) browser.ids.splice(0, browser.ids.length, ...order);
+      setIds(order);
+      if (!focus) setAsset(undefined);
+      setId(focus);
+    };
+    update(before.filter((item) => !requested.has(item)), next);
+    const finish = reserveTrashUndo(history, targets, before.length, props.session);
+    let result: Awaited<ReturnType<typeof trashPhotos>> | undefined;
+    await action(`正在移到废纸篓（${targets.length} 张）…`, async () => {
+      if (!(await viewerMarks.flush())) throw new Error('标记未保存，已取消移到废纸篓。');
+      result = await trashPhotos(targets, scope);
+    });
+    if (!result) {
+      finish();
+      const message = error();
+      update(before, previous);
+      setError(message);
+      return false;
+    }
+    const summary = trashSummary(result);
+    const gone = new Set(result.trashed);
+    const current = id();
+    const focus = !current || current === next ? previous : current;
+    update(before.filter((each) => !gone.has(each)), afterRemoval(before, focus, gone));
+    finish(result, async (restored) => {
+      if (browser === folder()) {
+        const visible = new Set([...ids(), ...restored]);
+        const back = before.filter((each) => visible.has(each));
+        const focus = previous && visible.has(previous) && (!id() || id() === next)
+          ? previous
+          : id() ?? back[0];
+        update(back, focus);
+      }
+      await librarySynced(library);
+    });
+    if (summary.error) setError(summary.error);
+    if (scope.onlyRejected && result.failed.length) {
+      const refreshed = await viewerMarks.refreshFlags(result.failed.map((item) => item.id));
+      if (!refreshed) setError(`${summary.error} 部分标记未能刷新，请重新打开核对。`);
+    }
+    if (result.trashed.length) await librarySynced(library);
+    return !summary.error;
   }
   async function exportPicks(targets: string[]) {
     const directory = desktop ? await chooseDirectory('选择导出文件夹') : '';
@@ -2209,162 +2247,6 @@ export default function Viewer(props: {
       if (summary.error) setError(summary.error);
       else setNotice(summary.notice!);
     });
-  }
-  async function rate(rating: number, fromKeyboard = false) {
-    const target = asset();
-    if (!target || cropMode()) return;
-    const before = optimistic.get(target.id)?.rating ?? target.rating;
-    if (fromKeyboard) hud.show(markHudText({ rating }), 'star');
-    if (before === rating) return;
-    const currentFlag: Flag = (optimistic.get(target.id)?.flag ?? target.flag ?? 'none') as Flag;
-    const currentColor: ColorLabel =
-      (optimistic.get(target.id)?.color_label ?? target.color_label ?? 'none') as ColorLabel;
-    const next: Mark = {
-      id: target.id,
-      rating,
-      flag: currentFlag,
-      color_label: currentColor,
-    };
-    const seq = (markSeq.get(target.id) ?? 0) + 1;
-    markSeq.set(target.id, seq);
-    optimistic.set(target.id, next);
-    applyLocal(next);
-    history.push({
-      label: markHudText({ rating }),
-      ids: [target.id],
-      revert: async () => {
-        const revSeq = (markSeq.get(target.id) ?? 0) + 1;
-        markSeq.set(target.id, revSeq);
-        optimistic.delete(target.id);
-        const updated = await execute<Asset>('asset.rate', { id: target.id, rating: before });
-        applyLocal({
-          id: target.id,
-          rating: before,
-          flag: (updated.flag ?? currentFlag) as Flag,
-          color_label: (updated.color_label ?? currentColor) as ColorLabel,
-        });
-        await changed(updated, 'rating');
-      },
-    });
-    try {
-      const updated = await execute<Asset>('asset.rate', { id: target.id, rating });
-      if (markSeq.get(target.id) === seq) await changed(updated, 'rating');
-    } catch (e) {
-      if (markSeq.get(target.id) === seq) {
-        applyLocal({
-          id: target.id,
-          rating: before,
-          flag: currentFlag,
-          color_label: currentColor,
-        });
-      }
-      setError(`评级未保存：${errorMessage(e)}`);
-    } finally {
-      if (optimistic.get(target.id) === next) optimistic.delete(target.id);
-    }
-  }
-  async function flagPhoto(flag: Flag, fromKeyboard = false) {
-    const target = asset();
-    if (!target || cropMode()) return;
-    const before: Flag = (optimistic.get(target.id)?.flag ?? target.flag ?? 'none') as Flag;
-    if (fromKeyboard) hud.show(markHudText({ flag }), 'flag');
-    if (before === flag) return;
-    const currentRating = optimistic.get(target.id)?.rating ?? target.rating;
-    const currentColor: ColorLabel =
-      (optimistic.get(target.id)?.color_label ?? target.color_label ?? 'none') as ColorLabel;
-    const next: Mark = { id: target.id, rating: currentRating, flag, color_label: currentColor };
-    const seq = (markSeq.get(target.id) ?? 0) + 1;
-    markSeq.set(target.id, seq);
-    optimistic.set(target.id, next);
-    applyLocal(next);
-    history.push({
-      label: markHudText({ flag }),
-      ids: [target.id],
-      revert: async () => {
-        const revSeq = (markSeq.get(target.id) ?? 0) + 1;
-        markSeq.set(target.id, revSeq);
-        optimistic.delete(target.id);
-        const updated = await execute<Asset>('asset.flag', { id: target.id, flag: before });
-        applyLocal({
-          id: target.id,
-          rating: updated.rating,
-          flag: before,
-          color_label: (updated.color_label ?? currentColor) as ColorLabel,
-        });
-        await changed(updated, 'flag');
-      },
-    });
-    try {
-      const updated = await execute<Asset>('asset.flag', { id: target.id, flag });
-      if (markSeq.get(target.id) === seq) await changed(updated, 'flag');
-    } catch (e) {
-      if (markSeq.get(target.id) === seq) {
-        applyLocal({ id: target.id, rating: currentRating, flag: before, color_label: currentColor });
-      }
-      setError(`标记未保存：${errorMessage(e)}`);
-    } finally {
-      if (optimistic.get(target.id) === next) optimistic.delete(target.id);
-    }
-  }
-  async function colorLabelPhoto(color: ColorLabel, fromKeyboard = false) {
-    const target = asset();
-    if (!target || cropMode()) return;
-    const before: ColorLabel =
-      (optimistic.get(target.id)?.color_label ?? target.color_label ?? 'none') as ColorLabel;
-    const desired: ColorLabel = fromKeyboard && before === color ? 'none' : color;
-    if (fromKeyboard) hud.show(markHudText({ color_label: desired }), 'flag');
-    if (before === desired) return;
-    const currentRating = optimistic.get(target.id)?.rating ?? target.rating;
-    const currentFlag: Flag = (optimistic.get(target.id)?.flag ?? target.flag ?? 'none') as Flag;
-    const next: Mark = {
-      id: target.id,
-      rating: currentRating,
-      flag: currentFlag,
-      color_label: desired,
-    };
-    const seq = (markSeq.get(target.id) ?? 0) + 1;
-    markSeq.set(target.id, seq);
-    optimistic.set(target.id, next);
-    applyLocal(next);
-    history.push({
-      label: markHudText({ color_label: desired }),
-      ids: [target.id],
-      revert: async () => {
-        const revSeq = (markSeq.get(target.id) ?? 0) + 1;
-        markSeq.set(target.id, revSeq);
-        optimistic.delete(target.id);
-        const updated = await execute<Asset>('asset.label', {
-          id: target.id,
-          color_label: before,
-        });
-        applyLocal({
-          id: target.id,
-          rating: updated.rating,
-          flag: (updated.flag ?? 'none') as Flag,
-          color_label: before,
-        });
-        await changed(updated, 'color_label');
-      },
-    });
-    try {
-      const updated = await execute<Asset>('asset.label', {
-        id: target.id,
-        color_label: desired,
-      });
-      if (markSeq.get(target.id) === seq) await changed(updated, 'color_label');
-    } catch (e) {
-      if (markSeq.get(target.id) === seq) {
-        applyLocal({
-          id: target.id,
-          rating: currentRating,
-          flag: currentFlag,
-          color_label: before,
-        });
-      }
-      setError(`色标未保存：${errorMessage(e)}`);
-    } finally {
-      if (optimistic.get(target.id) === next) optimistic.delete(target.id);
-    }
   }
   const cropFrameDims = () => {
     const current = asset();
@@ -2417,9 +2299,9 @@ export default function Viewer(props: {
     // Strictly serialize in-flight saves so concurrent flush calls (e.g. debounce + photo switch)
     // can never overlap out of order.
     while (activeSavePromise) {
-      await activeSavePromise;
+      if (!(await activeSavePromise)) return false;
     }
-    const current = asset();
+    const current = currentAsset();
     const target =
       pendingSaveSnapshot ??
       (forceCurrent && current && current.kind !== 'video'
@@ -2485,7 +2367,7 @@ export default function Viewer(props: {
   }
 
   function enterEditMode(opts?: { startCrop?: boolean }) {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || busy()) return;
     if (mode() === 'cull') setMode('view');
     setInfo(false);
@@ -2499,7 +2381,7 @@ export default function Viewer(props: {
     ) {
       const rawVariant = current.variants.find((v) => v.kind === 'raw' && v.id !== current.id);
       if (rawVariant) {
-        const currentSlot = ids().includes(current.id)
+        const currentSlot = visits.includes(current.id)
           ? current.id
           : variantToSlot()[current.id] || current.id;
         setVariantToSlot((prev) => ({ ...prev, [rawVariant.id]: currentSlot }));
@@ -2529,7 +2411,7 @@ export default function Viewer(props: {
   }
 
   function toggleEditPanel() {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || busy() || srJob()) return;
     if (editOpen()) {
       void finishEditPanel();
@@ -2547,7 +2429,7 @@ export default function Viewer(props: {
       autoMeta?: AutoHistoryMeta | null;
     },
   ) {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video') return;
     const prev = editRecipe();
     const normalized = normalizeRecipe(next);
@@ -2612,6 +2494,11 @@ export default function Viewer(props: {
   }
 
   function handleSnapshotRestored(updated: Asset, snapName: string) {
+    if (updated.id !== currentAsset()?.id) {
+      // A restore that completed after navigation belongs to the old photo.
+      void changed(updated, 'edit');
+      return;
+    }
     clearTimeout(autoSaveTimer);
     autoSaveTimer = undefined;
     pendingSaveSnapshot = null;
@@ -2642,7 +2529,7 @@ export default function Viewer(props: {
   }
 
   function jumpToEditHistory(targetIdx: number) {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || srJob()) return;
     const hist = editHistory();
     if (targetIdx < 0 || targetIdx >= hist.length) return;
@@ -2679,7 +2566,7 @@ export default function Viewer(props: {
   }
 
   async function discardEditSession() {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || srJob()) return;
     const baseline = editSessionBaseline();
     if (recipesEqual(editRecipe(), baseline)) return;
@@ -2852,7 +2739,7 @@ export default function Viewer(props: {
   }
 
   async function requestSuperResScale(targetScale: SuperResScale) {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || busy() || srJob()) return;
     if (editRecipe().super_res.scale === targetScale && !srPreviewBypassedIds().has(current.id))
       return;
@@ -2871,17 +2758,17 @@ export default function Viewer(props: {
   }
 
   async function handleSuperResCacheMiss(scale: 2 | 4) {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || current.source_key || srJob()) return;
     await runSuperResPrepare(current, scale, 'cache_miss');
   }
 
   async function saveEditedWork() {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video' || busy()) return;
     if (editOpen()) {
       const ok = await flushEditSave();
-      if (!ok) return;
+      if (!ok || currentAsset()?.id !== current.id) return;
     }
     const prefs = readEditSavePreferences();
     const resolved = resolveSaveDestination(current, prefs, desktop);
@@ -2898,7 +2785,7 @@ export default function Viewer(props: {
   }
 
   async function resetAllEdits() {
-    const current = asset();
+    const current = currentAsset();
     if (!current || current.kind === 'video') return;
     setCropPreset('free');
     setCropSwapped(false);
@@ -2929,7 +2816,8 @@ export default function Viewer(props: {
   }
 
   function beginCrop() {
-    if (!asset() || asset()!.kind === 'video' || busy()) return;
+    const current = currentAsset();
+    if (!current || current.kind === 'video' || busy()) return;
     if (editOpen()) {
       const rec = editRecipe();
       setCrop({ ...(rec.geometry.crop || fullCrop) });
@@ -2942,15 +2830,16 @@ export default function Viewer(props: {
     enterEditMode({ startCrop: true });
   }
   async function saveCrop() {
-    if (!asset() || !validCrop(crop())) return;
+    const current = currentAsset();
+    if (!current || !validCrop(crop())) return;
     await action('保存裁剪…', async () => {
-      await changed(await execute<Asset>('asset.crop', { id: asset()!.id, ...crop() }), 'crop');
+      await changed(await execute<Asset>('asset.crop', { id: current.id, ...crop() }), 'crop');
       setCropMode(false);
       setNotice('裁剪配方已保存。');
     });
   }
   async function resetCrop() {
-    const target = asset();
+    const target = currentAsset();
     if (!target) return;
     await action('重置裁剪…', async () => {
       await changed(await execute<Asset>('asset.reset_crop', { id: target.id }), 'crop');
@@ -3006,7 +2895,7 @@ export default function Viewer(props: {
     }
   }
   async function exportImage() {
-    const target = asset();
+    const target = currentAsset();
     if (!target) return;
     await requestViewerOriginalExport([target.id]);
   }
@@ -3047,7 +2936,7 @@ export default function Viewer(props: {
     });
   }
   async function syncViewerXmp(mode: 'write' | 'read') {
-    const target = asset();
+    const target = currentAsset();
     if (!target) return;
     await action(mode === 'write' ? '正在写入 .xmp 伴随文件…' : '正在读取 .xmp 伴随文件…', async () => {
       const report = await execute<XmpSyncReport>(
@@ -3070,7 +2959,7 @@ export default function Viewer(props: {
     });
   }
   async function refreshOriginal() {
-    const target = asset();
+    const target = currentAsset();
     if (!target || !desktop) return;
     await action('正在重新读取原图…', async () => {
       setRefreshing(true);
@@ -3116,11 +3005,12 @@ export default function Viewer(props: {
       aria-modal={props.onClose ? true : undefined}
       aria-label="沉浸影像查看器"
     >
-      <Show when={editOpen() && leftRailOpen() && asset() && asset()!.kind !== 'video'}>
+      <Show when={editOpen() && leftRailOpen() && !loading() && asset() && asset()!.kind !== 'video'}>
         <EditLeftRail
           asset={asset()!}
           recipe={editRecipe()}
           viewport={photoViewport()}
+          surface={navigatorFrame()?.key === currentPreviewKey() ? navigatorFrame()?.surface : undefined}
           history={editHistory()}
           historyIndex={editHistoryIndex()}
           onJumpHistory={jumpToEditHistory}
@@ -3164,8 +3054,8 @@ export default function Viewer(props: {
           </Show>
           <div class="viewer-filename">
             <Show when={!info() || !asset()}>
-              <strong title={asset()?.path || asset()?.filename}>
-                {asset()?.filename || folder()?.nameOf(id() || '') || '影像查看器'}
+              <strong title={currentAsset()?.path || currentAsset()?.filename}>
+                {currentAsset()?.filename || folder()?.nameOf(id() || '') || (loading() ? '正在读取影像…' : '影像查看器')}
               </strong>
               <Show when={!editOpen() && asset() && describePairBadge(asset()!).isPair}>
                 {(() => {
@@ -3291,7 +3181,7 @@ export default function Viewer(props: {
               }
               shortcut={asset()?.kind === 'video' ? undefined : 'E'}
               pressed={editOpen()}
-              disabled={!asset() || asset()?.kind === 'video' || !!busy()}
+              disabled={!currentAsset() || asset()?.kind === 'video' || !!busy()}
               onClick={toggleEditPanel}
             />
             <IconButton
@@ -3307,6 +3197,7 @@ export default function Viewer(props: {
               icon="more"
               label="更多"
               aria-haspopup="menu"
+              disabled={!currentAsset()}
               onClick={moreMenu}
             />
             <IconButton
@@ -3347,55 +3238,12 @@ export default function Viewer(props: {
             </span>
             <button
               class="button small"
-              disabled={!!busy()}
+              disabled={!!busy() || !currentAsset()}
               onClick={() => void addFolderToLibraries()}
             >
               加入图片库
             </button>
             <button class="icon-button" aria-label="关闭提示" onClick={() => setOutside(false)}>
-              <Icon name="close" size={15} />
-            </button>
-          </div>
-        </Show>
-        <Show when={error()}>
-          <div class="viewer-alert error" role="alert">
-            <Icon name="info" />
-            <span>{error()}</span>
-            <button class="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
-              <Icon name="close" size={15} />
-            </button>
-          </div>
-        </Show>
-        <Show when={notice()}>
-          <div
-            class="viewer-alert success"
-            role="status"
-            onMouseEnter={() => {
-              noticePaused = true;
-              clearTimeout(noticeTimer);
-            }}
-            onMouseLeave={() => {
-              noticePaused = false;
-              scheduleNoticeDismiss();
-            }}
-          >
-            <Icon name="check" />
-            <span>{notice()}</span>
-            <Show when={noticeAction()}>
-              {(act) => (
-                <button
-                  type="button"
-                  class="button small viewer-alert-action"
-                  onClick={() => {
-                    act().onClick();
-                    clearNotice();
-                  }}
-                >
-                  {act().label}
-                </button>
-              )}
-            </Show>
-            <button class="icon-button" aria-label="关闭完成提示" onClick={clearNotice}>
               <Icon name="close" size={15} />
             </button>
           </div>
@@ -3412,7 +3260,8 @@ export default function Viewer(props: {
               visible={overlayVisible() && !cropMode()}
               editing={editingOverlay()}
               suppressHistogram={(info() || editOpen()) && !editingOverlay()}
-              deferHistogram={previewPending()}
+              previewKey={currentPreviewKey() || undefined}
+              deferHistogram={previewPending() || previewKey() !== currentPreviewKey()}
               onEditing={(value) => {
                 setEditingOverlay(value);
                 if (!value) container.focus({ preventScroll: true });
@@ -3420,22 +3269,16 @@ export default function Viewer(props: {
             />
           )}
         </Show>
-        <Show when={history.offer()} keyed>
-          {(entry) => (
-            <div class="viewer-alert success" role="status">
-              <Icon name="check" />
-              <span>{entry.label}</span>
-              <button
-                class="button small"
-                aria-keyshortcuts="Meta+Z Control+Z"
-                onClick={() => void undoLatest(entry)}
-              >
-                撤销 <kbd class="nl-kbd">⌘Z</kbd>
-              </button>
-            </div>
-          )}
-        </Show>
-        <hud.Host tone="viewer" />
+        <ViewerFeedback
+          notice={notice}
+          error={error()}
+          busy={!!busy()}
+          editing={editOpen() || cropMode()}
+          hud={hud}
+          history={history}
+          dismissError={() => setError('')}
+          undo={(entry) => void undoLatest(entry)}
+        />
         <Show when={compareIds().length}>
           <CompareStage
             ids={compareIds()}
@@ -3492,8 +3335,16 @@ export default function Viewer(props: {
                     </Show>
                     <span class="viewer-message over-placeholder">
                       <span class="spinner" />
-                      <span>正在读取影像…</span>
+                      <span>{verifyingWork() ? '正在核实工作范围…' : '正在读取影像…'}</span>
                     </span>
+                  </>
+                ) : workProblem() ? (
+                  <>
+                    <Icon name="photo" size={36} />
+                    <span role="alert">{workProblem()}</span>
+                    <Button onClick={close}>
+                      {props.onClose ? '返回图片库重新选择' : '关闭查看器'}
+                    </Button>
                   </>
                 ) : (
                   <>
@@ -3513,6 +3364,7 @@ export default function Viewer(props: {
                 fallback={
                   <VideoStage
                     asset={current()}
+                    onFrameReady={(target) => setVideoFrame(target)}
                     hasPrevious={!busy() && index() > 0}
                     hasNext={!busy() && index() < ids().length - 1}
                     onPrevious={() => move(-1)}
@@ -3599,7 +3451,7 @@ export default function Viewer(props: {
                   clippingEnabled={clippingEnabled()}
                   onToggleClipping={() => toggleClipping(false)}
                   cropAspect={cropAspect()}
-                  editActive={editOpen()}
+                  editActive={editOpen() && !loading()}
                   editRecipe={editRecipe()}
                   cropOverlay={cropOverlay()}
                   straightenActive={straightenActive()}
@@ -3646,6 +3498,7 @@ export default function Viewer(props: {
                     setNotice(`已采样中性灰白平衡：${temp} K / 色调 ${tint >= 0 ? `+${tint}` : tint}`);
                   }}
                   onLiveHistogram={setLiveHistogram}
+                  onNavigatorFrame={leftRailOpen() ? receiveNavigatorFrame : undefined}
                   onViewportChange={setPhotoViewport}
                   onRegisterViewportController={(ctrl) => {
                     viewportCtrl = ctrl;
@@ -3665,13 +3518,14 @@ export default function Viewer(props: {
                         state.asset.height !== current().height)
                     ) {
                       const inspected = state.asset;
+                      const pinned = current().cache_pinned ?? inspected.cache_pinned;
                       const enriched: Asset = {
                         ...current(),
                         width: inspected.width,
                         height: inspected.height,
                         metadata: inspected.metadata,
                         availability: inspected.availability,
-                        cache_pinned: inspected.cache_pinned,
+                        cache_pinned: pinned,
                       };
                       remember([enriched]);
                       setAsset(
@@ -3682,7 +3536,7 @@ export default function Viewer(props: {
                             height: inspected.height,
                             metadata: inspected.metadata,
                             availability: inspected.availability,
-                            cache_pinned: inspected.cache_pinned,
+                            cache_pinned: pinned,
                           },
                       );
                     }
@@ -3692,22 +3546,28 @@ export default function Viewer(props: {
             )}
           </Show>
         </Show>
-        <Show when={mode() === 'cull' && !compareIds().length && !cropMode() && asset()}>
+        <Show when={mode() === 'cull' && !review() && !compareIds().length && !cropMode() && asset()}>
           {(current) => (
             <CullBar
               asset={current()}
               total={ids().length}
-              seen={ids().filter((each) => seen().has(each)).length}
-              picks={picks().length}
-              rejects={rejects().length}
-              busy={!!busy()}
+              seen={visits.count()}
+              picks={coverage.counts()?.picks}
+              rejects={coverage.counts()?.rejects}
+              problem={coverage.problem()}
+              partial={coverage.partial()}
+              onRetry={coverage.retry}
+              busy={!!busy() || !currentAsset() || queueLoading()}
               hasStrip={!compareIds().length && ids().length > 1}
               stripVisible={stripVisible()}
               onToggleStrip={toggleStripVisible}
               onFlag={(flag) => void mark('flag', flag)}
               onRate={(rating) => void mark('rate', rating)}
-              onColorLabel={(color) => void colorLabelPhoto(color, false)}
-              onFinish={() => setReview(true)}
+              onColorLabel={(color) => mark('color_label', color)}
+              onFinish={() => {
+                cancelPulse();
+                setReview(true);
+              }}
               pulse={pulse()?.kind}
               position={queueLoading() ? undefined : Math.max(0, index() + 1)}
             />
@@ -3718,8 +3578,9 @@ export default function Viewer(props: {
             ids={ids()}
             items={items()}
             current={slotId()}
+            position={index()}
             mode={editOpen() ? 'edit' : mode() === 'cull' ? 'cull' : 'view'}
-            seen={seen()}
+            seen={visits.seen()}
             dirtySlotId={editOpen() && editSaving() ? slotId() : null}
             onSelect={(next) => {
               if (next === slotId() || srJob()) return;
@@ -3744,9 +3605,15 @@ export default function Viewer(props: {
       </Show>
       <Show when={review()}>
         <CullReview
+          scope={reviewScope(coverage.size(), activeQueue?.options)}
+          ready={!!coverage.review()}
+          problem={coverage.problem()}
+          progress={coverage.progress()}
+          partial={coverage.partial()}
+          onRetry={coverage.retry}
           picks={picks()}
           rejects={rejects()}
-          canTrash={!rejects().some((item) => item.source_key)}
+          canTrash={!rejects().some(networkAsset)}
           busy={!!busy()}
           onBack={() => {
             setReview(false);
@@ -3764,14 +3631,14 @@ export default function Viewer(props: {
             setExportTargets(targets);
           }}
           onExportOriginal={(targets) => void requestViewerOriginalExport(targets)}
-          onTrash={(targets) => {
+          onTrash={(reviewed) => {
             setReview(false);
             container.focus({ preventScroll: true });
-            void trash(targets);
+            void trash(reviewed.ids, reviewed);
           }}
         />
       </Show>
-      <Show when={editOpen() && asset() && asset()!.kind !== 'video'}>
+      <Show when={editOpen() && !loading() && asset() && asset()!.kind !== 'video'}>
         <EditPanel
           asset={asset()!}
           recipe={editRecipe()}
@@ -3793,9 +3660,11 @@ export default function Viewer(props: {
           autoTriggerSeq={autoTriggerSeq()}
           variants={asset()!.variants}
           onSwitchVariant={(variantId) => {
-            if (variantId === asset()!.id || srJob()) return;
+            const current = currentAsset();
+            if (!current || variantId === current.id || srJob()) return;
             const currentSlot = slotId();
             void flushEditAndProceed(() => {
+              if (currentAsset()?.id !== current.id) return;
               explicitVariantChoice = { slotId: currentSlot, variantId };
               setVariantToSlot((prev) => ({ ...prev, [variantId]: currentSlot }));
               setId(variantId);
@@ -3851,8 +3720,19 @@ export default function Viewer(props: {
       <Show when={info() && asset()}>
         <AssetInspector
           asset={asset()!}
-          busy={!!busy()}
-          deferHistogram={previewPending()}
+          busy={!!busy() || !currentAsset()}
+          loading={loading()}
+          previewKey={currentPreviewKey() || undefined}
+          rawUnavailable={rawUnavailable(asset()) || isRawFallback(asset()?.id)}
+          onOfflineChanged={(assetId, pinned) => {
+            const target = asset()?.id === assetId ? asset() : items()[assetId];
+            if (!target) return;
+            const updated = { ...target, cache_pinned: pinned };
+            if (asset()?.id === assetId) setAsset(updated);
+            remember([updated]);
+            void publishChange(updated, 'refresh');
+          }}
+          deferHistogram={previewPending() || previewKey() !== currentPreviewKey()}
           cropMode={cropMode()}
           crop={crop()}
           setCrop={setCrop}
@@ -3861,11 +3741,12 @@ export default function Viewer(props: {
           onSelectCropAspect={selectCropAspect}
           onSaveCrop={saveCrop}
           onResetCrop={resetCrop}
-          onRate={rate}
-          onColorLabel={(color) => void colorLabelPhoto(color, false)}
-          onKeywordsUpdated={(keywords) => {
-            const current = asset();
-            if (current) void changed({ ...current, keywords }, 'keywords');
+          onRate={(rating) => mark('rate', rating)}
+          onColorLabel={(color) => mark('color_label', color)}
+          onKeywordsUpdated={(assetId, keywords) => {
+            const displayed = currentAsset();
+            const target = displayed?.id === assetId ? displayed : items()[assetId];
+            if (target) return changed({ ...target, keywords }, 'keywords');
           }}
           onCrop={beginCrop}
           onExport={() => void saveEditedWork()}

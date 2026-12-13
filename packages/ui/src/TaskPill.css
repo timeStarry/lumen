@@ -101,6 +101,7 @@
 }
 .task-pill-row {
   display: grid;
+  min-width: 0;
   gap: var(--nl-s-1);
   padding: var(--nl-s-2);
   border: 1px solid var(--nl-line);
@@ -139,10 +140,13 @@
 }
 .task-pill-row-detail {
   margin: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
   color: var(--nl-text-2);
   font-size: var(--nl-t-11);
   font-variant-numeric: tabular-nums;
 }
 .task-pill-row.is-failed .task-pill-row-detail {
   color: var(--nl-reject);
+  user-select: text;
 }

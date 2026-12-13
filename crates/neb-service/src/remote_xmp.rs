@@ -3,6 +3,7 @@
 //! Original media files remain strictly read-only. Sidecars live beside each
 //! remote asset (`<stem>.xmp` or an existing companion `.xmp`) and preserve
 //! third-party Camera Raw (`crs:*`) and Dublin Core tags on every update.
+use super::import_sidecar::SidecarIndex;
 use super::*;
 use neb_core::{xmp, Asset};
 use neb_storage::{RemoteWriter, StorageBrowser};
@@ -13,10 +14,84 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Capture the caller's view before queuing or draining background work. A
+/// reconnect can reuse a storage id, but must never inherit outstanding writes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Connection {
+    id: String,
+    revision: String,
+}
+
+impl Connection {
+    fn capture<T>(
+        &self,
+        storage: &Mutex<StorageRegistry>,
+        snapshot: impl FnOnce(&StorageRegistry) -> Result<T>,
+    ) -> Result<T> {
+        storage
+            .lock()
+            .map_err(|_| anyhow!("Storage state unavailable"))?
+            .capture(&self.id, Some(&self.revision), snapshot)
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Binding {
+    library_id: String,
+    prefix: String,
+    paired: bool,
+    connection: Connection,
+}
+
+impl Binding {
+    fn check_library(&self, core: &Core) -> Result<()> {
+        let library = core.library(&self.library_id)?;
+        ensure!(
+            library.storage_id.as_deref() == Some(self.connection.id.as_str())
+                && library.source_prefix == self.prefix,
+            "E_CONFLICT: 图片库已重新绑定，请重新同步 XMP。"
+        );
+        Ok(())
+    }
+
+    fn check_target(&self, core: &Core, asset: &Asset) -> Result<()> {
+        self.check_library(core)?;
+        let key = asset
+            .source_key
+            .as_deref()
+            .context("Missing remote source")?;
+        let prefix = self.prefix.trim_matches('/');
+        ensure!(
+            asset.library_id == self.library_id
+                && (prefix.is_empty()
+                    || key
+                        .trim_start_matches('/')
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.starts_with('/')))
+                && core.remote_id_for_key(&self.library_id, key)?.as_deref()
+                    == Some(asset.id.as_str()),
+            "E_CONFLICT: 远端照片位置已变更，请重新同步 XMP。"
+        );
+        Ok(())
+    }
+
+    fn verify(&self, core: &Core, storage: &Mutex<StorageRegistry>, asset: &Asset) -> Result<()> {
+        self.check_target(core, asset)?;
+        self.connection.capture(storage, |_| Ok(()))
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct QueuedAsset {
+    id: String,
+    source_key: String,
+    binding: Arc<Binding>,
+}
+
 #[derive(Default)]
 struct QueueState {
-    queue: VecDeque<String>,
-    pending_keywords: HashMap<String, bool>,
+    queue: VecDeque<Arc<QueuedAsset>>,
+    pending_keywords: HashMap<Arc<QueuedAsset>, bool>,
     in_flight: usize,
     stop: bool,
 }
@@ -57,11 +132,11 @@ impl RemoteXmpSyncer {
         }
     }
 
-    pub(crate) fn enqueue(
+    fn enqueue(
         &self,
         core: &Arc<Core>,
         storage: &Arc<Mutex<StorageRegistry>>,
-        items: Vec<(String, bool)>,
+        items: Vec<(Arc<QueuedAsset>, bool)>,
     ) {
         if items.is_empty() {
             return;
@@ -134,7 +209,8 @@ fn worker_loop(
     state: Arc<Mutex<QueueState>>,
     notify: Arc<Condvar>,
 ) {
-    let mut writers: HashMap<String, RemoteWriter> = HashMap::new();
+    let mut writers = XmpWriters::new();
+    let mut dir_indexes = DirectoryIndexes::new();
     loop {
         let next_item = {
             let Ok(mut guard) = state.lock() else {
@@ -142,6 +218,7 @@ fn worker_loop(
             };
             while guard.queue.is_empty() && !guard.stop {
                 writers.clear();
+                dir_indexes.clear();
                 guard = match notify.wait(guard) {
                     Ok(g) => g,
                     Err(_) => return,
@@ -156,29 +233,36 @@ fn worker_loop(
             (id, force_keywords)
         };
 
-        let (asset_id, force_keywords) = next_item;
-        if core.xmp_auto_write().unwrap_or(false) {
-            if let Ok(asset) = core.asset(&asset_id) {
-                if asset.source_key.is_some() {
-                    if let Ok(library) = core.library(&asset.library_id) {
-                        if let Some(storage_id) = library.storage_id.as_deref() {
-                            if !writers.contains_key(storage_id) {
-                                if let Ok(writer) = storage
-                                    .lock()
-                                    .map_err(|_| anyhow!("Storage state unavailable"))
-                                    .and_then(|reg| reg.open_writer(storage_id))
-                                {
-                                    writers.insert(storage_id.to_owned(), writer);
-                                }
-                            }
-                            if let Some(writer) = writers.get(storage_id) {
-                                let _ = sync_remote_asset_xmp(writer, &asset, force_keywords);
-                            }
-                        }
-                    }
-                }
+        let (target, force_keywords) = next_item;
+        // Automatic sync is best effort. Preserve local marks on disconnection
+        // or a stale target and never migrate queued edits to a new connection.
+        let _ = (|| -> Result<()> {
+            let asset = core.asset(&target.id)?;
+            if !core.remote_xmp_auto_write()?
+                || asset.source_key.as_deref() != Some(target.source_key.as_str())
+            {
+                return Ok(());
             }
-        }
+            let binding = &target.binding;
+            binding.check_target(&core, &asset)?;
+            let (writer, browser) = xmp_writer(&mut writers, &storage, &binding.connection)?;
+            let verify = || {
+                ensure!(
+                    core.remote_xmp_auto_write()?,
+                    "Remote XMP auto-write disabled"
+                );
+                binding.verify(&core, &storage, &asset)
+            };
+            let index = directory_index(
+                &mut dir_indexes,
+                browser,
+                &binding.connection,
+                &target.source_key,
+                &verify,
+            )?;
+            sync_remote_asset_xmp(writer, &asset, force_keywords, index, None, verify)?;
+            Ok(())
+        })();
 
         if let Ok(mut guard) = state.lock() {
             guard.in_flight = guard.in_flight.saturating_sub(1);
@@ -193,18 +277,79 @@ fn parent_dir_of_key(key: &str) -> &str {
     key.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
+type Snapshots<T> = HashMap<Connection, Result<T, String>>;
+type XmpWriters = Snapshots<(RemoteWriter, StorageBrowser)>;
+type DirectoryIndexes = HashMap<(Connection, String), Result<SidecarIndex, String>>;
+
+/// Revalidate even a cached handle. No registry lock escapes into network I/O.
+fn snapshot<'a, T>(
+    cache: &'a mut Snapshots<T>,
+    storage: &Mutex<StorageRegistry>,
+    connection: &Connection,
+    open: impl FnOnce(&StorageRegistry, &str) -> Result<T>,
+) -> Result<&'a T> {
+    connection.capture(storage, |registry| {
+        cache
+            .entry(connection.clone())
+            .or_insert_with(|| open(registry, &connection.id).map_err(|e| format!("{e:#}")));
+        Ok(())
+    })?;
+    cache
+        .get(connection)
+        .expect("captured above")
+        .as_ref()
+        .map_err(|message| anyhow!("{message}"))
+}
+
+fn xmp_writer<'a>(
+    writers: &'a mut XmpWriters,
+    storage: &Mutex<StorageRegistry>,
+    connection: &Connection,
+) -> Result<&'a (RemoteWriter, StorageBrowser)> {
+    snapshot(writers, storage, connection, |registry, id| {
+        Ok((registry.open_writer(id)?, registry.open_browser(id)?))
+    })
+}
+
+/// Share one bounded, non-recursive listing per exact parent and connection.
+/// Remember failed listings too, so a denied folder doesn't trigger one
+/// network request per selected asset or fall back to a guessed write target.
+fn directory_index<'a>(
+    indexes: &'a mut DirectoryIndexes,
+    browser: &StorageBrowser,
+    connection: &Connection,
+    source_key: &str,
+    verify: &impl Fn() -> Result<()>,
+) -> Result<&'a mut SidecarIndex> {
+    let parent = parent_dir_of_key(source_key);
+    indexes
+        .entry((connection.clone(), parent.to_owned()))
+        .or_insert_with(|| {
+            index_remote_dir_sidecars(browser, parent, verify).map_err(|e| format!("{e:#}"))
+        })
+        .as_mut()
+        .map_err(|message| anyhow!("{message}"))
+}
+
 fn index_remote_dir_sidecars(
     browser: &StorageBrowser,
     parent_dir: &str,
-    max_pages: usize,
-) -> Option<HashMap<String, String>> {
+    verify: &impl Fn() -> Result<()>,
+) -> Result<SidecarIndex> {
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
-    let mut sidecars = HashMap::new();
-    for _ in 0..max_pages {
-        let page = browser.browse(parent_dir, 1000, cursor.as_deref()).ok()?;
+    let mut sidecars = SidecarIndex::default();
+    for _ in 0..64 {
+        if cursor.is_some() {
+            verify()?;
+        }
+        let page = browser
+            .browse(parent_dir, 1000, cursor.as_deref())
+            .map_err(|_| {
+                anyhow!("E_REMOTE: 无法核实照片所在目录的 XMP，请检查连接和目录列举权限后重试。")
+            })?;
         for entry in page.entries {
-            if entry.is_dir {
+            if entry.is_dir || parent_dir_of_key(&entry.key) != parent_dir {
                 continue;
             }
             let is_xmp = Path::new(&entry.key)
@@ -212,109 +357,57 @@ fn index_remote_dir_sidecars(
                 .and_then(|v| v.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"));
             if is_xmp {
-                sidecars.insert(entry.key.to_ascii_lowercase(), entry.key);
+                sidecars.insert(entry.key);
             }
         }
         match page.next_cursor {
-            None => return Some(sidecars),
+            None => return Ok(sidecars),
             Some(next) => {
-                if !seen_cursors.insert(next.clone()) {
-                    return None;
-                }
+                ensure!(
+                    seen_cursors.insert(next.clone()),
+                    "E_REMOTE: 目录分页重复，未能核实全部 XMP。"
+                );
                 cursor = Some(next);
             }
         }
     }
-    None
+    anyhow::bail!("E_LIMIT: 照片所在目录超过 64 页，未能核实全部 XMP。")
 }
 
-fn match_indexed_sidecar(
-    dir_sidecars: &HashMap<String, String>,
-    source_key: &str,
-) -> Option<String> {
-    let candidates = xmp::sidecar_candidates_for_key(source_key)?;
-    candidates
-        .into_iter()
-        .find_map(|cand| dir_sidecars.get(&cand.to_ascii_lowercase()).cloned())
-}
-
-fn find_remote_sidecar(
-    writer: &RemoteWriter,
-    source_key: &str,
-) -> Result<Option<(String, neb_storage::RemoteSidecar)>> {
-    let Some(candidates) = xmp::sidecar_candidates_for_key(source_key) else {
-        return Ok(None);
-    };
-    for candidate in candidates {
-        if let Some(sidecar) = writer.read_sidecar(&candidate, xmp::MAX_XMP_BYTES)? {
-            return Ok(Some((candidate, sidecar)));
-        }
-    }
-    Ok(None)
-}
-
-fn find_remote_sidecar_for_read(
-    browser: &StorageBrowser,
-    source_key: &str,
-    indexed_dir: Option<&HashMap<String, String>>,
-) -> Result<Option<(String, Vec<u8>)>> {
-    if let Some(dir_map) = indexed_dir {
-        let Some(matched_key) = match_indexed_sidecar(dir_map, source_key) else {
-            return Ok(None);
-        };
-        return Ok(browser
-            .read_sidecar(&matched_key, xmp::MAX_XMP_BYTES)?
-            .map(|bytes| (matched_key, bytes)));
-    }
-    let Some(candidates) = xmp::sidecar_candidates_for_key(source_key) else {
-        return Ok(None);
-    };
-    for candidate in candidates {
-        if let Some(bytes) = browser.read_sidecar(&candidate, xmp::MAX_XMP_BYTES)? {
-            return Ok(Some((candidate, bytes)));
-        }
-    }
-    Ok(None)
-}
-
-pub(crate) fn sync_remote_asset_xmp(
+fn sync_remote_asset_xmp(
     writer: &RemoteWriter,
     asset: &Asset,
     force_keywords: bool,
-) -> Result<Option<String>> {
-    sync_remote_asset_xmp_with_dir(writer, asset, force_keywords, None)
-}
-
-fn sync_remote_asset_xmp_with_dir(
-    writer: &RemoteWriter,
-    asset: &Asset,
-    force_keywords: bool,
-    indexed_dir: Option<&HashMap<String, String>>,
+    index: &mut SidecarIndex,
+    seen: Option<&mut HashSet<(String, String)>>,
+    verify: impl Fn() -> Result<()>,
 ) -> Result<Option<String>> {
     let Some(source_key) = asset.source_key.as_deref() else {
         return Ok(None);
     };
-    let existing = match indexed_dir {
-        Some(dir_map) => match match_indexed_sidecar(dir_map, source_key) {
-            Some(matched_key) => writer
-                .read_sidecar(&matched_key, xmp::MAX_XMP_BYTES)?
-                .map(|sidecar| (matched_key, sidecar)),
-            None => None,
-        },
-        None => find_remote_sidecar(writer, source_key)?,
+    let existing = index.resolve(source_key)?;
+    let target_key = existing
+        .map(str::to_owned)
+        .or_else(|| xmp::default_sidecar_key_for_write(source_key))
+        .context("E_INVALID: Remote key has no valid file stem")?;
+    if let Some(seen) = seen {
+        if !seen.insert((writer.location_id().to_owned(), target_key.clone())) {
+            return Ok(None);
+        }
+    }
+    let read_existing = || {
+        verify()?;
+        writer
+            .read_sidecar(&target_key, xmp::MAX_XMP_BYTES)?
+            .context("E_CONFLICT: 目录中的 XMP 已变动，请重新同步。")
     };
-    let target_key = match &existing {
-        Some((key, _)) => key.clone(),
-        None => xmp::default_sidecar_key_for_write(source_key)
-            .context("E_INVALID: Remote key has no valid file stem")?,
-    };
+    let mut current_sidecar = existing.map(|_| read_existing()).transpose()?;
     let kw_arg = if force_keywords || !asset.keywords.is_empty() {
         Some(asset.keywords.as_slice())
     } else {
         None
     };
 
-    let mut current_sidecar = existing.map(|(_, sidecar)| sidecar);
     for attempt in 0..2 {
         let existing_xml = match &current_sidecar {
             Some(sidecar) => {
@@ -344,10 +437,18 @@ fn sync_remote_asset_xmp_with_dir(
         };
         let etag = current_sidecar.as_ref().and_then(|s| s.etag.as_deref());
         let create_only = current_sidecar.is_none();
+        verify()?;
         match writer.write_sidecar(&target_key, &bytes, etag, create_only) {
-            Ok(()) => return Ok(Some(target_key)),
-            Err(err) if attempt == 0 && format!("{err:#}").contains("E_CONFLICT") => {
-                current_sidecar = writer.read_sidecar(&target_key, xmp::MAX_XMP_BYTES)?;
+            Ok(()) => {
+                index.insert(target_key.clone());
+                return Ok(Some(target_key));
+            }
+            // Only retry a known key with a fresh ETag. If creation collides
+            // with an unlisted file, never turn that into an overwrite.
+            Err(err)
+                if !create_only && attempt == 0 && format!("{err:#}").contains("E_CONFLICT") =>
+            {
+                current_sidecar = Some(read_existing()?);
             }
             Err(err) => return Err(err),
         }
@@ -356,37 +457,93 @@ fn sync_remote_asset_xmp_with_dir(
 }
 
 impl Service {
+    /// Pin the process-local revision before resolving even a large selection.
+    /// Refreshing first could silently redirect an old command to a new account.
+    fn xmp_revisions(&self) -> Result<HashMap<String, String>> {
+        Ok(self
+            .storage
+            .lock()
+            .map_err(|_| anyhow!("Storage state unavailable"))?
+            .list()
+            .into_iter()
+            .map(|config| (config.id, config.revision))
+            .collect())
+    }
+
+    fn xmp_bindings<'a>(
+        &self,
+        revisions: &HashMap<String, String>,
+        library_ids: impl Iterator<Item = &'a str>,
+    ) -> HashMap<String, Arc<Binding>> {
+        let mut bindings = HashMap::new();
+        for id in library_ids.collect::<HashSet<_>>() {
+            let Ok(library) = self.core.library(id) else {
+                continue;
+            };
+            let Some(storage_id) = library.storage_id else {
+                continue;
+            };
+            let Some(revision) = revisions.get(&storage_id) else {
+                continue;
+            };
+            bindings.insert(
+                id.to_owned(),
+                Arc::new(Binding {
+                    library_id: library.id,
+                    prefix: library.source_prefix,
+                    paired: library.pair_raw_jpeg,
+                    connection: Connection {
+                        id: storage_id,
+                        revision: revision.clone(),
+                    },
+                }),
+            );
+        }
+        bindings
+    }
+
     pub(crate) fn enqueue_remote_xmp_if_enabled(&self, ids: &[String], force_keywords: bool) {
-        if ids.is_empty() || !self.core.xmp_auto_write().unwrap_or(false) {
+        if ids.is_empty() || !self.core.remote_xmp_auto_write().unwrap_or(false) {
             return;
         }
+        let Ok(revisions) = self.xmp_revisions() else {
+            return;
+        };
         let expanded = self
             .core
             .expand_pair_members(ids)
             .unwrap_or_else(|_| ids.to_vec());
+        let targets: Vec<_> = expanded
+            .into_iter()
+            .filter_map(|id| {
+                let asset = self.core.asset(&id).ok()?;
+                Some((id, asset.library_id, asset.source_key?))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let bindings =
+            self.xmp_bindings(&revisions, targets.iter().map(|(_, lib, _)| lib.as_str()));
         let mut remote_items = Vec::new();
         let mut seen_pair_targets = HashSet::new();
-        for id in expanded {
-            if let Ok(asset) = self.core.asset(&id) {
-                if let Some(source_key) = asset.source_key.as_deref() {
-                    let paired = self
-                        .core
-                        .library(&asset.library_id)
-                        .map(|lib| lib.pair_raw_jpeg)
-                        .unwrap_or(false);
-                    if paired {
-                        if let Some(default_key) = xmp::default_sidecar_key_for_write(source_key) {
-                            if !seen_pair_targets.insert((
-                                asset.library_id.clone(),
-                                default_key.to_ascii_lowercase(),
-                            )) {
-                                continue;
-                            }
-                        }
+        for (id, library_id, source_key) in targets {
+            let Some(binding) = bindings.get(&library_id) else {
+                continue;
+            };
+            if binding.paired {
+                if let Some(default_key) = xmp::default_sidecar_key_for_write(&source_key) {
+                    if !seen_pair_targets.insert((library_id, default_key)) {
+                        continue;
                     }
-                    remote_items.push((id, force_keywords));
                 }
             }
+            let target = QueuedAsset {
+                id,
+                source_key,
+                binding: Arc::clone(binding),
+            };
+            remote_items.push((Arc::new(target), force_keywords));
         }
         if !remote_items.is_empty() {
             self.remote_xmp
@@ -405,6 +562,7 @@ impl Service {
             library_id: Option<String>,
         }
         let args: TargetArgs = serde_json::from_value(params)?;
+        let revisions = self.xmp_revisions();
         let library_wide = args.library_id.is_some();
         let assets = self
             .core
@@ -428,6 +586,10 @@ impl Service {
                 .dispatch("asset.xmp.write", json!({ "ids": local_ids }));
         }
 
+        let bindings = self.xmp_bindings(
+            &revisions?,
+            remote_assets.iter().map(|asset| asset.library_id.as_str()),
+        );
         // Drain pending auto-write items first so background writes never race manual sync.
         let _ = self.remote_xmp.flush(Duration::from_secs(10));
 
@@ -459,96 +621,37 @@ impl Service {
             }
         }
 
-        let mut writers: HashMap<String, Result<RemoteWriter, String>> = HashMap::new();
-        let mut browsers: HashMap<String, Option<StorageBrowser>> = HashMap::new();
-        let mut lib_storage: HashMap<String, Option<String>> = HashMap::new();
-        let mut dir_counts: HashMap<(String, String), usize> = HashMap::new();
-        for asset in &remote_assets {
-            let storage_id = match lib_storage.get(&asset.library_id) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let resolved = self
-                        .core
-                        .library(&asset.library_id)
-                        .ok()
-                        .and_then(|lib| lib.storage_id);
-                    lib_storage.insert(asset.library_id.clone(), resolved.clone());
-                    resolved
-                }
-            };
-            if let (Some(storage_id), Some(source_key)) = (storage_id, asset.source_key.as_deref())
-            {
-                let parent = parent_dir_of_key(source_key).to_owned();
-                *dir_counts.entry((storage_id, parent)).or_insert(0) += 1;
-            }
-        }
-
-        let mut dir_indexes: HashMap<(String, String), Option<HashMap<String, String>>> =
-            HashMap::new();
-        let mut seen_sidecars: HashSet<(String, String)> = HashSet::new();
+        let mut writers = XmpWriters::new();
+        let mut dir_indexes = DirectoryIndexes::new();
+        let mut seen_sidecars = HashSet::new();
 
         for asset in remote_assets {
-            let source_key = asset.source_key.as_deref().unwrap_or_default().to_owned();
-            let Some(storage_id) = lib_storage.get(&asset.library_id).cloned().flatten() else {
-                failed.push(json!({
-                    "id": asset.id,
-                    "path": source_key,
-                    "message": "E_NOT_FOUND: Remote library has no storage source",
-                }));
-                continue;
-            };
-            let parent = parent_dir_of_key(&source_key).to_owned();
-            let dir_key = (storage_id.clone(), parent.clone());
-            let count = dir_counts.get(&dir_key).copied().unwrap_or(0);
-            let indexed_dir = if library_wide || count >= 2 {
-                dir_indexes
-                    .entry(dir_key)
-                    .or_insert_with(|| {
-                        let browser = browsers
-                            .entry(storage_id.clone())
-                            .or_insert_with(|| {
-                                self.storage
-                                    .lock()
-                                    .ok()
-                                    .and_then(|reg| reg.open_browser(&storage_id).ok())
-                            })
-                            .as_ref()?;
-                        let max_pages = if library_wide || count >= 4 { 64 } else { 2 };
-                        index_remote_dir_sidecars(browser, &parent, max_pages)
-                    })
-                    .as_ref()
-            } else {
-                None
-            };
-
-            let dedup_target = indexed_dir
-                .and_then(|map| match_indexed_sidecar(map, &source_key))
-                .or_else(|| xmp::default_sidecar_key_for_write(&source_key));
-            if let Some(target_key) = dedup_target {
-                if !seen_sidecars.insert((storage_id.clone(), target_key.to_ascii_lowercase())) {
-                    skipped += 1;
-                    continue;
-                }
-            }
-
-            let writer_res = writers.entry(storage_id.clone()).or_insert_with(|| {
-                self.storage
-                    .lock()
-                    .map_err(|_| "Storage state unavailable".to_owned())
-                    .and_then(|reg| reg.open_writer(&storage_id).map_err(|e| format!("{e:#}")))
-            });
-            let writer = match writer_res {
-                Ok(writer) => writer,
-                Err(message) => {
-                    failed.push(json!({
-                        "id": asset.id,
-                        "path": source_key,
-                        "message": message,
-                    }));
-                    continue;
-                }
-            };
-            match sync_remote_asset_xmp_with_dir(writer, &asset, true, indexed_dir) {
+            let source_key = asset.source_key.as_deref().unwrap_or_default();
+            let outcome = (|| -> Result<Option<String>> {
+                let binding = bindings
+                    .get(&asset.library_id)
+                    .context("E_CONFLICT: 远端连接已变更，请重新同步 XMP。")?;
+                binding.check_target(&self.core, &asset)?;
+                let (writer, browser) =
+                    xmp_writer(&mut writers, &self.storage, &binding.connection)?;
+                let verify = || binding.verify(&self.core, &self.storage, &asset);
+                let index = directory_index(
+                    &mut dir_indexes,
+                    browser,
+                    &binding.connection,
+                    source_key,
+                    &verify,
+                )?;
+                sync_remote_asset_xmp(
+                    writer,
+                    &asset,
+                    true,
+                    index,
+                    Some(&mut seen_sidecars),
+                    verify,
+                )
+            })();
+            match outcome {
                 Ok(Some(_)) => written += 1,
                 Ok(None) => skipped += 1,
                 Err(error) => failed.push(json!({
@@ -573,7 +676,8 @@ impl Service {
             library_id: Option<String>,
         }
         let args: TargetArgs = serde_json::from_value(params)?;
-        let library_wide = args.library_id.is_some();
+        let revisions = self.xmp_revisions();
+
         let assets = self
             .core
             .resolve_xmp_assets(args.ids.as_deref(), args.library_id.as_deref())?;
@@ -600,6 +704,10 @@ impl Service {
             return Ok(value);
         }
 
+        let bindings = self.xmp_bindings(
+            &revisions?,
+            remote_assets.iter().map(|asset| asset.library_id.as_str()),
+        );
         // Drain pending auto-write items first so stale remote sidecars do not clobber fresh marks.
         let _ = self.remote_xmp.flush(Duration::from_secs(10));
 
@@ -617,101 +725,55 @@ impl Service {
             }
         }
 
-        let mut browsers: HashMap<String, Result<StorageBrowser, String>> = HashMap::new();
-        let mut lib_storage: HashMap<String, Option<String>> = HashMap::new();
-        let mut dir_counts: HashMap<(String, String), usize> = HashMap::new();
-        for asset in &remote_assets {
-            let storage_id = match lib_storage.get(&asset.library_id) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let resolved = self
-                        .core
-                        .library(&asset.library_id)
-                        .ok()
-                        .and_then(|lib| lib.storage_id);
-                    lib_storage.insert(asset.library_id.clone(), resolved.clone());
-                    resolved
-                }
-            };
-            if let (Some(storage_id), Some(source_key)) = (storage_id, asset.source_key.as_deref())
-            {
-                let parent = parent_dir_of_key(source_key).to_owned();
-                *dir_counts.entry((storage_id, parent)).or_insert(0) += 1;
-            }
-        }
-
-        let mut dir_indexes: HashMap<(String, String), Option<HashMap<String, String>>> =
-            HashMap::new();
-        let mut sidecar_cache: HashMap<(String, String), Vec<u8>> = HashMap::new();
-        let mut pending_updates = Vec::new();
+        let mut browsers = Snapshots::<StorageBrowser>::new();
+        let mut dir_indexes = DirectoryIndexes::new();
+        let mut sidecar_cache: HashMap<(Connection, String), Vec<u8>> = HashMap::new();
+        let mut pending_updates: HashMap<String, Vec<_>> = HashMap::new();
 
         for asset in remote_assets {
-            let source_key = asset.source_key.as_deref().unwrap_or_default().to_owned();
-            let Some(storage_id) = lib_storage.get(&asset.library_id).cloned().flatten() else {
-                failed.push(json!({
-                    "id": asset.id,
-                    "path": source_key,
-                    "message": "E_NOT_FOUND: Remote library has no storage source",
-                }));
-                continue;
-            };
-            let browser_res = browsers.entry(storage_id.clone()).or_insert_with(|| {
-                self.storage
-                    .lock()
-                    .map_err(|_| "Storage state unavailable".to_owned())
-                    .and_then(|reg| reg.open_browser(&storage_id).map_err(|e| format!("{e:#}")))
-            });
-            let browser = match browser_res {
-                Ok(browser) => browser,
-                Err(message) => {
-                    failed.push(json!({
-                        "id": asset.id,
-                        "path": source_key,
-                        "message": message,
-                    }));
-                    continue;
-                }
-            };
-            let parent = parent_dir_of_key(&source_key).to_owned();
-            let dir_key = (storage_id.clone(), parent.clone());
-            let count = dir_counts.get(&dir_key).copied().unwrap_or(0);
-            let indexed_dir = if library_wide || count >= 2 {
-                dir_indexes
-                    .entry(dir_key)
-                    .or_insert_with(|| {
-                        let max_pages = if library_wide || count >= 4 { 64 } else { 2 };
-                        index_remote_dir_sidecars(browser, &parent, max_pages)
-                    })
-                    .as_ref()
-            } else {
-                None
-            };
-
-            let loaded = if let Some(matched_key) =
-                indexed_dir.and_then(|map| match_indexed_sidecar(map, &source_key))
-            {
-                let cache_key = (storage_id.clone(), matched_key.clone());
+            let source_key = asset.source_key.as_deref().unwrap_or_default();
+            let loaded = (|| -> Result<Option<Vec<u8>>> {
+                let binding = bindings
+                    .get(&asset.library_id)
+                    .context("E_CONFLICT: 远端连接已变更，请重新同步 XMP。")?;
+                binding.check_target(&self.core, &asset)?;
+                let browser = snapshot(
+                    &mut browsers,
+                    &self.storage,
+                    &binding.connection,
+                    StorageRegistry::open_browser,
+                )?;
+                let verify = || binding.verify(&self.core, &self.storage, &asset);
+                let index = directory_index(
+                    &mut dir_indexes,
+                    browser,
+                    &binding.connection,
+                    source_key,
+                    &verify,
+                )?;
+                let Some(key) = index.resolve(source_key)? else {
+                    return Ok(None);
+                };
+                let cache_key = (binding.connection.clone(), key.to_owned());
                 if let Some(cached) = sidecar_cache.get(&cache_key) {
-                    Ok(Some((matched_key, cached.clone())))
-                } else {
-                    match browser.read_sidecar(&matched_key, xmp::MAX_XMP_BYTES) {
-                        Ok(Some(bytes)) => {
-                            sidecar_cache.insert(cache_key, bytes.clone());
-                            Ok(Some((matched_key, bytes)))
-                        }
-                        Ok(None) => Ok(None),
-                        Err(e) => Err(e),
-                    }
+                    return Ok(Some(cached.clone()));
                 }
-            } else {
-                find_remote_sidecar_for_read(browser, &source_key, indexed_dir)
-            };
+                verify()?;
+                let bytes = browser.read_sidecar(key, xmp::MAX_XMP_BYTES)?;
+                if let Some(bytes) = &bytes {
+                    sidecar_cache.insert(cache_key, bytes.clone());
+                }
+                Ok(bytes)
+            })();
 
             match loaded {
-                Ok(Some((_, bytes))) => match xmp::parse_xmp_bytes(&bytes) {
+                Ok(Some(bytes)) => match xmp::parse_xmp_bytes(&bytes) {
                     Ok(sidecar) => {
                         if let Some(update) = neb_core::compute_xmp_update(&asset, sidecar) {
-                            pending_updates.push(update);
+                            pending_updates
+                                .entry(asset.library_id.clone())
+                                .or_default()
+                                .push(((asset.id.clone(), source_key.to_owned()), update));
                         } else {
                             skipped += 1;
                         }
@@ -731,8 +793,28 @@ impl Service {
             }
         }
 
-        let (remote_updated, _) = self.core.apply_xmp_updates(pending_updates)?;
-        updated += remote_updated;
+        // A GET may have been in flight during reconnection. Recheck under
+        // the storage lock through the local-only commit, independently per library.
+        for (library_id, group) in pending_updates {
+            let binding = &bindings[&library_id];
+            let (members, updates): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+            let outcome = binding.connection.capture(&self.storage, |_| {
+                binding.check_library(&self.core)?;
+                self.core.apply_xmp_updates(updates)
+            });
+            match outcome {
+                Ok((count, _)) => updated += count,
+                Err(error) => {
+                    for (id, path) in members {
+                        failed.push(json!({
+                            "id": id,
+                            "path": path,
+                            "message": format!("{error:#}"),
+                        }));
+                    }
+                }
+            }
+        }
 
         Ok(json!({
             "updated": updated,

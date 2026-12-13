@@ -239,6 +239,15 @@ fn webdav_publishes_once_verifies_and_never_overwrites() {
     assert_eq!(check.write_capability, "verified", "{:?}", check.error);
     assert!(check.leftover.is_none());
     assert_eq!(registry.write_capability(&id), WriteCapability::Verified);
+    assert_eq!(
+        registry.write_capability_at(&id, "untested"),
+        WriteCapability::Unverified
+    );
+    assert_eq!(
+        writer.capability_at("/untested/"),
+        WriteCapability::Unverified
+    );
+    assert_eq!(writer.capability_at(""), WriteCapability::Verified);
     assert_eq!(keys(&server).len(), 1, "probe object must be removed");
 }
 
@@ -590,7 +599,11 @@ fn probe_at_prefix_handles_nas_virtual_root_and_existing_shared_folder() {
         reg.write_capability_at(&id, "Z30"),
         WriteCapability::Verified
     );
-    assert_eq!(reg.write_capability(&id), WriteCapability::Verified);
+    assert_eq!(reg.write_capability(&id), WriteCapability::Unverified);
+    assert_eq!(
+        reg.write_capability_at(&id, ""),
+        WriteCapability::Unverified
+    );
     // Another unprobed sibling share remains Unverified until checked.
     assert_eq!(
         reg.write_capability_at(&id, "other_share"),

@@ -1,0 +1,106 @@
+.import-scan {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 880px);
+  margin-inline: auto;
+  gap: var(--nl-s-4);
+  padding-block: clamp(var(--nl-s-4), 7vh, var(--nl-s-10));
+  font-variant-numeric: tabular-nums;
+}
+.import-scan-head,
+.import-scan-meter {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--nl-s-3);
+}
+.import-scan-head {
+  flex-wrap: wrap;
+}
+.import-scan-head h2 {
+  margin: 0;
+  font-size: var(--nl-t-22);
+  font-weight: var(--nl-weight-heading);
+  text-wrap: balance;
+}
+.import-scan-count {
+  display: block;
+  margin-top: var(--nl-s-2);
+  color: var(--nl-text-2);
+}
+.import-scan-meter .nl-progress {
+  flex: 1;
+}
+.import-scan-meter span,
+.import-scan-files > span {
+  color: var(--nl-text-2);
+  font-size: var(--nl-t-12);
+}
+.import-scan-detail {
+  display: grid;
+  gap: var(--nl-s-2);
+  grid-template-columns: minmax(0, 1fr);
+  color: var(--nl-text-2);
+}
+.import-scan-detail > span,
+.import-scan-files li > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  user-select: text;
+}
+.import-scan-detail > span {
+  min-height: var(--nl-s-4);
+  font-size: var(--nl-t-12);
+  color: var(--nl-text-3);
+}
+.import-scan-detail p {
+  margin: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.import-scan-away {
+  display: grid;
+  gap: var(--nl-s-1);
+  margin-top: var(--nl-s-2);
+  padding: var(--nl-s-4);
+  border-radius: var(--nl-r-md);
+  background: var(--nl-raised);
+  color: var(--nl-text-2);
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+.import-scan-away strong {
+  color: var(--nl-text);
+  font-weight: var(--nl-weight-heading);
+}
+.import-scan-files {
+  display: grid;
+  gap: var(--nl-s-3);
+  margin-top: var(--nl-s-4);
+  padding-top: var(--nl-s-4);
+  border-top: 1px solid var(--nl-line);
+}
+.import-scan-files ul {
+  display: grid;
+  gap: var(--nl-s-3);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 196px), 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.import-scan-files li {
+  display: flex;
+  align-items: center;
+  gap: var(--nl-s-2);
+  color: var(--nl-text-2);
+  font-size: var(--nl-t-12);
+  min-width: 0;
+}
+.import-scan-files strong {
+  color: var(--nl-text);
+  font-size: var(--nl-t-14);
+  font-weight: var(--nl-weight-heading);
+}

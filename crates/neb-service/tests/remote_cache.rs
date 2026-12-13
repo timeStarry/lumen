@@ -1,3 +1,5 @@
+mod cached_preview;
+
 use neb_core::PreviewTier;
 use neb_service::Service;
 use serde_json::{json, Value};
@@ -34,6 +36,7 @@ struct Server {
     requests: Arc<Mutex<Vec<Request>>>,
     photo: Arc<Mutex<Vec<u8>>>,
     filename: Arc<Mutex<String>>,
+    full_status: Arc<Mutex<&'static str>>,
     ranges: Arc<AtomicBool>,
     download_gate: Arc<(Mutex<DownloadGate>, Condvar)>,
     offline: Arc<AtomicBool>,
@@ -50,6 +53,8 @@ impl Server {
         let served_photo = photo.clone();
         let filename = Arc::new(Mutex::new("photo.ppm".to_owned()));
         let served_filename = filename.clone();
+        let full_status = Arc::new(Mutex::new("200 OK"));
+        let served_status = full_status.clone();
         let ranges = Arc::new(AtomicBool::new(false));
         let served_ranges = ranges.clone();
         let download_gate = Arc::new((Mutex::new(DownloadGate::default()), Condvar::new()));
@@ -67,6 +72,7 @@ impl Server {
                 let recorded = recorded.clone();
                 let served_photo = served_photo.clone();
                 let served_filename = served_filename.clone();
+                let served_status = served_status.clone();
                 let served_ranges = served_ranges.clone();
                 let unavailable = unavailable.clone();
                 let served_gate = served_gate.clone();
@@ -136,7 +142,7 @@ impl Server {
                     // Deliberately emulate a server that ignores Range. The
                     // range reader must reject this response; only an allowed
                     // full-file fallback may consume it.
-                    ("200 OK", "image/x-portable-pixmap", photo.as_slice())
+                    (*served_status.lock().unwrap(), "image/x-portable-pixmap", photo.as_slice())
                 };
                 let range_header = range.map(|(start,end)|format!("Content-Range: bytes {start}-{end}/{}\r\n",photo.len())).unwrap_or_default();
                 let reply = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{range_header}ETag: \"synthetic-v1\"\r\nConnection: close\r\n\r\n", body.len());
@@ -166,6 +172,7 @@ impl Server {
             requests,
             photo,
             filename,
+            full_status,
             ranges,
             download_gate,
             offline,
@@ -298,6 +305,84 @@ fn migrate(service: &Service, destination: &Path) -> Value {
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn original_export_rejects_partial_or_empty_responses_for_unknown_length_assets() {
+    let data = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let path = output.path().join("remote.ppm");
+    let server = Server::new();
+    server.photo.lock().unwrap().clear();
+    let service = Service::open(data.path()).unwrap();
+    let (_, asset) = remote_library(&service, &server);
+    assert_eq!(asset["size"], 0);
+    let export = || {
+        service.execute(
+            "asset.export_original",
+            json!({"id":asset["id"], "destination":path}),
+        )
+    };
+    for (status, bytes) in [
+        ("204 No Content", &b""[..]),
+        ("206 Partial Content", &PHOTO[..4]),
+        ("200 OK", &b""[..]),
+    ] {
+        *server.full_status.lock().unwrap() = status;
+        *server.photo.lock().unwrap() = bytes.to_vec();
+        let error = export().unwrap_err();
+        assert!(matches!(error.code, "E_IO" | "E_CONFLICT"), "{error:?}");
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+    }
+    *server.photo.lock().unwrap() = PHOTO.to_vec();
+    assert_eq!(export().unwrap()["bytes"], PHOTO.len());
+    assert_eq!(fs::read(&path).unwrap(), PHOTO);
+    let gets = server.full_gets();
+    assert_eq!(export().unwrap_err().code, "E_EXISTS");
+    assert_eq!(server.full_gets(), gets);
+    assert_eq!(stats(&service)["usage"]["originals_bytes"], 0);
+}
+
+#[test]
+fn original_export_and_cache_reject_a_wrong_same_size_indexed_revision() {
+    use sha2::{Digest, Sha256};
+    let data = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    let service = Service::open(data.path()).unwrap();
+    let (_, asset) = remote_library(&service, &server);
+    let id = asset["id"].as_str().unwrap();
+    let catalog = neb_core::Core::open(data.path().join("catalog")).unwrap();
+    let version = catalog.asset_fingerprint(id).unwrap();
+    let digest = hex::encode(Sha256::digest(PHOTO));
+    assert!(catalog
+        .record_asset_sha256(id, &version, PHOTO.len() as u64, &digest)
+        .unwrap());
+    server.photo.lock().unwrap()[PHOTO.len() - 1] ^= 0xff;
+    let path = output.path().join("remote.ppm");
+    for command in ["asset.export_original", "asset.fetch_original"] {
+        let error = service
+            .execute(command, json!({"id":id, "destination":path}))
+            .unwrap_err();
+        assert_eq!(error.code, "E_CHECKSUM", "{error:?}");
+    }
+    assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+    assert_eq!(stats(&service)["usage"]["originals_bytes"], 0);
+    let changed = server.photo.lock().unwrap().clone();
+    service.execute("asset.refresh", json!({"id":id})).unwrap();
+    assert_eq!(
+        catalog.asset_sha256(id).unwrap(),
+        Some(hex::encode(Sha256::digest(&changed)))
+    );
+    let requests = server.full_gets();
+    service
+        .execute(
+            "asset.export_original",
+            json!({"id":id, "destination":path}),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), changed);
+    assert_eq!(server.full_gets(), requests);
 }
 
 #[test]
@@ -446,6 +531,9 @@ fn pin_prune_budget_and_migration_preserve_catalog_edits_and_offline_access() {
         service.execute("library.list", json!({})).unwrap()[0]["id"],
         library["id"]
     );
+    // Measure only the offline reopen. Any previous sidecar queue must be
+    // settled before the baseline, independently of machine scheduling.
+    assert!(service.flush_remote_xmp(Duration::from_secs(10)));
     let count = server.count();
     drop(service);
     server.offline.store(true, Ordering::SeqCst);
@@ -528,10 +616,18 @@ fn rescanned_remote_size_replaces_stale_ordinary_original() {
 
 #[test]
 fn pinned_snapshot_survives_remote_changes_until_explicit_refresh() {
+    use sha2::{Digest, Sha256};
     let data = tempfile::tempdir().unwrap();
     let server = Server::new();
     let service = Service::open(data.path()).unwrap();
     let (library, asset) = remote_library(&service, &server);
+    let id = asset["id"].as_str().unwrap();
+    let catalog = neb_core::Core::open(data.path().join("catalog")).unwrap();
+    let version = catalog.asset_fingerprint(id).unwrap();
+    let digest = hex::encode(Sha256::digest(PHOTO));
+    assert!(catalog
+        .record_asset_sha256(id, &version, PHOTO.len() as u64, &digest)
+        .unwrap());
     preview(&service, &asset["id"]);
     let first_jpeg = service
         .preview_image(asset["id"].as_str().unwrap(), PreviewTier::T512, true)
@@ -541,10 +637,20 @@ fn pinned_snapshot_survives_remote_changes_until_explicit_refresh() {
     service
         .execute("asset.offline.set", json!({"id":asset["id"],"pinned":true}))
         .unwrap();
+    let pinned_snapshot = catalog.original_snapshot(id).unwrap().unwrap();
     *server.photo.lock().unwrap() = CHANGED_PHOTO.to_vec();
     service
         .execute("library.scan", json!({"library_id":library["id"]}))
         .unwrap();
+    let requests = server.count();
+    service
+        .execute("asset.offline.set", json!({"id":id,"pinned":true}))
+        .unwrap();
+    assert_eq!(server.count(), requests);
+    assert_eq!(
+        catalog.original_snapshot(id).unwrap().unwrap(),
+        pinned_snapshot
+    );
     service
         .execute("asset.rate", json!({"id":asset["id"],"rating":4}))
         .unwrap();
@@ -573,6 +679,19 @@ fn pinned_snapshot_survives_remote_changes_until_explicit_refresh() {
     );
     assert_eq!(snapshot["asset"]["size"], PHOTO.len());
     assert_eq!(snapshot["asset"]["cache_update_available"], true);
+    assert_eq!(
+        catalog.original_snapshot(id).unwrap().unwrap()["_cache_sha256"],
+        digest
+    );
+    assert!(snapshot["asset"].get("_cache_sha256").is_none());
+    let pinned_export = data.path().join("offline-copy.ppm");
+    service
+        .execute(
+            "asset.export_original",
+            json!({"id":asset["id"], "destination":pinned_export}),
+        )
+        .unwrap();
+    assert_eq!(fs::read(pinned_export).unwrap(), PHOTO);
     assert_eq!(snapshot["asset"]["rating"], 4);
     assert_eq!(snapshot["asset"]["crop"], recipe);
     assert_eq!(
@@ -602,6 +721,50 @@ fn pinned_snapshot_survives_remote_changes_until_explicit_refresh() {
         stats(&service)["usage"]["pinned_bytes"],
         CHANGED_PHOTO.len()
     );
+}
+
+#[test]
+fn missing_pinned_video_never_falls_back_to_remote_head_or_get() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    *server.filename.lock().unwrap() = "clip.mp4".into();
+    *server.photo.lock().unwrap() = b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom".to_vec();
+    let service = Service::open(data.path()).unwrap();
+    let (_, asset) = remote_library(&service, &server);
+    let id = asset["id"].as_str().unwrap();
+    service
+        .execute("asset.offline.set", json!({"id":id,"pinned":true}))
+        .unwrap();
+    let manager = neb_core::CacheManager::open(
+        data.path().join("catalog/catalog.sqlite3"),
+        data.path().join("remote-cache"),
+    )
+    .unwrap();
+    let lease = manager.acquire_original(id).unwrap().unwrap();
+    let path = lease.path().to_path_buf();
+    drop(lease);
+    // Lose only the test fixture. The cache root and its pin still exist.
+    fs::rename(&path, data.path().join("detached.mp4")).unwrap();
+    let requests = server.count();
+    for head in [true, false] {
+        let error = service.read_media(id, None, head).unwrap_err();
+        assert!(
+            error.message.starts_with("E_CACHE_PIN_MISSING"),
+            "{error:?}"
+        );
+        let error = service
+            .open_media_stream(id, None, head)
+            .err()
+            .expect("pin is missing");
+        assert!(
+            error.message.starts_with("E_CACHE_PIN_MISSING"),
+            "{error:?}"
+        );
+    }
+    assert!(service
+        .execute("asset.offline.set", json!({"id":id,"pinned":true}))
+        .is_err());
+    assert_eq!(server.count(), requests);
 }
 
 #[test]
@@ -980,6 +1143,48 @@ fn large_remote_raw_keeps_small_range_preview_and_far_exif_without_downloading_o
 }
 
 #[test]
+fn sensor_histogram_does_not_fall_back_to_a_cached_remote_camera_histogram() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    *server.filename.lock().unwrap() = "camera.nef".into();
+    *server.photo.lock().unwrap() = large_raw_with_preview(0);
+    server.ranges.store(true, Ordering::SeqCst);
+    let service = Service::open(data.path()).unwrap();
+    service
+        .execute("cache.policy.set", json!({"preview_policy":"manual"}))
+        .unwrap();
+    let (_, asset) = remote_library(&service, &server);
+    let id = asset["id"].as_str().unwrap();
+    let camera = service
+        .execute("asset.histogram", json!({"id":id}))
+        .unwrap();
+    assert_eq!(camera["source"], "remote_embedded_jpeg");
+    let count = server.count();
+    assert_ne!(
+        service.preview_etag(id, PreviewTier::P2560, false).unwrap(),
+        service
+            .preview_etag_with_mode(id, PreviewTier::P2560, false, true)
+            .unwrap()
+    );
+    let error = service
+        .execute("asset.histogram", json!({"id":id,"prefer_raw":true}))
+        .unwrap_err();
+    assert_eq!(error.code, "E_DOWNLOAD_REQUIRED");
+    let invalid = service
+        .execute("asset.histogram", json!({"id":id,"prefer_raw":"yes"}))
+        .unwrap_err();
+    assert_eq!(invalid.code, "E_INVALID");
+    assert_eq!(
+        service
+            .execute("asset.histogram", json!({"id":id}))
+            .unwrap()["source"],
+        camera["source"]
+    );
+    assert_eq!(server.count(), count);
+    assert_eq!(server.full_gets(), 0);
+}
+
+#[test]
 fn genuine_range_budget_exhaustion_requires_explicit_original_download() {
     let data = tempfile::tempdir().unwrap();
     let server = Server::new();
@@ -1283,6 +1488,8 @@ fn camera_mpf_jpeg_serves_grid_and_viewer_via_http_range_without_full_get() {
     assert_eq!(t512["width"], 512);
     assert_eq!(t512["asset"]["width"], 3600);
     assert_eq!(t512["asset"]["height"], 2400);
+    assert_eq!(t512["coordinate_mapping"]["full_width"], 3600);
+    assert_eq!(t512["coordinate_mapping"]["full_height"], 2400);
     assert_eq!(t512["asset"]["metadata"]["Make"], "SonyCamera");
     assert_eq!(server.full_gets(), 0);
 
@@ -1352,4 +1559,42 @@ fn stale_asset_lock_files_are_swept_on_clean_service_startup_and_etag_creates_no
         after_etag_count, 0,
         "preview_etag must not create per-asset lock files"
     );
+}
+
+#[test]
+fn forced_refresh_replaces_a_digest_recorded_during_the_first_get() {
+    use sha2::{Digest, Sha256};
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    let service = Arc::new(Service::open(data.path()).unwrap());
+    let (_, asset) = remote_library(&service, &server);
+    let id = asset["id"].as_str().unwrap();
+    let catalog = neb_core::Core::open(data.path().join("catalog")).unwrap();
+    let previous = catalog.asset_fingerprint(id).unwrap();
+    assert!(catalog.asset_sha256(id).unwrap().is_none());
+
+    let mut current = PHOTO.to_vec();
+    *current.last_mut().unwrap() ^= 0xff;
+    *server.photo.lock().unwrap() = current.clone();
+    server.pause_original();
+    let copy = Arc::clone(&service);
+    let params = json!({"id":id});
+    let read = thread::spawn(move || copy.execute("asset.refresh", params));
+    server.wait_for_original();
+    // The older fingerprint reader reaches the same compare-and-swap as
+    // FingerprintContext::run after the refresh has committed to the GET.
+    let old_hash = hex::encode(Sha256::digest(PHOTO));
+    let recorded = catalog.record_asset_sha256(id, &previous, PHOTO.len() as u64, &old_hash);
+    server.resume_original();
+    assert!(recorded.unwrap());
+    read.join().unwrap().unwrap();
+    assert_eq!(server.full_gets(), 1);
+    assert_eq!(
+        catalog.asset_sha256(id).unwrap(),
+        Some(hex::encode(Sha256::digest(&current)))
+    );
+    assert!(catalog.original_revision_current(id).unwrap());
+    assert!(!catalog
+        .record_asset_sha256(id, &previous, PHOTO.len() as u64, &old_hash)
+        .unwrap());
 }

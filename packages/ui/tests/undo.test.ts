@@ -54,6 +54,18 @@ describe('undo history', () => {
     expect(order).toEqual(['c', 'b']);
   });
 
+  it('bounds retained members, preserves an oversized last action and expires an evicted toast', async () => {
+    const history = createUndoHistory(10, 4);
+    const revert = vi.fn(async () => {});
+    history.push({ label: 'a', toast: true, ids: ['1', '2'], revert });
+    history.push({ label: 'b', weight: 3, revert });
+    expect(history.size).toBe(1);
+    expect(history.offer()).toBeUndefined();
+    history.push({ label: 'c', weight: 9, revert });
+    expect(history.size).toBe(1);
+    expect((await history.undo())?.label).toBe('c');
+  });
+
   it('remove drops a failed action without reverting it', async () => {
     const history = createUndoHistory();
     let reverted = false;
@@ -63,6 +75,45 @@ describe('undo history', () => {
     expect(history.size).toBe(0);
     expect(history.offer()).toBeUndefined();
     expect(reverted).toBe(false);
+  });
+
+  it('retries in the library when the viewer closes during an undo', async () => {
+    const history = createUndoHistory();
+    let fail!: () => void;
+    const viewer = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          fail = () => reject(new Error('offline'));
+        }),
+    );
+    const library = vi.fn(async () => {});
+    const entry = { label: 'viewer mark', revert: viewer };
+    history.push(entry);
+    const pending = history.undo();
+    history.transfer(new WeakMap([[entry, library]]));
+    fail();
+    await expect(pending).rejects.toThrow('offline');
+    await history.undo();
+    expect(viewer).toHaveBeenCalledOnce();
+    expect(library).toHaveBeenCalledOnce();
+    expect(history.size).toBe(0);
+  });
+
+  it('a rejected write never blocks the next accepted action in the same window', async () => {
+    const history = createUndoHistory();
+    const order: string[] = [];
+    const first = history.ordered(async () => {
+      order.push('grid');
+      await Promise.resolve();
+      order.push('failure');
+      throw new Error('readonly');
+    });
+    const second = history.ordered(async () => {
+      order.push('viewer');
+    });
+    await expect(first).rejects.toThrow('readonly');
+    await second;
+    expect(order).toEqual(['grid', 'failure', 'viewer']);
   });
 
   it('a failed revert stays available to retry', async () => {
@@ -117,4 +168,102 @@ describe('mark helpers', () => {
     expect(markHudText({ rating: 0 })).toBe('清除星级');
     expect(markHudText({ flag: 'reject' })).toBe('淘汰');
   });
+});
+
+it('deferring one conflicted mark preserves an expired trash receipt and the retry', async () => {
+  vi.useFakeTimers();
+  try {
+    const history = createUndoHistory();
+    const restore = vi.fn(async () => {});
+    const conflict = new Error('conflict');
+    const trash = { label: 'trash', toast: true, revert: restore };
+    const mark = {
+      label: 'stars',
+      revert: vi.fn().mockRejectedValueOnce(conflict).mockResolvedValueOnce(undefined),
+    };
+    history.push(trash);
+    vi.advanceTimersByTime(UNDO_TOAST_MS);
+    history.push(mark);
+    expect(history.offer()).toBeUndefined();
+    expect(history.deferFailed(mark)).toBe(false);
+    await expect(history.undo()).rejects.toBe(conflict);
+    expect(history.failure()?.canDefer).toBe(true);
+    expect(history.deferFailed(trash)).toBe(false);
+    expect(history.deferFailed(mark)).toBe(true);
+    expect(history.peek()).toBe(trash);
+    expect(history.size).toBe(2);
+    expect(restore).not.toHaveBeenCalled();
+    expect(await history.undo()).toBe(trash);
+    expect(restore).toHaveBeenCalledOnce();
+    expect(await history.undo()).toBe(mark);
+    expect(mark.revert).toHaveBeenCalledTimes(2);
+    expect(history.failure()).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('an expired failure notice cannot change a replacement entry or a new window history', async () => {
+  const history = createUndoHistory(1);
+  const entry = { label: 'mark', revert: vi.fn().mockRejectedValue(new Error('offline')) };
+  history.push(entry);
+  await expect(history.undo()).rejects.toThrow('offline');
+  expect(history.failure()?.canDefer).toBe(false);
+  history.dismissFailure();
+  expect(history.size).toBe(1);
+  await expect(history.undo()).rejects.toThrow('offline');
+  const newer = { label: 'flag', revert: vi.fn() };
+  history.push(newer);
+  expect(history.failure()).toBeUndefined();
+  expect(history.deferFailed(entry)).toBe(false);
+  expect(history.peek()).toBe(newer);
+  history.clear();
+  expect(history.peek()).toBeUndefined();
+  expect(history.pending()).toBe(false);
+});
+
+it('rapid undo pins distinct entries while a restore waits and never takes a newer edit', async () => {
+  const history = createUndoHistory();
+  const order: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  for (const label of ['first', 'second', 'restore']) {
+    history.push({
+      label,
+      revert: async () => {
+        order.push(label);
+        if (label === 'restore') await held;
+      },
+    });
+  }
+  const jobs = [history.undo(), history.undo(), history.undo()];
+  expect(history.peek()).toBeUndefined();
+  expect(history.undoing()).toBe(true);
+  history.push({ label: 'later', revert: async () => void order.push('later') });
+  expect(order).toEqual(['restore']);
+  release();
+  await Promise.all(jobs);
+  expect(order).toEqual(['restore', 'second', 'first']);
+  expect(history.peek()?.label).toBe('later');
+  expect(history.undoing()).toBe(false);
+});
+
+it('a failed restore pauses a rapid undo sequence before any earlier write', async () => {
+  const history = createUndoHistory();
+  const earlier = { label: 'trash', toast: true, revert: vi.fn(async () => {}) };
+  const failing = { label: 'restore', revert: vi.fn().mockRejectedValue(new Error('occupied')) };
+  history.push(earlier);
+  history.push(failing);
+  const first = history.undo();
+  const next = history.undo();
+  await expect(first).rejects.toThrow('occupied');
+  expect(await next).toBeUndefined();
+  expect(history.size).toBe(2);
+  expect(history.peek()).toBe(failing);
+  expect(earlier.revert).not.toHaveBeenCalled();
+  expect(history.failure()?.entry).toBe(failing);
+  expect(history.offer()).toBe(earlier);
+  expect(history.deferFailed(failing)).toBe(true);
+  expect(await history.undo()).toBe(earlier);
+  expect(history.offer()).toBeUndefined();
 });

@@ -7,6 +7,8 @@ const { version: appVersion } = JSON.parse(
 
 type Fixture = {
   support: { supported: boolean; kind: string };
+  timeoutOnce?: boolean;
+  downloadTimeoutOnce?: boolean;
   update: null | { version: string; body: string };
 };
 
@@ -36,8 +38,14 @@ async function mockDesktop(page: Page, fixture: Fixture) {
             calls.push(`open_url:${String(params.url ?? '')}`);
             return null;
           }
-          if (command === 'prepare_for_update')
-            return { cancelled_jobs: 0, pending_writes: 0, timed_out: false };
+          if (command === 'prepare_for_update') {
+            if (fixture.timeoutOnce) {
+              fixture.timeoutOnce = false;
+              return { cancelled_jobs: 0, pending_writes: 1, timed_out: true, ticket: null };
+            }
+            return { cancelled_jobs: 0, pending_writes: 0, timed_out: false, ticket: 'ready' };
+          }
+          if (command === 'resume_after_update') return params.ticket === 'ready';
           if (command === 'plugin:updater|check') {
             if (!fixture.update) return null;
             return {
@@ -49,11 +57,17 @@ async function mockDesktop(page: Page, fixture: Fixture) {
             };
           }
           if (command === 'plugin:updater|download') {
+            calls.push('download-timeout:' + String(params.timeout));
             const channel = params.onEvent as { id: number };
             const send = (index: number, message: unknown) =>
               callbacks.get(channel.id)?.({ index, message });
             send(0, { event: 'Started', data: { contentLength: 4 * 1024 * 1024 } });
             send(1, { event: 'Progress', data: { chunkLength: 2 * 1024 * 1024 } });
+            if (fixture.downloadTimeoutOnce) {
+              fixture.downloadTimeoutOnce = false;
+              callbacks.get(channel.id)?.({ index: 2, end: true });
+              throw new Error('request timed out');
+            }
             await new Promise((resolve) => setTimeout(resolve, 300));
             send(2, { event: 'Progress', data: { chunkLength: 2 * 1024 * 1024 } });
             send(3, { event: 'Finished' });
@@ -163,6 +177,29 @@ test('an available update renders structured release notes, progress, and prepar
   ]);
 });
 
+test('a slow write defers installation without losing the downloaded package', async ({ page }) => {
+  await mockDesktop(page, {
+    support: { supported: true, kind: 'installer' },
+    update: { version: '0.4.1', body: '导入与导航修复。' },
+    timeoutOnce: true,
+  });
+  const about = await openSettings(page);
+  await about.getByRole('button', { name: '检查更新' }).click();
+  await about.getByRole('button', { name: '更新内容' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Lumen 0.4.1 更新内容' });
+  const install = dialog.getByRole('button', { name: '立即重启安装' });
+  await install.click();
+  await expect(dialog.getByRole('alert')).toContainText('写入未完成');
+  expect(await calls(page)).not.toContain('plugin:updater|install');
+  expect(await calls(page)).not.toContain('plugin:process|restart');
+  await install.click();
+  await expect.poll(() => calls(page)).toContain('plugin:process|restart');
+  const history = await calls(page);
+  expect(history.filter((c) => c === 'plugin:updater|download')).toHaveLength(1);
+  expect(history.filter((c) => c === 'prepare_for_update')).toHaveLength(2);
+  expect(history.filter((c) => c === 'plugin:updater|install')).toHaveLength(1);
+});
+
 test('workspace update bar stays compact and dismissing preserves the settings badge and About install', async ({
   page,
 }) => {
@@ -218,4 +255,27 @@ test('browser demo does not check for updates', async ({ page }) => {
   await expect(about.locator('pre')).toHaveCount(0);
   await expect(about).not.toContainText('originals_read_only');
   await expect(about.getByRole('button', { name: '检查更新' })).toHaveCount(0);
+});
+
+test('an interrupted download has a deadline and a clean retry before preparation', async ({ page }) => {
+  await mockDesktop(page, {
+    support: { supported: true, kind: 'installer' },
+    update: { version: '0.4.1', body: '更新检查' },
+    downloadTimeoutOnce: true,
+  });
+  const about = await openSettings(page);
+  await about.getByRole('button', { name: '检查更新' }).click();
+  await about.getByRole('button', { name: '更新内容' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Lumen 0.4.1 更新内容' });
+  const install = dialog.getByRole('button', { name: '立即重启安装' });
+  await install.click();
+  await expect(dialog.getByRole('alert')).toContainText('下载超时');
+  expect(await calls(page)).toContain('download-timeout:900000');
+  expect(await calls(page)).not.toContain('prepare_for_update');
+  await install.click();
+  await expect.poll(() => calls(page)).toContain('plugin:process|restart');
+  const history = await calls(page);
+  expect(history.filter((c) => c === 'plugin:updater|download')).toHaveLength(2);
+  expect(history.filter((c) => c === 'prepare_for_update')).toHaveLength(1);
+  expect(history.filter((c) => c === 'plugin:updater|install')).toHaveLength(1);
 });

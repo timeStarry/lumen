@@ -34,7 +34,7 @@ export function parseCaptureTimestampMs(asset: Asset): number | null {
 function cameraKey(asset: Asset): string {
   const cam = (asset.metadata?.Camera ?? asset.metadata?.Model ?? '').trim();
   if (cam) return `cam:${cam.toLowerCase()}`;
-  const slash = asset.path.lastIndexOf('/');
+  const slash = Math.max(asset.path.lastIndexOf('/'), asset.path.lastIndexOf('\\'));
   const folder = slash >= 0 ? asset.path.slice(0, slash) : '';
   return `dir:${asset.library_id}:${folder}`;
 }
@@ -132,7 +132,7 @@ export function buildBurstStacks(
     // Anchor stackId on lexicographically smallest ID in the burst so sort direction
     // or rating changes never shift the stack's expand/collapse identity.
     const memberIds = members.map((m) => m.id);
-    const stackId = [...memberIds].sort()[0];
+    const stackId = memberIds.reduce((first, id) => id < first ? id : first);
     const rep = pickBurstRepresentative(members);
     const isExpanded = expandedStackIds.has(stackId);
     if (!isExpanded) {

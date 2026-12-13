@@ -1,3 +1,4 @@
+import { networkAsset } from './network-path';
 import { Show, createEffect, createMemo, createResource, createSignal, onCleanup, onMount } from 'solid-js';
 import { execute, schedulePreview } from './api';
 import Icon from './Icon';
@@ -60,7 +61,7 @@ export default function ComparePane(props: {
     controller?.abort();
     const current = (controller = new AbortController());
     const lane = {
-      source: props.asset.source_key ? ('remote' as const) : ('local' as const),
+      source: networkAsset(props.asset) ? ('remote' as const) : ('local' as const),
       priority: 'viewer' as const,
       signal: current.signal,
     };
@@ -149,7 +150,7 @@ export default function ComparePane(props: {
     const preferRaw = effectivePreferRaw();
     const revision = props.asset.preview_revision || 0;
     const lane = {
-      source: props.asset.source_key ? ('remote' as const) : ('local' as const),
+      source: networkAsset(props.asset) ? ('remote' as const) : ('local' as const),
       priority: 'viewer' as const,
       signal: fc.signal,
     };

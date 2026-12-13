@@ -40,6 +40,16 @@ const MAX_REMOTE_VIDEO_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const DEFAULT_MEDIA_SLICE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_MEDIA_SLICE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FULL_MEDIA_BODY_BYTES: u64 = 32 * 1024 * 1024;
+// Older baked entries may contain an uncropped coordinate mapping, or
+// even unedited pixels. Keep unedited/offline camera bases addressable.
+const EDIT_RENDER_REVISION: &str = ":edit-v2";
+
+#[derive(Clone, Copy)]
+enum PreviewRead {
+    NonBlocking,
+    Managed,
+    DefaultOnly,
+}
 
 fn remote_download_limit(asset: &Asset) -> u64 {
     if asset.kind == "video" {
@@ -335,17 +345,39 @@ impl Service {
             .write(true)
             .truncate(true)
             .open(reservation.path())?;
-        let copied = std::io::copy(&mut reader, &mut file)?;
-        ensure!(
-            asset.size == 0 || copied == asset.size,
-            "E_CONFLICT: Remote original size changed; rescan the library before retrying"
-        );
+        let hash = if force {
+            None
+        } else {
+            self.core.asset_sha256(&asset.id)?
+        };
+        let integrity = neb_core::OriginalIntegrity {
+            size: Some(asset.size),
+            sha256: hash.as_deref(),
+        };
+        // An explicit refresh is how users select a new same-sized remote
+        // revision. Replace its old digest only after the complete copy lands.
+        // A fingerprint worker can publish the previous revision's SHA-256
+        // during the GET, even if the catalog had no digest before the read.
+        let refreshed = if force {
+            Some(integrity.copy_with_sha256(&mut reader, &mut file)?)
+        } else {
+            integrity.copy_to(&mut reader, &mut file)?;
+            None
+        };
         file.flush()?;
         file.sync_all()?;
         drop(file);
         let lease = reservation.commit(Some(&asset.id))?;
         self.core.invalidate_asset(&asset.id)?;
         self.core.refresh_asset(&asset.id)?;
+        if let Some((size, digest)) = refreshed {
+            let version = self.core.asset_fingerprint(&asset.id)?;
+            ensure!(
+                self.core
+                    .record_asset_sha256(&asset.id, &version, size, &digest)?,
+                "E_CONFLICT: The remote asset changed while refreshing its digest"
+            );
+        }
         self.core.bind_original_revision(&asset.id)?;
         if self.cache.is_pinned(&asset.id)? {
             self.core.save_original_snapshot(&asset.id)?;
@@ -378,7 +410,7 @@ impl Service {
         }))
     }
 
-    /// `preview-v3:<id>:<stamp>:<size>:<crop json>:<tier>[:raw]`. Local stamps come
+    /// `preview-v3:<id>:<stamp>:<size>:<crop json>:<tier>[:edit-vN][:sensor-vN][:raw]`. Local stamps come
     /// from the file itself, so an on-disk change alters the key (and ETag)
     /// before any refresh. Remote stamps are catalog/snapshot fields; no I/O
     /// beyond SQLite and a local stat is performed.
@@ -398,15 +430,16 @@ impl Service {
         uncropped: bool,
         prefer_raw: bool,
     ) -> Result<String> {
-        let kind_suffix = if asset.kind == "video" { ":vid2" } else { "" };
-        let mode_suffix = if prefer_raw { ":raw" } else { "" };
         if asset.source_key.is_none() {
-            return Ok(format!(
-                "preview-v3:{}:{}{kind_suffix}{mode_suffix}",
-                self.core.preview_fingerprint(&asset.id, uncropped)?,
-                tier.as_str()
+            return Ok(Self::format_local_preview_key(
+                asset,
+                &self.core.preview_fingerprint(&asset.id, uncropped)?,
+                tier,
+                prefer_raw,
             ));
         }
+        let kind_suffix = preview_pipeline_suffix(&asset.kind);
+        let mode_suffix = if prefer_raw { ":raw" } else { "" };
         let snapshot = if self.cache.is_pinned(&asset.id)? {
             self.core.original_snapshot(&asset.id)?
         } else {
@@ -429,7 +462,7 @@ impl Service {
             asset
                 .effective_edit()
                 .filter(neb_core::EditRecipe::has_non_crop_edits)
-                .map(|e| format!(":e={}", e.stable_hash()))
+                .map(|e| format!(":e={}{EDIT_RENDER_REVISION}", e.stable_hash()))
                 .unwrap_or_default()
         };
         Ok(format!(
@@ -442,16 +475,35 @@ impl Service {
         ))
     }
 
-    fn format_local_preview_key(
+    pub(super) fn format_local_preview_key(
         asset: &Asset,
         base_fp: &str,
         tier: PreviewTier,
         prefer_raw: bool,
     ) -> String {
-        let kind_suffix = if asset.kind == "video" { ":vid2" } else { "" };
+        let kind_suffix = preview_pipeline_suffix(&asset.kind);
         let mode_suffix = if prefer_raw { ":raw" } else { "" };
+        // The same edited asset can also request its uncropped base. Only
+        // the actual fingerprint tells us whether this key bakes a recipe.
+        let edit_suffix = if base_fp.contains(":e=") {
+            EDIT_RENDER_REVISION
+        } else {
+            ""
+        };
+        // A relocated library retains its asset IDs. Same timestamp and size
+        // on a different share must not resurrect a render from the old root.
+        let share = super::cached_preview::share_path(&asset.path)
+            .map(|path| {
+                let hash = Sha256::new()
+                    .chain_update(&asset.library_id)
+                    .chain_update([0])
+                    .chain_update(path)
+                    .finalize();
+                format!(":unc={}", hex::encode(hash))
+            })
+            .unwrap_or_default();
         format!(
-            "preview-v3:{base_fp}:{}{kind_suffix}{mode_suffix}",
+            "preview-v3:{base_fp}{share}:{}{edit_suffix}{kind_suffix}{mode_suffix}",
             tier.as_str()
         )
     }
@@ -472,24 +524,63 @@ impl Service {
     }
 
     /// Memory first, then disk. Local lookups never wait for a busy cache.
-    fn stored_preview(&self, key: &str, local: bool) -> Result<Option<Arc<PreviewImage>>> {
+    pub(super) fn stored_preview(
+        &self,
+        key: &str,
+        local: bool,
+    ) -> Result<Option<Arc<PreviewImage>>> {
+        let read = if local {
+            PreviewRead::NonBlocking
+        } else {
+            PreviewRead::Managed
+        };
+        self.read_stored_preview(key, read)
+    }
+
+    pub(super) fn restored_preview(&self, key: &str) -> Result<Option<Arc<PreviewImage>>> {
+        self.read_stored_preview(key, PreviewRead::DefaultOnly)
+    }
+
+    fn read_stored_preview(
+        &self,
+        key: &str,
+        read: PreviewRead,
+    ) -> Result<Option<Arc<PreviewImage>>> {
         if let Some(image) = self.previews.get(key) {
             return Ok(Some(image));
         }
-        let bytes = if local {
-            self.cache.try_preview_get(key)
-        } else {
-            self.cache.preview_get(key)
+        let bytes = match read {
+            PreviewRead::NonBlocking => self.cache.try_preview_get(key),
+            PreviewRead::Managed => self.cache.preview_get(key),
+            PreviewRead::DefaultOnly => self.cache.default_preview_get(key),
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(error) if Self::optional_preview_cache_error(&error) => None,
             Err(error) => return Err(error),
         };
-        let Some(bytes) = bytes else {
-            return Ok(None);
+        let image = if let Some(bytes) = bytes {
+            Arc::new(PreviewImage::from_envelope(&bytes)?)
+        } else {
+            // Keep previously cached camera previews usable offline. An older sensor
+            // render (even in the default viewer tier) must never pass this bridge.
+            let Some(legacy) = key
+                .strip_suffix(neb_core::RAW_RENDER_REVISION)
+                .filter(|k| !k.contains(":e="))
+            else {
+                return Ok(None);
+            };
+            let Some(image) = self.read_stored_preview(legacy, read)? else {
+                return Ok(None);
+            };
+            if !matches!(
+                image.source.as_str(),
+                "embedded_jpeg" | "remote_embedded_jpeg"
+            ) {
+                return Ok(None);
+            }
+            image
         };
-        let image = Arc::new(PreviewImage::from_envelope(&bytes)?);
         self.previews.put(key.to_owned(), Arc::clone(&image));
         Ok(Some(image))
     }
@@ -546,17 +637,6 @@ impl Service {
         {
             self.preview_writes.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-
-    /// The single preview control flow behind `asset.preview`,
-    /// remote `asset.histogram` and `Service::preview_image`.
-    pub(super) fn render_preview(
-        &self,
-        asset: &Asset,
-        tier: PreviewTier,
-        uncropped: bool,
-    ) -> Result<Arc<PreviewImage>> {
-        self.render_preview_with_mode(asset, tier, uncropped, false)
     }
 
     fn try_cascade_local_preview(
@@ -658,44 +738,26 @@ impl Service {
                     if let Ok((_, uncropped_fp)) =
                         self.core.preview_fingerprint_with_path(&asset.id, true)
                     {
-                        let base_modes: &[bool] = if asset.kind == "raw" {
-                            &[true, false]
+                        // Embedded JPEGs cannot serve as the input of a sensor recipe.
+                        let mode_raw = asset.kind == "raw";
+                        let base_key = Self::format_local_preview_key(
+                            asset,
+                            &uncropped_fp,
+                            PreviewTier::P2560,
+                            mode_raw,
+                        );
+                        let base_hit = if memory_only {
+                            self.previews.get(&base_key)
                         } else {
-                            &[false]
+                            self.stored_preview(&base_key, true)?
                         };
-                        'local_base: for &mode_raw in base_modes {
-                            let base_key = Self::format_local_preview_key(
-                                asset,
-                                &uncropped_fp,
-                                PreviewTier::P2560,
-                                mode_raw,
-                            );
-                            let base_hit = if memory_only {
-                                self.previews.get(&base_key)
-                            } else {
-                                self.stored_preview(&base_key, true)?
-                            };
-                            if let Some(base_img) = base_hit {
-                                if let Ok((jpeg, w, h)) = neb_core::apply_edit_to_preview_jpeg(
-                                    &base_img.jpeg,
-                                    &recipe,
-                                    PreviewTier::P2560.jpeg_quality(),
-                                ) {
-                                    let mut edited = (*base_img).clone();
-                                    edited.jpeg = jpeg;
-                                    edited.width = w;
-                                    edited.height = h;
-                                    if let Ok(down) = neb_core::downsample_preview(&edited, tier) {
-                                        let arc = Arc::new(down);
-                                        self.previews.put(key.clone(), Arc::clone(&arc));
-                                        if !memory_only {
-                                            self.persist_local_preview(key, &arc);
-                                        }
-                                        return Ok(arc);
-                                    }
-                                }
-                                break 'local_base;
+                        if let Some(base_img) = base_hit {
+                            let arc = Arc::new(base_img.with_edit(&recipe, tier)?);
+                            self.previews.put(key.clone(), Arc::clone(&arc));
+                            if !memory_only {
+                                self.persist_local_preview(key, &arc);
                             }
+                            return Ok(arc);
                         }
                     }
                 }
@@ -743,7 +805,7 @@ impl Service {
         // Fast path for remote edited previews: reuse any locally cached uncropped base preview
         // (e.g. p2560 already fetched when opening/editing the photo) and apply the EditRecipe
         // locally in ~5ms instead of re-downloading the photo from NAS/WebDAV/S3 on every edit.
-        if !uncropped && !prefer_raw {
+        if !uncropped {
             if let Some(recipe) = asset.effective_edit().filter(|r| {
                 r.has_non_crop_edits() && r.super_res.scale == 1 && r.detail.denoise_mode != "ai"
             }) {
@@ -764,36 +826,19 @@ impl Service {
                     ][..],
                 };
                 for &cand in candidate_tiers {
-                    let base_key = self.preview_key_with_mode(asset, cand, true, false)?;
+                    let base_key = self.preview_key_with_mode(asset, cand, true, prefer_raw)?;
                     let cached_base = if memory_only {
                         self.previews.get(&base_key)
                     } else {
                         self.stored_preview(&base_key, false)?
                     };
                     if let Some(base_img) = cached_base {
-                        if let Ok((jpeg, w, h)) = neb_core::apply_edit_to_preview_jpeg(
-                            &base_img.jpeg,
-                            &recipe,
-                            tier.jpeg_quality(),
-                        ) {
-                            let mut edited = (*base_img).clone();
-                            edited.jpeg = jpeg;
-                            edited.width = w;
-                            edited.height = h;
-                            let final_img = if tier != cand
-                                && edited.width.max(edited.height) > tier.pixels()
-                            {
-                                neb_core::downsample_preview(&edited, tier).unwrap_or(edited)
-                            } else {
-                                edited
-                            };
-                            let arc = Arc::new(final_img);
-                            if !memory_only {
-                                let _ = self.cache.preview_put(&key, &arc.to_envelope());
-                            }
-                            self.previews.put(key, Arc::clone(&arc));
-                            return Ok(arc);
+                        let arc = Arc::new(base_img.with_edit(&recipe, tier)?);
+                        if !memory_only {
+                            let _ = self.cache.preview_put(&key, &arc.to_envelope());
                         }
+                        self.previews.put(key, Arc::clone(&arc));
+                        return Ok(arc);
                     }
                 }
             }
@@ -833,6 +878,14 @@ impl Service {
             self.core.bind_original_revision(&asset.id)?;
         }
 
+        let pending_edit = if lease.is_none() && !uncropped {
+            asset
+                .effective_edit()
+                .filter(neb_core::EditRecipe::has_non_crop_edits)
+        } else {
+            None
+        };
+        let fetch_uncropped = uncropped || pending_edit.is_some();
         let (mut image, companion_p2560) = if lease.is_some() {
             (
                 self.core
@@ -840,7 +893,8 @@ impl Service {
                 None,
             )
         } else if prefer_raw {
-            self.fallback_remote_preview(asset, tier, uncropped, true, &policy)?
+            // The no-lease path bakes the recipe once below.
+            self.fallback_remote_preview(asset, tier, fetch_uncropped, true, &policy)?
         } else {
             let should_try_range = asset.kind == "raw"
                 || asset.kind == "video"
@@ -849,22 +903,14 @@ impl Service {
                     && (asset.size == 0
                         || asset.size >= JPEG_RANGE_MIN_BYTES
                         || policy == "manual"));
-            let has_non_crop_edit = !uncropped
-                && asset
-                    .effective_edit()
-                    .is_some_and(|e| e.has_non_crop_edits());
-            let fetch_crop = if uncropped || has_non_crop_edit {
-                None
-            } else {
-                asset.crop
-            };
+            let fetch_crop = if fetch_uncropped { None } else { asset.crop };
             if should_try_range {
                 match self.range_preview_bundle(asset, fetch_crop, tier) {
                     Ok((primary, companion)) => (Arc::new(primary), companion),
                     Err(error) if Self::may_fallback(&error) => self.fallback_remote_preview(
                         asset,
                         tier,
-                        uncropped || has_non_crop_edit,
+                        fetch_uncropped,
                         prefer_raw,
                         &policy,
                     )?,
@@ -881,71 +927,50 @@ impl Service {
                     Err(error) => return Err(error),
                 }
             } else {
-                self.fallback_remote_preview(
-                    asset,
-                    tier,
-                    uncropped || has_non_crop_edit,
-                    prefer_raw,
-                    &policy,
-                )?
+                self.fallback_remote_preview(asset, tier, fetch_uncropped, prefer_raw, &policy)?
             }
         };
 
-        if lease.is_none() && !uncropped {
-            if let Some(recipe) = asset
-                .effective_edit()
-                .filter(neb_core::EditRecipe::has_non_crop_edits)
-            {
-                // Persist the uncropped base preview locally before baking edits so subsequent
-                // slider tweaks or re-renders reuse it in ~5ms with zero network round-trips.
-                if let Ok(fresh_base) = self.core.asset(&asset.id) {
-                    if let Ok(base_key) =
-                        self.preview_key_with_mode(&fresh_base, tier, true, prefer_raw)
-                    {
-                        if !memory_only {
-                            let _ = self.cache.preview_put(&base_key, &image.to_envelope());
-                        }
-                        self.previews.put(base_key, Arc::clone(&image));
-                    }
-                }
-                if let Ok((jpeg, w, h)) =
-                    neb_core::apply_edit_to_preview_jpeg(&image.jpeg, &recipe, tier.jpeg_quality())
-                {
-                    let mut updated = (*image).clone();
-                    updated.jpeg = jpeg;
-                    updated.width = w;
-                    updated.height = h;
-                    image = Arc::new(updated);
-                }
+        if let Some(recipe) = pending_edit {
+            // A single stream/range read may also yield a larger, uncropped
+            // viewer base. Use it for crops just as the warm path does. Finish
+            // the edit before publishing anything under its cache key.
+            let base = companion_p2560.as_ref().unwrap_or(&image);
+            let edited = base.with_edit(&recipe, tier)?;
+            let fresh_base = self.core.asset(&asset.id)?;
+            let base_key = self.preview_key_with_mode(&fresh_base, tier, true, prefer_raw)?;
+            if !memory_only {
+                let _ = self.cache.preview_put(&base_key, &image.to_envelope());
             }
+            self.previews.put(base_key, image);
+            image = Arc::new(edited);
         }
 
         if let Some(inspection) = image.extras.get("inspection") {
             self.core.record_remote_inspection(&asset.id, inspection)?;
         }
-        // Preview publication uses the current refreshed fingerprint. Callers
-        // overlay live metadata, so ratings/crops/pins never come from the cache.
+        // Refresh the original fingerprint, but never publish pixels from a
+        // previous edit under a recipe saved during a long transfer.
         let fresh = self.core.asset(&asset.id)?;
-        let key = self.preview_key_with_mode(&fresh, tier, uncropped, prefer_raw)?;
-        if !memory_only {
-            if let Err(error) = self.cache.preview_put(&key, &image.to_envelope()) {
-                if !Self::optional_preview_cache_error(&error) {
-                    return Err(error);
+        if same_preview_edit(asset, &fresh, uncropped) {
+            let key = self.preview_key_with_mode(&fresh, tier, uncropped, prefer_raw)?;
+            if !memory_only {
+                if let Err(error) = self.cache.preview_put(&key, &image.to_envelope()) {
+                    if !Self::optional_preview_cache_error(&error) {
+                        return Err(error);
+                    }
                 }
             }
+            self.previews.put(key, Arc::clone(&image));
         }
-        self.previews.put(key, Arc::clone(&image));
 
-        if let Some(companion) = companion_p2560 {
-            let companion_uncropped = uncropped
-                || (lease.is_none()
-                    && asset
-                        .effective_edit()
-                        .is_some_and(|e| e.has_non_crop_edits()));
+        if let Some(companion) =
+            companion_p2560.filter(|_| same_preview_edit(asset, &fresh, fetch_uncropped))
+        {
             let companion_key = self.preview_key_with_mode(
                 &fresh,
                 PreviewTier::P2560,
-                companion_uncropped,
+                fetch_uncropped,
                 prefer_raw,
             )?;
             let companion = Arc::new(companion);
@@ -1063,10 +1088,11 @@ impl Service {
         let sr_tag = self.ai_packs.ai_super_res_fingerprint_tag(scale);
         let cap_tag = max_edge.map(|e| format!(":max{e}")).unwrap_or_default();
         Ok(format!(
-            "local-sr:{}:{}:{}{sr_tag}{cap_tag}",
+            "local-sr:{}:{}:{}{sr_tag}{cap_tag}{}",
             tier.as_str(),
             asset.id,
-            base_fp
+            base_fp,
+            preview_pipeline_suffix(&asset.kind)
         ))
     }
 
@@ -1283,6 +1309,15 @@ impl Service {
             return Ok(json!({"asset_id":id,"pinned":false,"stats":stats}));
         }
         let mut asset = self.core.asset(id)?;
+        // Metadata requests are also issued by automatic selection/restore.
+        // An explicit refresh or render may still inspect a network folder.
+        if command == "asset.get"
+            && asset.source_key.is_none()
+            && (neb_core::is_network_path(&asset.path)
+                || neb_core::is_network_path(&self.core.library(&asset.library_id)?.root))
+        {
+            return self.asset_value(&asset);
+        }
         if asset.source_key.is_none()
             && matches!(
                 command,
@@ -1317,6 +1352,9 @@ impl Service {
                     .get("pinned")
                     .and_then(Value::as_bool)
                     .context("E_INVALID: pinned must be boolean")?;
+                // A second pin validates the existing lease. Only an explicit
+                // refresh may replace its snapshot with a newer remote revision.
+                let already_pinned = pinned && self.cache.is_pinned(id)?;
                 let _slot = self.download_slot()?;
                 let _lease = if pinned {
                     self.original(&asset, false)?
@@ -1324,7 +1362,7 @@ impl Service {
                     None
                 };
                 let stats = self.cache.set_pinned(id, pinned)?;
-                if pinned {
+                if pinned && !already_pinned {
                     self.core.save_original_snapshot(id)?;
                 }
                 Ok(json!({"asset_id":id,"pinned":pinned,"stats":stats}))
@@ -1332,36 +1370,39 @@ impl Service {
             "asset.histogram" if asset.kind == "video" => {
                 bail!("E_UNSUPPORTED: 视频文件无静态像素直方图。");
             }
-            "asset.histogram" if asset.source_key.is_none() => {
-                // From the viewer tier the window already shows (cached on disk after the
-                // first view), then from memory: a RAW is never demosaiced twice for this.
-                let (_, uncropped) = preview_request(&params)?;
-                let key = self.preview_key(&asset, PreviewTier::P2560, uncropped)?;
-                if let Some(hit) = self.histograms.get(&key) {
-                    return Ok(hit);
-                }
-                let image = self.render_preview(&asset, PreviewTier::P2560, uncropped)?;
-                let histogram = neb_core::histogram_from_jpeg(&image.jpeg, &image.source)?;
-                self.histograms.put(key, histogram.clone());
-                Ok(histogram)
-            }
-            "asset.histogram" if asset.source_key.is_some() => {
-                let (_, uncropped) = preview_request(&params)?;
-                let key = self.preview_key(&asset, PreviewTier::P2560, uncropped)?;
-                if let Some(mut hit) = self.histograms.get(&key) {
-                    hit["asset"] = self.asset_value(&self.core.asset(id)?)?;
-                    return Ok(hit);
-                }
-                let image = self.render_preview(&asset, PreviewTier::P2560, uncropped)?;
-                let mut histogram = if let Some(histogram) = image.extras.get("histogram") {
-                    histogram.clone()
-                } else {
-                    neb_core::histogram_from_jpeg(&image.jpeg, &image.source)?
+            "asset.histogram" => {
+                // Reuse the exact viewer mode. Never answer a sensor request with the
+                // camera JPEG's histogram (or an unedited histogram in range metadata).
+                let (_, uncropped, prefer_raw) = preview_request_with_mode(&params)?;
+                let key_for = |a: &Asset| {
+                    self.preview_key_with_mode(a, PreviewTier::P2560, uncropped, prefer_raw)
                 };
-                let fresh = self.core.asset(id)?;
-                let fresh_key = self.preview_key(&fresh, PreviewTier::P2560, uncropped)?;
-                self.histograms.put(fresh_key, histogram.clone());
-                histogram["asset"] = self.asset_value(&fresh)?;
+                let key = key_for(&asset)?;
+                let remote = asset.source_key.is_some();
+                if let Some(mut hit) = self.histograms.get(&key) {
+                    if remote {
+                        hit["asset"] = self.asset_value(&self.core.asset(id)?)?;
+                    }
+                    return Ok(hit);
+                }
+                let image = self.render_preview_with_mode(
+                    &asset,
+                    PreviewTier::P2560,
+                    uncropped,
+                    prefer_raw,
+                )?;
+                let mut histogram = neb_core::histogram_from_jpeg(&image.jpeg, &image.source)?;
+                if remote {
+                    let fresh = self.core.asset(id)?;
+                    if same_preview_edit(&asset, &fresh, uncropped) {
+                        self.histograms.put(key_for(&fresh)?, histogram.clone());
+                        histogram["asset"] = self.asset_value(&fresh)?;
+                    } else {
+                        histogram["asset"] = self.asset_value(&asset)?;
+                    }
+                } else {
+                    self.histograms.put(key, histogram.clone());
+                }
                 Ok(histogram)
             }
             "asset.focus" if asset.source_key.is_some() => {
@@ -1391,8 +1432,23 @@ impl Service {
                     return self.core.dispatch(command, params);
                 };
                 let destination = string(&params, "destination")?;
+                let hash = self.core.asset_sha256(id)?;
+                let integrity = neb_core::OriginalIntegrity {
+                    size: Some(asset.size),
+                    sha256: hash.as_deref(),
+                };
                 if let Some(lease) = self.current_original(&asset)? {
-                    return neb_core::export_original_file(lease.path(), Path::new(destination));
+                    // A pinned copy deliberately survives a remote revision change.
+                    // Compare it with its own snapshot, never the newer remote hash.
+                    if self.core.original_revision_current(id)? {
+                        return integrity.export_file(lease.path(), Path::new(destination));
+                    }
+                    let snapshot = self.core.original_snapshot(id)?.unwrap_or_default();
+                    return neb_core::OriginalIntegrity {
+                        size: snapshot["size"].as_u64(),
+                        sha256: snapshot["_cache_sha256"].as_str(),
+                    }
+                    .export_file(lease.path(), Path::new(destination));
                 }
                 let max_bytes = remote_download_limit(&asset);
                 ensure!(
@@ -1419,11 +1475,7 @@ impl Service {
                     inner: reader,
                     remaining: download_bound,
                 };
-                neb_core::export_original_from_reader(
-                    reader,
-                    (asset.size > 0).then_some(asset.size),
-                    Path::new(destination),
-                )
+                integrity.export_reader(reader, Path::new(destination))
             }
             "asset.rate" | "asset.flag" | "asset.label" | "asset.crop" | "asset.reset_crop" => {
                 self.core.dispatch(command, params.clone())?;
@@ -1520,7 +1572,7 @@ impl Service {
         let content_type = neb_core::video::mime_type(&asset.extension);
 
         let local_lease = if asset.source_key.is_some() {
-            self.current_original(&asset).ok().flatten()
+            self.current_original(&asset).map_err(CommandError::from)?
         } else {
             None
         };
@@ -1730,7 +1782,7 @@ impl Service {
         let content_type = neb_core::video::mime_type(&asset.extension);
 
         let local_lease = if asset.source_key.is_some() {
-            self.current_original(&asset).ok().flatten()
+            self.current_original(&asset).map_err(CommandError::from)?
         } else {
             None
         };
@@ -1986,12 +2038,19 @@ fn resolve_local_range(
     }
 }
 
-/// `tier` wins; legacy `max_size` maps to the smallest covering tier.
-fn preview_request(params: &Value) -> Result<(PreviewTier, bool)> {
-    let (tier, uncropped, _) = preview_request_with_mode(params)?;
-    Ok((tier, uncropped))
+fn same_preview_edit(requested: &Asset, current: &Asset, uncropped: bool) -> bool {
+    uncropped || (requested.crop == current.crop && requested.edit == current.edit)
 }
 
+fn preview_pipeline_suffix(kind: &str) -> &'static str {
+    match kind {
+        "video" => ":vid2",
+        "raw" => neb_core::RAW_RENDER_REVISION,
+        _ => "",
+    }
+}
+
+/// `tier` wins; legacy `max_size` maps to the smallest covering tier.
 fn preview_request_with_mode(params: &Value) -> Result<(PreviewTier, bool, bool)> {
     let tier = match (params.get("tier"), params.get("max_size")) {
         (Some(tier), _) => tier
@@ -2021,6 +2080,129 @@ fn preview_request_with_mode(params: &Value) -> Result<(PreviewTier, bool, bool)
         .transpose()?
         .unwrap_or(false);
     Ok((tier, uncropped, prefer_raw))
+}
+
+#[cfg(test)]
+mod sensor_cache_tests {
+    use super::{
+        preview_pipeline_suffix, PreviewImage, PreviewTier, Service, EDIT_RENDER_REVISION,
+    };
+    use neb_core::{Crop, EditRecipe};
+    use std::sync::Arc;
+
+    #[test]
+    fn stale_edited_keys_expire_but_an_offline_camera_base_can_be_rebaked() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::open(data.path()).unwrap();
+        let library = service.core.add_library("synthetic", root.path()).unwrap();
+        service
+            .core
+            .bind_storage(&library.id, "offline", "album")
+            .unwrap();
+        let mut asset = service
+            .core
+            .register_remote_asset(&library.id, "album/camera.nef", "cached.nef", 1024)
+            .unwrap();
+        let crop = Crop {
+            x: 0.25,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+        };
+        let mut recipe = EditRecipe::from_crop(crop);
+        recipe.tone.exposure = 1.0;
+        asset.crop = Some(crop);
+        asset.edit = Some(recipe);
+        let tier = PreviewTier::P2560;
+        let base_key = service
+            .preview_key_with_mode(&asset, tier, true, false)
+            .unwrap();
+        let edit_key = service
+            .preview_key_with_mode(&asset, tier, false, false)
+            .unwrap();
+        let raw_key = service
+            .preview_key_with_mode(&asset, tier, false, true)
+            .unwrap();
+        assert_eq!(raw_key, format!("{edit_key}:raw"));
+        assert!(!base_key.contains(EDIT_RENDER_REVISION));
+        assert!(edit_key.contains(EDIT_RENDER_REVISION));
+        assert!(edit_key.ends_with(neb_core::RAW_RENDER_REVISION));
+        let local_base = Service::format_local_preview_key(&asset, "id:1:1024:null", tier, false);
+        let local_edit =
+            Service::format_local_preview_key(&asset, "id:1:1024:null:e=hash", tier, false);
+        assert!(!local_base.contains(EDIT_RENDER_REVISION));
+        assert!(local_edit.contains(EDIT_RENDER_REVISION));
+
+        let rgb = image::RgbImage::from_pixel(32, 24, image::Rgb([40, 80, 100]));
+        let camera = Arc::new(PreviewImage {
+            jpeg: neb_core::encode_srgb_jpeg(&rgb, 88).unwrap(),
+            width: 32,
+            height: 24,
+            source: "remote_embedded_jpeg".into(),
+            coordinate_mapping: None,
+            extras: Default::default(),
+        });
+        let legacy = base_key
+            .strip_suffix(neb_core::RAW_RENDER_REVISION)
+            .unwrap();
+        service.previews.put(legacy.to_owned(), Arc::clone(&camera));
+        service.previews.put(
+            edit_key.replace(EDIT_RENDER_REVISION, ""),
+            Arc::clone(&camera),
+        );
+        assert!(service.stored_preview(&edit_key, false).unwrap().is_none());
+        let result = service
+            .render_preview_with_mode(&asset, tier, false, false)
+            .unwrap();
+        assert_eq!((result.width, result.height), (16, 24));
+        assert_eq!(
+            result.coordinate_mapping.as_ref().unwrap()["crop"],
+            serde_json::json!(crop)
+        );
+        assert_ne!(result.jpeg, camera.jpeg);
+        assert!(service.stored_preview(&raw_key, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_camera_previews_remain_usable_but_sensor_bases_and_edits_expire() {
+        let data = tempfile::tempdir().unwrap();
+        let service = Service::open(data.path()).unwrap();
+        let revision = preview_pipeline_suffix("raw");
+        assert!(!revision.is_empty());
+        assert_eq!(preview_pipeline_suffix("image"), "");
+        assert_eq!(preview_pipeline_suffix("video"), ":vid2");
+        for (id, source, suffix, reusable) in [
+            ("a", "remote_embedded_jpeg", "", true),
+            ("b", "embedded_jpeg", "", true),
+            ("c", "raw_demosaic", "", false),
+            ("d", "embedded_jpeg", ":e=old-edit", false),
+        ] {
+            let key = format!("preview-v3:{id}:stamp:256:null:t512{suffix}");
+            service.previews.put(
+                key.clone(),
+                Arc::new(PreviewImage {
+                    jpeg: vec![1, 2],
+                    width: 1,
+                    height: 1,
+                    source: source.to_string(),
+                    coordinate_mapping: None,
+                    extras: Default::default(),
+                }),
+            );
+            assert_eq!(
+                service
+                    .stored_preview(&format!("{key}{revision}"), false)
+                    .unwrap()
+                    .is_some(),
+                reusable
+            );
+            assert!(service
+                .stored_preview(&format!("{key}{revision}:raw"), true)
+                .unwrap()
+                .is_none());
+        }
+    }
 }
 
 #[cfg(test)]

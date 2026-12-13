@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { servePreviewImages } from './fixtures';
 import type { Asset, Crop, FocusInfo, Preview } from '../../src/model';
+import { applyBrowserMarks } from '../../src/library/marks';
 
 type Call = { command: string; params: Record<string, unknown> };
 const full = { x: 0, y: 0, width: 1, height: 1 };
@@ -77,9 +78,8 @@ async function viewerFixture(
               source: 'fixture',
             };
             break;
-          case 'asset.rate':
-            current!.rating = Number(call.params.rating);
-            result = { ...current };
+          case 'asset.mark_batch':
+            result = applyBrowserMarks((call.params.ids as string[]).map((id) => assets.get(id)!), call.params);
             break;
           case 'asset.crop':
             current!.crop = {

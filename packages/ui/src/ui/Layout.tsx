@@ -22,9 +22,9 @@ export function PageHeader(props: {
     <header ref={header} class={`nl-page-header${props.class ? ` ${props.class}` : ''}`}>
       <div class="nl-page-title">
         {props.leading}
-        <h1>{props.title}</h1>
+        <h1 title={typeof props.title === 'string' ? props.title : undefined}>{props.title}</h1>
         <Show when={props.subtitle}>
-          <span class="nl-page-subtitle">{props.subtitle}</span>
+          <span class="nl-page-subtitle" title={typeof props.subtitle === 'string' ? props.subtitle : undefined}>{props.subtitle}</span>
         </Show>
       </div>
       <Show when={props.center}>

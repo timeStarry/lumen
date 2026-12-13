@@ -236,11 +236,11 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
                           description={
                             <div class="update-about-desc">
                               <span>
-                                {parsed().headline || '新版本已准备就绪，安装前会自动保存并暂停后台任务。'}
+                                {parsed().headline || '请先保存编辑。安装前会检查文件写入并暂停后台索引。'}
                               </span>
                               <Show when={available().error}>
                                 <span class="update-note error" role="alert">
-                                  下载失败：{available().error}，可重试。
+                                  {available().error}
                                 </span>
                               </Show>
                             </div>
@@ -257,7 +257,7 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
                                 size="sm"
                                 onClick={() => void updates.install()}
                               >
-                                立即重启安装
+                                {available().restartOnly ? '重新启动' : '立即重启安装'}
                               </Button>
                             </div>
                           }
@@ -403,6 +403,11 @@ export function UpdatePrompt() {
   };
 
   const parsedNotes = createMemo(() => parseReleaseNotes(notes()));
+  const available = () => {
+    const current = state();
+    return current.kind === 'available' ? current : undefined;
+  };
+  const restartOnly = () => available()?.restartOnly;
 
   return (
     <>
@@ -424,8 +429,8 @@ export function UpdatePrompt() {
                       <Show
                         when={!available().error}
                         fallback={
-                          <span class="update-bar-summary error" role="alert">
-                            下载失败：{available().error}，可重试。
+                          <span class="update-bar-summary error" role="alert" title={available().error}>
+                            {available().error}
                           </span>
                         }
                       >
@@ -449,7 +454,7 @@ export function UpdatePrompt() {
                         size="sm"
                         onClick={() => void updates.install()}
                       >
-                        立即重启安装
+                        {available().restartOnly ? '重新启动' : '立即重启安装'}
                       </Button>
                       <Button
                         size="sm"
@@ -515,7 +520,7 @@ export function UpdatePrompt() {
                     稍后
                   </Button>
                   <Button variant="primary" onClick={() => void updates.install()}>
-                    立即重启安装
+                    {restartOnly() ? '重新启动' : '立即重启安装'}
                   </Button>
                 </>
               </Match>
@@ -549,6 +554,9 @@ export function UpdatePrompt() {
           }
         >
           <div class="update-notes-sheet">
+            <Show when={available()?.error}>
+              {(error) => <p class="update-note error" role="alert">{error()}</p>}
+            </Show>
             <Show
               when={parsedNotes().blocks.length > 0}
               fallback={<p class="update-notes-para">包含常规性能优化与稳定性修复。</p>}

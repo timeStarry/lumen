@@ -2,14 +2,14 @@
 //! its SHA-256 so imports can de-duplicate by content instead of by name. Remote
 //! libraries download every unhashed file in full; nothing is added to the cache
 //! and no preview work is queued. Originals are only read, never written.
-use super::*;
+use super::{library_job, library_job::JobSource, *};
 use anyhow::bail;
-use neb_core::Asset;
+use neb_core::{Asset, IndexCandidate, IndexKind};
 use neb_storage::hash_reader;
 
 #[derive(Default)]
 pub(super) struct FingerprintController {
-    jobs: Mutex<HashMap<String, Arc<Mutex<FingerprintJob>>>>,
+    jobs: library_job::Jobs<FingerprintJob>,
 }
 
 #[derive(Clone, Serialize)]
@@ -33,34 +33,46 @@ impl FingerprintJob {
 
 struct FingerprintContext {
     core: Arc<Core>,
-    storage: Arc<Mutex<StorageRegistry>>,
+    source: JobSource,
     cache: Arc<CacheManager>,
     data_dir: PathBuf,
 }
 
-impl Service {
-    pub(super) fn fingerprint_status(&self, id: &str) -> Result<Value> {
-        let mut stats = self.core.fingerprint_stats(id)?;
-        let job = self
-            .fingerprints
+impl FingerprintController {
+    fn running(&self, stop: bool) -> Result<usize> {
+        let jobs = self
             .jobs
             .lock()
-            .map_err(|_| anyhow!("Fingerprint state unavailable"))?
-            .get(id)
-            .cloned();
-        stats["library_id"] = json!(id);
-        stats["remote"] = json!(self.core.library(id)?.storage_id.is_some_and(|source| self
-            .source(&source)
-            .is_ok_and(|source| source.kind != "local")));
-        stats["job"] = match job {
-            Some(job) => serde_json::to_value(
-                &*job
-                    .lock()
-                    .map_err(|_| anyhow!("Fingerprint state unavailable"))?,
-            )?,
-            None => Value::Null,
-        };
-        Ok(stats)
+            .map_err(|_| anyhow!("Fingerprint state unavailable"))?;
+        let mut count = 0;
+        for job in jobs.values() {
+            let mut job = job
+                .lock()
+                .map_err(|_| anyhow!("Fingerprint state unavailable"))?;
+            if job.running() {
+                count += 1;
+                if stop {
+                    job.status = "stopping".into();
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    pub(super) fn request_stop(&self) -> Result<usize> {
+        self.running(true)
+    }
+
+    pub(super) fn active(&self) -> Result<bool> {
+        Ok(self.running(false)? > 0)
+    }
+}
+
+impl Service {
+    pub(super) fn fingerprint_status(&self, id: &str) -> Result<Value> {
+        library_job::snapshot(&self.fingerprints.jobs, id, || {
+            self.core.fingerprint_stats(id)
+        })
     }
 
     pub(super) fn start_fingerprints(&self, id: &str) -> Result<Value> {
@@ -83,7 +95,8 @@ impl Service {
                 bail!("E_IN_USE: 另一图片库正在建立内容指纹，请等待完成或先停止。")
             }
         }
-        let candidates = self.core.fingerprint_candidates(id)?;
+        let source = JobSource::bind(self, &library)?;
+        let candidates = self.core.index_queue(id, IndexKind::Fingerprint)?;
         let job = Arc::new(Mutex::new(FingerprintJob {
             id: format!(
                 "fingerprint-{}-{}",
@@ -111,7 +124,7 @@ impl Service {
         if !candidates.is_empty() {
             let context = FingerprintContext {
                 core: Arc::clone(&self.core),
-                storage: Arc::clone(&self.storage),
+                source,
                 cache: Arc::clone(&self.cache),
                 data_dir: self.data_dir.clone(),
             };
@@ -187,7 +200,7 @@ impl FingerprintContext {
     fn run(
         &self,
         library: &Library,
-        candidates: Vec<Asset>,
+        candidates: Vec<IndexCandidate>,
         state: &Mutex<FingerprintJob>,
     ) -> Result<()> {
         for candidate in candidates {
@@ -203,10 +216,14 @@ impl FingerprintContext {
                     && current.source_prefix == library.source_prefix,
                 "E_CONFLICT: 图库来源已变更，内容指纹任务已停止。"
             );
+            if Self::stopping(state)? {
+                return Ok(());
+            }
             let result = (|| -> Result<Option<u64>> {
                 let asset = self.core.asset(&candidate.id)?;
                 let fingerprint = self.core.asset_fingerprint(&asset.id)?;
-                let (size, sha256) = self.hash(&asset, library)?;
+                let (size, sha256) = self.hash(&asset)?;
+                self.source.verify()?;
                 // A file replaced during the read is not recorded.
                 if !self
                     .core
@@ -229,7 +246,9 @@ impl FingerprintContext {
                 Err(error) => {
                     job.failed += 1;
                     job.error = Some(format!("{}: {error:#}", candidate.filename));
-                    // A connection that is gone will fail every item; stop early.
+                    // Never hold the progress lock while rechecking storage:
+                    // another process can be saving the connection.
+                    drop(job);
                     let text = format!("{error:#}");
                     if text.contains("E_OFFLINE")
                         || matches!(
@@ -238,6 +257,7 @@ impl FingerprintContext {
                                 | neb_storage::Availability::AuthRequired
                                 | neb_storage::Availability::TrustRequired
                         )
+                        || self.source.verify().is_err()
                     {
                         bail!("{text}");
                     }
@@ -247,7 +267,7 @@ impl FingerprintContext {
         Ok(())
     }
 
-    fn hash(&self, asset: &Asset, library: &Library) -> Result<(u64, String)> {
+    fn hash(&self, asset: &Asset) -> Result<(u64, String)> {
         if asset.source_key.is_none() {
             let path = self.core.local_original_path(&asset.id)?;
             return hash_reader(&mut File::open(path)?);
@@ -258,20 +278,14 @@ impl FingerprintContext {
                 return hash_reader(&mut File::open(lease.path())?);
             }
         }
-        let source = library
-            .storage_id
-            .as_deref()
-            .context("E_NOT_FOUND: Remote library has no source")?;
         let key = asset
             .source_key
             .as_deref()
             .context("E_INVALID: Not a remote asset")?;
         // Streamed straight into the hasher: no cache object, no temporary file.
         let mut reader = self
-            .storage
-            .lock()
-            .map_err(|_| anyhow!("Storage state unavailable"))?
-            .open_reader(source, key)?;
+            .source
+            .capture(|storage, id| storage.open_reader(id, key))?;
         let (size, sha256) = hash_reader(&mut reader)?;
         ensure!(
             asset.size == 0 || size == asset.size,

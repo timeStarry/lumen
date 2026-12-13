@@ -28,6 +28,7 @@
   background: var(--nl-hover);
   color: var(--nl-text);
 }
+.nl-icon-btn[aria-expanded='true'],
 .nl-icon-btn[aria-pressed='true'] {
   background: var(--nl-raised);
   color: var(--nl-text);

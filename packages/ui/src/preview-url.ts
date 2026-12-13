@@ -1,5 +1,4 @@
 import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core';
-import { demoMediaUrl, demoPreviewUrl } from './demo';
 import { TIER_PIXELS, type Asset, type PreviewTier } from './model';
 
 export { TIER_PIXELS, type PreviewTier };
@@ -29,7 +28,8 @@ export function previewUrl(
 ): string | Promise<string> {
   const revision = uncropped ? asset.source_revision || 0 : asset.preview_revision || 0;
   if (!isTauri())
-    return demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw, superResScale);
+    return import('./demo').then(({ demoPreviewUrl }) =>
+      demoPreviewUrl(asset.id, tier, uncropped, revision, preferRaw, superResScale));
   const rawSeg = preferRaw ? '/raw' : '';
   const srSeg = uncropped && (superResScale === 2 || superResScale === 4) ? `/sr${superResScale}` : '';
   const maxSeg =
@@ -41,6 +41,16 @@ export function previewUrl(
     'neb',
   );
 }
+/** A separate native route has no path to remote reads or original decoding. */
+export function thumbnailUrl(
+  asset: Pick<Asset, 'id' | 'preview_revision'>,
+  tier: PreviewTier,
+  cachedOnly: boolean,
+): string | Promise<string> {
+  if (!cachedOnly || !isTauri()) return previewUrl(asset, tier);
+  return convertFileSrc(`${asset.id}/${tier}/0/${asset.preview_revision || 0}/cached`, 'neb');
+}
+
 let cachedMediaBase: Promise<string | null> | undefined;
 
 function resolveDesktopMediaBase(): Promise<string | null> {
@@ -63,7 +73,7 @@ export function resetMediaBaseCache(): void {
  */
 export function mediaUrl(asset: Pick<Asset, 'id' | 'preview_revision'>): string | Promise<string> {
   const revision = asset.preview_revision || 0;
-  if (!isTauri()) return demoMediaUrl(asset.id);
+  if (!isTauri()) return import('./demo').then(({ demoMediaUrl }) => demoMediaUrl(asset.id));
   return resolveDesktopMediaBase().then((base) =>
     base
       ? `${base}/${encodeURIComponent(asset.id)}/${revision}`

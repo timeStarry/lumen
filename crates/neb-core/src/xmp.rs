@@ -4,11 +4,11 @@
 //! `<stem>.xmp` (or an existing companion `.xmp`) atomically while preserving
 //! all third-party Camera Raw (`crs:*`), Dublin Core (`dc:*`), and history tags.
 
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+mod local;
+mod local_file;
+mod local_packet;
+
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{SecondsFormat, Utc};
@@ -93,67 +93,15 @@ pub fn normalize_keyword_path(raw: &str) -> Option<String> {
     Some(joined)
 }
 
-/// Locate an existing sidecar beside `image_path` without following symlinks outside its folder.
+/// Best-effort discovery only. An ambiguous or unsafe candidate is not usable.
+/// Reads and writes use the fallible lookup directly so errors never mean "create".
 pub fn find_sidecar_for_read(image_path: &Path) -> Option<PathBuf> {
-    let parent = image_path.parent()?;
-    let stem = image_path.file_stem()?.to_str()?;
-    let filename = image_path.file_name()?.to_str()?;
-
-    let exact_candidates = [
-        format!("{stem}.xmp"),
-        format!("{stem}.XMP"),
-        format!("{filename}.xmp"),
-        format!("{filename}.XMP"),
-    ];
-    for name in &exact_candidates {
-        let candidate = parent.join(name);
-        if is_regular_sidecar(&candidate) {
-            return Some(candidate);
-        }
-    }
-
-    let wanted_stem = format!("{}.xmp", stem.to_lowercase());
-    let wanted_full = format!("{}.xmp", filename.to_lowercase());
-    let entries = fs::read_dir(parent).ok()?;
-    for entry in entries.flatten().take(10_000) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let lower = name.to_string_lossy().to_lowercase();
-        if lower == wanted_stem || lower == wanted_full {
-            let path = entry.path();
-            if is_regular_sidecar(&path) {
-                return Some(path);
-            }
-        }
-    }
-    None
+    local::lookup(image_path).ok()?.existing_path()
 }
 
 /// Target `.xmp` path for writing: reuse an existing sidecar filename if present, else `<stem>.xmp`.
 pub fn sidecar_path_for_write(image_path: &Path) -> Result<PathBuf> {
-    if let Some(existing) = find_sidecar_for_read(image_path) {
-        return Ok(existing);
-    }
-    let parent = image_path
-        .parent()
-        .context("E_INVALID: Image path has no parent directory")?;
-    let stem = image_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .context("E_INVALID: Image path has no valid file stem")?;
-    Ok(parent.join(format!("{stem}.xmp")))
-}
-
-fn is_regular_sidecar(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .ok()
-        .is_some_and(|meta| meta.file_type().is_file() && meta.len() <= MAX_XMP_BYTES)
+    Ok(local::lookup(image_path)?.path)
 }
 
 /// Candidate `.xmp` sidecar keys for a portable slash-separated `source_key`,
@@ -206,22 +154,12 @@ pub fn parse_xmp_bytes(bytes: &[u8]) -> Result<SidecarData> {
 
 /// Parse rating, pick/reject flag, label, and axis-aligned normalized crop from an image's `.xmp`.
 pub fn read_sidecar_for_image(image_path: &Path) -> Result<Option<SidecarData>> {
-    let Some(sidecar_path) = find_sidecar_for_read(image_path) else {
+    let target = local::lookup(image_path)?;
+    let Some(content) = target.read()? else {
         return Ok(None);
     };
-    let meta =
-        fs::symlink_metadata(&sidecar_path).context("E_IO: Cannot inspect XMP sidecar metadata")?;
-    ensure!(
-        meta.file_type().is_file(),
-        "E_INVALID: XMP sidecar must be a regular file"
-    );
-    ensure!(
-        meta.len() <= MAX_XMP_BYTES,
-        "E_LIMIT: XMP sidecar exceeds 2 MiB limit"
-    );
-    let content = fs::read_to_string(&sidecar_path).context("E_IO: Cannot read XMP sidecar")?;
     let mut parsed = parse_xmp_str(&content)?;
-    parsed.path = sidecar_path;
+    parsed.path = target.path;
     Ok(Some(parsed))
 }
 
@@ -904,23 +842,8 @@ pub fn write_sidecar_for_image_with_edit(
     edit: Option<&EditRecipe>,
     keywords: Option<&[String]>,
 ) -> Result<Option<PathBuf>> {
-    let existing_path = find_sidecar_for_read(image_path);
-    let existing_xml = match &existing_path {
-        Some(existing) => {
-            let meta = fs::symlink_metadata(existing)
-                .context("E_IO: Cannot inspect existing XMP sidecar")?;
-            ensure!(
-                meta.file_type().is_file(),
-                "E_INVALID: Existing XMP sidecar is not a regular file"
-            );
-            ensure!(
-                meta.len() <= MAX_XMP_BYTES,
-                "E_LIMIT: Existing XMP sidecar exceeds 2 MiB limit"
-            );
-            Some(fs::read_to_string(existing).context("E_IO: Cannot read existing XMP sidecar")?)
-        }
-        None => None,
-    };
+    let target = local::lookup(image_path)?;
+    let existing_xml = target.read()?;
 
     let Some(xml_bytes) = prepare_sidecar_bytes_with_edit(
         existing_xml.as_deref(),
@@ -935,28 +858,9 @@ pub fn write_sidecar_for_image_with_edit(
         return Ok(None);
     };
 
-    let target_path = match &existing_path {
-        Some(p) => p.clone(),
-        None => sidecar_path_for_write(image_path)?,
-    };
-    let parent = target_path
-        .parent()
-        .context("E_INVALID: Sidecar target has no parent directory")?;
-    ensure!(parent.is_dir(), "E_OFFLINE: Image folder is unavailable");
-
-    let mut temp = tempfile::Builder::new()
-        .prefix(".neb-xmp-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .context("E_IO: Cannot create temporary XMP file")?;
-    temp.write_all(&xml_bytes)
-        .context("E_IO: Cannot write temporary XMP file")?;
-    temp.as_file()
-        .sync_all()
-        .context("E_IO: Cannot sync temporary XMP file")?;
-    temp.persist(&target_path)
-        .map_err(|e| anyhow::anyhow!("E_IO: Cannot commit XMP sidecar: {}", e.error))?;
-    Ok(Some(target_path))
+    target
+        .publish(image_path, existing_xml.as_deref(), &xml_bytes)
+        .map(Some)
 }
 
 pub fn merge_xmp_str(

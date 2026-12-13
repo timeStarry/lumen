@@ -129,11 +129,14 @@
 }
 .nl-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--nl-aside-width);
+  grid-template-columns: minmax(0, 1fr) min(var(--nl-aside-width), 48%);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
   min-height: 0;
 }
 .nl-split-main {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--nl-s-6);
   min-width: 0;
@@ -145,6 +148,7 @@
 .nl-split-aside {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
@@ -180,6 +184,7 @@
 }
 .nl-split-aside-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--nl-s-5);
   min-width: 0;
@@ -189,13 +194,24 @@
 }
 .nl-split-aside-foot {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--nl-s-2);
   padding: var(--nl-s-4) var(--nl-s-5) var(--nl-s-5);
   border-top: 1px solid var(--nl-line);
 }
 @media (max-width: 960px) {
+  .nl-split-main,
+  .nl-split-aside-body,
+  .nl-split-aside-foot {
+    padding: var(--nl-s-4);
+    gap: var(--nl-s-3);
+  }
+}
+@media (max-width: 699px) {
   .nl-split {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: max-content max-content;
+    align-content: start;
     overflow: auto;
   }
   .nl-split-main {
@@ -203,7 +219,11 @@
     border-right: 0;
   }
   .nl-split-aside {
+    grid-template-rows: max-content auto;
     border-top: 1px solid var(--nl-line);
+  }
+  .nl-split-aside-body {
+    overflow: visible;
   }
   .nl-split-resizer {
     display: none;
@@ -227,7 +247,7 @@
 }
 .nl-steps li + li::before {
   content: '';
-  width: 20px;
+  width: var(--nl-s-5);
   height: 1px;
   margin-right: var(--nl-s-1);
   background: var(--nl-line-strong);

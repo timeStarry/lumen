@@ -163,6 +163,10 @@ test('default library sort preference and video format filtering & stage', async
   expect(barBox).not.toBeNull();
   expect(stagePaddingTop).toBeGreaterThanOrEqual(barBox!.height);
 
+  // A decoded video frame is counted even when the user enters culling after playback.
+  await page.keyboard.press('Shift+C');
+  await expect(page.locator('.viewer-overlay .cull-bar-seen')).toHaveText('已看 1 / 3');
+  await page.keyboard.press('Shift+C');
   await page.keyboard.press('p');
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: /clip-mid\.webm.*留用/ })).toBeVisible();

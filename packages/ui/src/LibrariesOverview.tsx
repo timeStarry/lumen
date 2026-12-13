@@ -1,11 +1,12 @@
 import { For, Show, createMemo, createSignal, type JSX } from 'solid-js';
 import Icon from './Icon';
 import OverflowMenu from './OverflowMenu';
-import { previewCrossOrigin, previewUrl } from './preview-url';
+import { previewCrossOrigin, thumbnailUrl } from './preview-url';
 import { Badge, Button, EmptyState, PageHeader, StatusDot } from './ui';
 import type { MenuEntry } from './ui';
 import type { Library } from './model';
 import { librarySourceBadge, summarizeLibraries } from './overview-model';
+import { networkLibrary } from './network-path';
 import { availabilityPresentation, libraryLocation } from './workspace';
 import './library/libraries.css';
 
@@ -37,7 +38,7 @@ export default function LibrariesOverview(props: {
         title="全部图片库"
         subtitle={
           props.libraries.length
-            ? `${props.libraries.length} 个图片库 · ${summary().totalPhotos.toLocaleString()} 张`
+            ? `${props.libraries.length} 个图片库 · ${summary().totalPhotos.toLocaleString()} 个文件`
             : undefined
         }
         actions={
@@ -71,6 +72,13 @@ export default function LibrariesOverview(props: {
               <span>在线</span>
               <b>{summary().online}</b>
             </span>
+            <Show when={summary().unchecked > 0}>
+              <span class="libraries-summary-item">
+                <StatusDot state="off" label="未检测" />
+                <span>未检测</span>
+                <b>{summary().unchecked}</b>
+              </span>
+            </Show>
             <Show when={summary().removable > 0}>
               <span class="libraries-summary-item">
                 <Icon name="usb" size={14} />
@@ -93,7 +101,7 @@ export default function LibrariesOverview(props: {
               </span>
             </Show>
             <span class="libraries-summary-total">
-              共索引 <b>{summary().totalPhotos.toLocaleString()}</b> 张照片
+              共索引 <b>{summary().totalPhotos.toLocaleString()}</b> 个文件
             </span>
           </div>
 
@@ -135,7 +143,7 @@ export default function LibrariesOverview(props: {
                         </span>
                         <span class="library-tile-meta">
                           {library.asset_count
-                            ? `${library.asset_count.toLocaleString()} 张`
+                            ? `${library.asset_count.toLocaleString()} 个文件`
                             : '尚无照片'}
                           <Show when={library.volume_label}>
                             {(vol) => <span>{` · 卷 ${vol()}`}</span>}
@@ -230,15 +238,15 @@ function Covers(props: { library: Library }) {
           </span>
         }
       >
-        <For each={ids()}>{(id) => <Cover id={id} />}</For>
+        <For each={ids()}>{(id) => <Cover id={id} cachedOnly={networkLibrary(props.library)} />}</For>
       </Show>
     </span>
   );
 }
 
-function Cover(props: { id: string }) {
+function Cover(props: { id: string; cachedOnly: boolean }) {
   const [src, setSrc] = createSignal<string>();
-  void Promise.resolve(previewUrl({ id: props.id }, 't256')).then(setSrc, () => undefined);
+  void Promise.resolve(thumbnailUrl({ id: props.id }, 't256', props.cachedOnly)).then(setSrc, () => undefined);
   return (
     <Show when={src()} fallback={<i />}>
       {(url) => (
@@ -247,6 +255,7 @@ function Cover(props: { id: string }) {
           crossOrigin={previewCrossOrigin(url())}
           alt=""
           loading="lazy"
+          onError={() => setSrc(undefined)}
           draggable={false}
         />
       )}

@@ -1,4 +1,13 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  type JSX,
+} from 'solid-js';
 import { chooseDirectory, desktop, execute, listVolumes } from './api';
 import {
   bytes,
@@ -11,16 +20,10 @@ import {
   type ImportResult,
   type Library,
   type OrganizeRules,
-  type ScanResult,
-  type StorageConfig,
   type Volume,
-  type WriteCapability,
   type WriteCheck,
 } from './model';
-import {
-  readImportPreferences,
-  writeImportPreferences,
-} from './preferences';
+import { readImportPreferences, writeImportPreferences } from './preferences';
 import {
   availabilityPresentation,
   defaultOrganizeRules,
@@ -29,23 +32,45 @@ import {
   isRemoteLibrary,
   libraryLocation,
   matchVolumeForPath,
+  removableSourceForPath,
   organizeExample,
   renamePrefixError,
   sourceKind,
   subfolderError,
 } from './workspace';
 import {
-  companionGroupKey,
   DualBackupSection,
   ImportLiveProgress,
   ImportPostActions,
-  isSelectableImportItem,
   RenameRuleSection,
 } from './import/ImportExtras';
-import ImportPlanView, {
-  computeImportPlanStats,
+import ImportPlanView from './import/ImportPlanView';
+import {
+  summarizeImportPlan,
+  withSelectedTotals,
   type ReviewFilter,
-} from './import/ImportPlanView';
+} from './import/import-plan-stats';
+import { createImportAccess } from './import/target-access';
+import { createPlanController } from './import/plan-controller';
+import { receiptBatch } from './library/batch-navigation';
+import ImportHistory from './import/ImportHistory';
+import { createImportHistory } from './import/history';
+import { ImportScan } from './import/ImportScan';
+import ImportSources from './import/ImportSources';
+import { duplicateHint } from './import/scan-presentation';
+import { trackBackgroundImport } from './import/scan-activity';
+import { KEYS } from './keymap';
+import { createWriteVerification } from './import/write-verification';
+import { importOutcome } from './import/result-state';
+import {
+  backupReview,
+  destinationKey,
+  executionSubset,
+  importProblem,
+  importSelection,
+  reviewedLocation,
+  selectedDestinations,
+} from './import/review-state';
 import Icon from './Icon';
 import {
   Badge,
@@ -54,16 +79,14 @@ import {
   Checkbox,
   DataTable,
   Dialog,
-  Drawer,
   EmptyState,
   Field,
-  Group,
-  IconButton,
   ListRow,
   PageHeader,
   Select,
   Spinner,
   SplitPage,
+  Steps,
   StatusDot,
   Switch,
   TextInput,
@@ -87,22 +110,25 @@ export default function ImportWorkspace(props: {
   active: boolean;
   libraries: Library[];
   externalImportRequest?: { seq: number; path: string };
+  droppedSource?: { path: string };
   onCreateLibrary: () => void;
   onImported: (library: Library, result: ImportResult) => void;
   onOpenLibrary: (library: Library) => void;
-  onCull?: (library: Library, batch: ImportBatch) => void;
-  /** Saved locations, used to sync a NAS target's connection and write status. */
-  sources?: StorageConfig[];
+  onBrowse: () => void;
+  onBatch: (library: Library, batch: ImportBatch, route: 'overview' | 'cull') => void;
+  onCreateWork: (batch: ImportBatch) => void;
+  creatingWork: boolean;
   onWriteChecked?: (library: Library, check: WriteCheck) => void;
-  onRetryConnection?: (library: Library) => Promise<void>;
+  onWriteWarning: (message: string) => void;
   onReconnectSource?: (library: Library) => void;
 }) {
   const initialPrefs = readImportPreferences();
   const [volumes, setVolumes] = createSignal<Volume[]>([]);
   const [showAll, setShowAllState] = createSignal(initialPrefs.showAll);
   const [volumeError, setVolumeError] = createSignal('');
+  const [refreshingVolumes, setRefreshingVolumes] = createSignal(false);
+  const [volumesReady, setVolumesReady] = createSignal(false);
   const [source, setSource] = createSignal('');
-  const [targetId, setTargetIdState] = createSignal(initialPrefs.targetId);
   const [rules, setRulesState] = createSignal<OrganizeRules>(initialPrefs.rules);
   const [deduplicate, setDeduplicateState] = createSignal(initialPrefs.deduplicate);
   const [backupEnabled, setBackupEnabledState] = createSignal(initialPrefs.backupEnabled);
@@ -116,6 +142,7 @@ export default function ImportWorkspace(props: {
     initialPrefs.defaultPresetMode,
   );
   const [advancedOpen, setAdvancedOpen] = createSignal(false);
+  const [showSource, setShowSource] = createSignal(true);
   const [selectedSources, setSelectedSources] = createSignal<Set<string>>(new Set());
   const [cards, setCards] = createSignal<Card[]>([]);
   const [presets, setPresets] = createSignal<ImportPreset[]>([]);
@@ -124,38 +151,63 @@ export default function ImportWorkspace(props: {
   const [identified, setIdentified] = createSignal<CardIdentification>();
   const [cardName, setCardName] = createSignal('');
   const [bindId, setBindId] = createSignal('');
-  const [plan, setPlan] = createSignal<ImportPlan>();
   const [plannedTarget, setPlannedTarget] = createSignal<Library>();
   const [result, setResult] = createSignal<ImportResult>();
-  const [history, setHistory] = createSignal<ImportResult[]>([]);
-  const [planning, setPlanning] = createSignal(false);
+  const completedBatch = () => result() && receiptBatch(result()!, props.libraries);
+  function showBatch(route: 'overview' | 'cull') {
+    const linked = completedBatch();
+    if (!linked) return;
+    setResult(undefined);
+    props.onBatch(linked.library, linked.item, route);
+  }
+  const outcome = createMemo(() => {
+    const job = result();
+    return job && importOutcome(job);
+  });
+  const history = createImportHistory(() =>
+    desktop ? execute<ImportResult[]>('import.history', { summary: true }) : Promise.resolve([]),
+  );
+  let volumeRequest: Promise<Volume[]> | undefined;
+  let cardsRequest: Promise<void> | undefined;
   const [executing, setExecuting] = createSignal(false);
   const [busy, setBusy] = createSignal('');
   const [error, setError] = createSignal('');
   const [scanMessage, setScanMessage] = createSignal('');
-  const [checkingTargetIds, setCheckingTargetIds] = createSignal<ReadonlySet<string>>(new Set());
-  const [targetWriteCapabilities, setTargetWriteCapabilities] = createSignal<
-    Record<string, WriteCapability>
-  >({});
-  const [targetWriteErrors, setTargetWriteErrors] = createSignal<Record<string, string>>({});
   const [filter, setFilter] = createSignal<ReviewFilter>('all');
   const [includeLikely, setIncludeLikely] = createSignal(false);
-  const [historyOpen, setHistoryOpen] = createSignal(false);
 
-  const autoCheckedKeys = new Set<string>();
+  // A saved target or a card preset is not permission to contact a server this session.
   let initialized = false;
-  let planRequestSeq = 0;
-  let replanTimer: ReturnType<typeof setTimeout> | undefined;
-  let appliedLockedPreset = false;
+  let sourceRequest = 0;
+  const [identifying, setIdentifying] = createSignal(false);
+  const [scanStopped, setScanStopped] = createSignal(false);
+  // A locked startup preset may point somewhere other than the last-used
+  // destination. Resolve it once before any manual or automatic planning.
+  const [pendingDefault, setPendingDefault] = createSignal(
+    desktop && initialPrefs.defaultPresetMode !== 'last',
+  );
   let lastExternalImportSeq = 0;
-  let autoPlanPendingSource = '';
+  let defaultRequest = 0;
+  const [autoPlanPendingSource, setAutoPlanPendingSource] = createSignal('');
+  const targets = () => importTargets(props.libraries);
+  const access = createImportAccess({
+    initialId: initialPrefs.targetId,
+    targets,
+    source,
+    volumes,
+    ready: volumesReady,
+    volumeError,
+    backup: () => (backupEnabled() ? backupPath() : undefined),
+  });
+  const { targetId, targetNotice, unknownVolume, needsBackupApproval, permitted } = access;
+  const selectedTarget = () => (pendingDefault() ? undefined : access.selectedTarget());
 
   const setShowAll = (next: boolean) => {
     setShowAllState(next);
     writeImportPreferences({ showAll: next });
   };
   const setTargetId = (next: string) => {
-    setTargetIdState(next);
+    access.choose(next);
     writeImportPreferences({ targetId: next });
   };
   const updateRules = (patch: Partial<OrganizeRules>) => {
@@ -184,12 +236,8 @@ export default function ImportWorkspace(props: {
     writeImportPreferences({ defaultPresetMode: next });
   };
 
-  const targets = () => importTargets(props.libraries);
-  const selectedTarget = () => targets().find((library) => library.id === targetId());
   const selectedVolume = () => volumes().find((volume) => volume.path === source());
   const shownVolumes = () => volumes().filter((volume) => showAll() || volume.removable);
-  const locationOf = (library?: Library) =>
-    props.sources?.find((item) => item.id === library?.storage_id);
   const knownCard = () => {
     const value = identified();
     return value?.status === 'known' ? value.card : undefined;
@@ -206,31 +254,43 @@ export default function ImportWorkspace(props: {
     return (
       !sameRules(rules(), presetRules) ||
       deduplicate() !== preset.deduplicate ||
-      (targets().some((l) => l.id === preset.library_id) && targetId() !== preset.library_id)
+      targetId() !== preset.library_id
     );
   };
-  const historyJobs = () => history().filter((job) => job.id !== result()?.id);
+
+  function holdDestination(message: string) {
+    access.holdDestination(message);
+    setPresetIdState('');
+    setPendingDefault(false);
+  }
 
   function applyPreset(id: string) {
-    setPresetId(id);
     const preset = presets().find((item) => item.id === id);
-    if (!preset) return;
+    if (!preset) {
+      holdDestination('没有读到默认方案。请核对设置，手动选择目标图片库。');
+      return;
+    }
+    setPresetId(id);
     const merged = { ...defaultOrganizeRules(), ...preset.rules };
     setRulesState(merged);
     setDeduplicateState(preset.deduplicate);
-    const validTarget = targets().some((library) => library.id === preset.library_id)
-      ? preset.library_id
-      : targetId();
-    if (validTarget !== targetId()) setTargetIdState(validTarget);
+    access.restore(preset.library_id);
     writeImportPreferences({
       presetId: id,
       rules: merged,
       deduplicate: preset.deduplicate,
-      targetId: validTarget,
+      targetId: preset.library_id,
     });
   }
 
-  async function refreshCards() {
+  function loadCards() {
+    return (cardsRequest ??= refreshCards(true).finally(() => {
+      cardsRequest = undefined;
+      setPendingDefault(false);
+    }));
+  }
+
+  async function refreshCards(startup = false) {
     if (!desktop) return;
     try {
       const [cardList, presetList] = await Promise.all([
@@ -240,30 +300,50 @@ export default function ImportWorkspace(props: {
       setCards(cardList);
       setPresets(presetList);
       const locked = defaultPresetMode();
-      if (locked !== 'last' && !appliedLockedPreset && !knownCard()?.default_preset_id) {
+      if (startup && pendingDefault() && !knownCard()?.default_preset_id) {
         if (presetList.some((p) => p.id === locked)) {
-          appliedLockedPreset = true;
           applyPreset(locked);
         } else {
           setDefaultPresetMode('last');
+          holdDestination('默认方案已不可用。请手动选择目标图片库。');
         }
       }
     } catch (e) {
+      if (startup && pendingDefault())
+        holdDestination('读取默认方案失败。请核对设置，手动选择目标图片库。');
       setError(errorMessage(e));
     }
   }
 
-  async function identify(volume: Volume) {
-    setSource(volume.path);
+  function changeSource(path: string) {
+    ++sourceRequest;
+    setScanStopped(false);
+    setAutoPlanPendingSource('');
+    setIdentifying(false);
+    setShowSource(true);
+    planner.reset(path.trim() === source().trim());
+    setSource(path);
     setIdentified(undefined);
     setBindId('');
     setResult(undefined);
+    setError('');
+  }
+
+  async function identify(volume: Volume) {
+    changeSource(volume.path);
+    setShowSource(false);
+    const token = sourceRequest;
+    setIdentifying(true);
     if (desktop && volume.removable) {
       try {
         const value = await execute<CardIdentification>('card.identify', {
           mount_path: volume.path,
           volume_label: volume.name || null,
         });
+        // A fast card can be identified before the initial preset list arrives.
+        if (value.status === 'known' && value.card.default_preset_id && cardsRequest)
+          await cardsRequest;
+        if (token !== sourceRequest) return;
         setIdentified(value);
         if (value.status === 'known') {
           if (value.card.default_preset_id) applyPreset(value.card.default_preset_id);
@@ -272,17 +352,24 @@ export default function ImportWorkspace(props: {
           setBindId(value.candidates[0]?.id || '');
         }
       } catch (e) {
+        if (token !== sourceRequest) return;
+        setIdentifying(false);
+        holdDestination('没有识别出这张卡的设置。请手动选择目标图片库。');
         setError(errorMessage(e));
+        setShowSource(true);
+        return;
       }
     }
-    if (canPlanPath(volume.path)) {
-      void generatePlan();
-    }
+    if (token !== sourceRequest) return;
+    setIdentifying(false);
+    if (canPlanPath(volume.path) && permitted()) void planner.generatePlan();
+    else setAutoPlanPendingSource(volume.path);
   }
 
   async function registerCard(bind: boolean) {
     const volume = volumes().find((item) => item.path === source());
-    if (!volume) return;
+    if (!volume || busy() || executing()) return;
+    const token = sourceRequest;
     setBusy(bind ? '正在绑定存储卡…' : '正在登记存储卡…');
     setError('');
     try {
@@ -291,11 +378,12 @@ export default function ImportWorkspace(props: {
         volume_label: volume.name || null,
         ...(bind ? { card_id: bindId() } : { name: cardName().trim() }),
       });
+      if (token !== sourceRequest) return;
       setIdentified({ status: 'known', card });
       if (card.default_preset_id) applyPreset(card.default_preset_id);
       await refreshCards();
     } catch (e) {
-      setError(errorMessage(e));
+      if (token === sourceRequest) setError(errorMessage(e));
     } finally {
       setBusy('');
     }
@@ -303,7 +391,7 @@ export default function ImportWorkspace(props: {
 
   async function savePreset() {
     const name = presetName().trim();
-    if (!name || !targetId()) return;
+    if (!name || !selectedTarget()) return;
     setBusy('正在保存导入方案…');
     try {
       const existing = presets().find((item) => item.name === name);
@@ -327,40 +415,38 @@ export default function ImportWorkspace(props: {
   async function setCardDefault() {
     const card = knownCard();
     if (!card) return;
+    const request = ++defaultRequest;
+    const sourceToken = sourceRequest;
+    const current = () =>
+      request === defaultRequest && sourceToken === sourceRequest && knownCard()?.id === card.id;
     try {
       const updated = await execute<Card>('card.update', {
         id: card.id,
         default_preset_id: presetId() || null,
       });
+      if (!current() || updated.id !== card.id) return;
       setIdentified({ status: 'known', card: updated });
       await refreshCards();
     } catch (e) {
-      setError(errorMessage(e));
+      if (current()) setError(errorMessage(e));
     }
   }
 
   createEffect(() => {
-    const available = targets();
-    if (!available.some((l) => l.id === targetId())) {
-      const fallback = available[0]?.id || '';
-      setTargetIdState(fallback);
-    }
-  });
-
-  createEffect(() => {
     const currentSource = source();
-    const currentTarget = targetId();
+    const currentTarget = selectedTarget();
     if (
-      autoPlanPendingSource &&
+      autoPlanPendingSource() &&
       currentTarget &&
-      currentSource === autoPlanPendingSource &&
+      currentSource === autoPlanPendingSource() &&
+      permitted() &&
       canPlanPath(currentSource) &&
       !plan() &&
       !planning() &&
       !executing()
     ) {
-      autoPlanPendingSource = '';
-      void generatePlan();
+      setAutoPlanPendingSource('');
+      void planner.generatePlan();
     }
   });
 
@@ -379,33 +465,50 @@ export default function ImportWorkspace(props: {
     ),
   );
 
+  createEffect(
+    on(
+      () => props.droppedSource,
+      (drop) => {
+        if (!props.active || !drop?.path) return;
+        if (executing()) {
+          setError('当前导入还没有结束。请在完成后再拖入新来源。');
+          return;
+        }
+        const volume = matchVolumeForPath(volumes(), drop.path);
+        if (volume) void identify(volume);
+        else chooseFolder(drop.path);
+      },
+    ),
+  );
+
+  function chooseFolder(path: string) {
+    changeSource(path);
+    setShowSource(false);
+    if (canPlanPath(path) && permitted()) void planner.generatePlan();
+    else setAutoPlanPendingSource(path);
+  }
+
   async function applyExternalImport(incomingPath: string) {
+    changeSource(incomingPath);
+    setShowSource(false);
+    const token = sourceRequest;
+    setIdentifying(true);
     const needInit = !initialized;
-    if (needInit) {
-      initialized = true;
-      void refreshHistory();
-    }
+    if (needInit) initialized = true;
     const [freshVolumes] = await Promise.all([
       refreshVolumes(),
-      needInit ? refreshCards() : Promise.resolve(),
+      needInit ? loadCards() : cardsRequest,
     ]);
+    if (token !== sourceRequest) return;
     const matched = matchVolumeForPath(freshVolumes, incomingPath);
     if (matched) {
       if (!matched.removable && !showAll()) setShowAll(true);
-      autoPlanPendingSource = matched.path;
       await identify(matched);
       return;
     }
-    setSource(incomingPath);
-    setIdentified(undefined);
-    setBindId('');
-    setResult(undefined);
-    setPlan(undefined);
-    setError('');
-    autoPlanPendingSource = incomingPath;
-    if (canPlanPath(incomingPath)) {
-      void generatePlan();
-    }
+    setIdentifying(false);
+    if (canPlanPath(incomingPath) && permitted()) void planner.generatePlan();
+    else setAutoPlanPendingSource(incomingPath);
   }
 
   // Auto-reset completed settlement screen whenever the user leaves Import (while idle),
@@ -415,6 +518,7 @@ export default function ImportWorkspace(props: {
       () => props.active,
       (active, prevActive) => {
         if (!active) {
+          history.close();
           if (prevActive && !executing() && result()) {
             setResult(undefined);
             setScanMessage('');
@@ -424,47 +528,49 @@ export default function ImportWorkspace(props: {
         void refreshVolumes();
         if (!initialized) {
           initialized = true;
-          void refreshHistory();
-          void refreshCards();
+          void loadCards();
         }
       },
     ),
   );
 
   onCleanup(() => {
-    if (replanTimer) clearTimeout(replanTimer);
+    sourceRequest++;
   });
 
-  async function refreshVolumes(): Promise<Volume[]> {
+  function refreshVolumes(): Promise<Volume[]> {
+    return (volumeRequest ??= readVolumes().finally(() => {
+      volumeRequest = undefined;
+    }));
+  }
+
+  async function readVolumes(): Promise<Volume[]> {
     if (!desktop) return [];
-    setVolumeError('');
+    // Keep the last failure in force until we have a fresh map of network drives.
+    setRefreshingVolumes(true);
     try {
       const next = await listVolumes();
       setVolumes(next);
+      setVolumeError('');
       return next;
     } catch (e) {
       setVolumeError(errorMessage(e));
       return volumes();
-    }
-  }
-
-  async function refreshHistory() {
-    if (!desktop) return;
-    try {
-      setHistory(await execute<ImportResult[]>('import.history'));
-    } catch (e) {
-      setError(errorMessage(e));
+    } finally {
+      setRefreshingVolumes(false);
+      setVolumesReady(true);
     }
   }
 
   async function chooseSource() {
+    const token = sourceRequest;
     try {
-      const path = await chooseDirectory('选择 SD 卡、DCIM 或来源文件夹', source().trim() || undefined);
-      if (path) {
-        setSource(path);
-        setIdentified(undefined);
-        setResult(undefined);
-        if (canPlanPath(path)) void generatePlan();
+      const path = await chooseDirectory(
+        '选择 SD 卡、DCIM 或来源文件夹',
+        source().trim() || undefined,
+      );
+      if (path && token === sourceRequest && !executing()) {
+        chooseFolder(path);
       }
     } catch (e) {
       setError(errorMessage(e));
@@ -474,8 +580,11 @@ export default function ImportWorkspace(props: {
   function canPlanPath(pathValue: string): boolean {
     return (
       !executing() &&
+      !identifying() &&
+      !pendingDefault() &&
+      !refreshingVolumes() &&
       desktop &&
-      !!targetId() &&
+      !!selectedTarget() &&
       !!pathValue.trim() &&
       !subfolderError(rules().subfolder) &&
       !renamePrefixError(rules().rename_prefix) &&
@@ -484,94 +593,95 @@ export default function ImportWorkspace(props: {
   }
 
   const canPlan = () => canPlanPath(source());
-
-  async function generatePlan(event?: SubmitEvent) {
-    event?.preventDefault();
-    const target = targets().find((l) => l.id === targetId());
-    const src = source().trim();
-    if (!target || !src || executing()) return;
-    autoPlanPendingSource = '';
-    if (replanTimer) {
-      clearTimeout(replanTimer);
-      replanTimer = undefined;
-    }
-    const seq = ++planRequestSeq;
-    setPlanning(true);
-    setBusy('正在扫描来源并核对内容…');
-    setError('');
-    setResult(undefined);
-    setScanMessage('');
-    try {
-      const next = await execute<ImportPlan>('import.plan', {
-        source: src,
-        ...(isRemoteLibrary(target) ? { library_id: target.id } : { destination: target.root }),
-        ...(backupEnabled() && backupPath().trim()
-          ? { backup_destination: backupPath().trim() }
-          : {}),
-        rules: rules(),
-        deduplicate: deduplicate(),
-      });
-      if (seq !== planRequestSeq) return;
+  const planner = createPlanController({
+    draft: () => ({
+      source: source(),
+      target: selectedTarget(),
+      rules: rules(),
+      deduplicate: deduplicate(),
+      backup: backupEnabled() ? backupPath() : undefined,
+      networkVolume: access.networkVolume(),
+    }),
+    canPlan: () => canPlan() && permitted(),
+    executing,
+    settled: () => !!result(),
+    includeLikely,
+    execute: (params) => execute<ImportPlan>('import.plan', params),
+    scans: {
+      status: (scan_id) => execute('import.plan.status', { scan_id }),
+      cancel: (scan_id) => execute('import.plan.cancel', { scan_id }),
+    },
+    onReady: (): boolean => {
+      if (!canRun() || !permitted() || includeLikely() || backupEnabled() || !deduplicate())
+        return false;
+      void runImport();
+      return true;
+    },
+    onStart: () => {
+      setScanStopped(false);
+      setAutoPlanPendingSource('');
+      setError('');
+      setResult(undefined);
+      setScanMessage('');
+    },
+    onError: setError,
+    apply: (next, target, selected) => {
       setIncludeLikely(false);
       setFilter('all');
-      setSelectedSources(
-        new Set(next.items.filter((item) => item.status === 'pending').map((item) => item.source)),
-      );
-      const liveTarget = targets().find((l) => l.id === target.id) || target;
-      setPlannedTarget({ ...liveTarget });
-      const verified = targetWriteCapabilities()[target.id];
-      setPlan(
-        next.write_capability === 'unverified' && verified === 'verified'
-          ? { ...next, write_capability: 'verified' }
-          : next,
-      );
-    } catch (e) {
-      if (seq === planRequestSeq) setError(errorMessage(e));
-    } finally {
-      if (seq === planRequestSeq) {
-        setPlanning(false);
-        setBusy('');
-      }
-    }
+      setSelectedSources(selected);
+      setPlannedTarget({ ...target });
+      setShowSource(false);
+      const verified = verification.capability();
+      if (next.write_capability === 'unverified' && verified === 'verified')
+        next.write_capability = 'verified';
+    },
+  });
+  const { plan, setPlan, planning } = planner;
+  const resolvingDefault = () => pendingDefault() && !!autoPlanPendingSource();
+  const scanning = () => identifying() || resolvingDefault() || planning();
+
+  function stopScan() {
+    if (!scanning() || executing()) return;
+    sourceRequest++;
+    setAutoPlanPendingSource('');
+    planner.reset(true);
+    setIdentifying(false);
+    setShowSource(true);
+    setScanStopped(true);
   }
 
-  // Live-refresh the existing plan whenever rules, target, deduplicate, or backup config changes.
-  createEffect(
-    on(
-      () => [
-        targetId(),
-        deduplicate(),
-        backupEnabled(),
-        backupPath(),
-        JSON.stringify(rules()),
-      ],
-      () => {
-        if (!plan() || result() || executing()) return;
-        if (!canPlan()) return;
-        if (replanTimer) clearTimeout(replanTimer);
-        replanTimer = setTimeout(() => {
-          replanTimer = undefined;
-          if (!executing() && !result() && canPlan()) void generatePlan();
-        }, 260);
-      },
-      { defer: true },
-    ),
-  );
+  function showSources() {
+    if (scanning()) stopScan();
+    setShowSource(true);
+  }
+
+  function generatePlan(event?: SubmitEvent) {
+    event?.preventDefault();
+    if (!canPlan() || scanning()) return;
+    setAutoPlanPendingSource('');
+    access.approveScan();
+    return planner.generatePlan();
+  }
 
   async function runImport() {
-    if (!plan() || !plannedTarget() || !canRun()) return;
+    const reviewed = plan();
+    const target = plannedTarget();
+    if (!reviewed || !target || !canRun()) return;
+    setShowSource(false);
     setExecuting(true);
-    setBusy('正在复制并校验…');
+    setBusy('正在复制并校验');
     setError('');
     try {
-      const selectable = (plan()!.items || []).filter((item) =>
-        isSelectableImportItem(item, includeLikely()),
+      const subset = executionSubset(
+        reviewed.items,
+        selectedSources(),
+        includeLikely(),
+        planner.scope(),
+        !!reviewed.backup_destination,
       );
-      const subset =
-        selectedSources().size < selectable.length ? [...selectedSources()] : undefined;
       const completed = await execute<ImportResult>('import.execute', {
-        plan_id: plan()!.id,
-        library_id: plannedTarget()!.id,
+        plan_id: reviewed.id,
+        library_id: target.id,
         ...(knownCard() ? { card_id: knownCard()!.id } : {}),
         ...(includeLikely() ? { include_likely_duplicates: true } : {}),
         ...(subset ? { selected_sources: subset } : {}),
@@ -586,11 +696,8 @@ export default function ImportWorkspace(props: {
         setBusy('正在更新目标图片库索引…');
         try {
           if (completed.indexing_error) throw new Error(completed.indexing_error);
-          const scan =
-            completed.indexing ||
-            (await execute<ScanResult>('library.scan', {
-              library_id: plannedTarget()!.id,
-            }));
+          const scan = completed.indexing;
+          if (!scan) throw new Error('没有收到本次入库结果，请在图片库中手动刷新。');
           setScanMessage(
             `图片库已更新${scan.errors.length ? `，${scan.errors.length} 项异常` : ''}。`,
           );
@@ -606,27 +713,19 @@ export default function ImportWorkspace(props: {
         }
         props.onImported(plannedTarget()!, completed);
       }
-      await refreshHistory();
     } catch (e) {
-      setError(errorMessage(e));
+      setError(`导入未完成，请核对历史记录并重新扫描来源。${importProblem(e)}`);
     } finally {
+      void history.refresh();
+      planner.reset(true);
       setExecuting(false);
       setBusy('');
     }
   }
 
   function resetForAnotherSource() {
-    planRequestSeq++;
-    if (replanTimer) {
-      clearTimeout(replanTimer);
-      replanTimer = undefined;
-    }
+    changeSource('');
     setFilter('all');
-    setPlan(undefined);
-    setResult(undefined);
-    setSource('');
-    setIdentified(undefined);
-    setError('');
     setScanMessage('');
   }
 
@@ -671,155 +770,117 @@ export default function ImportWorkspace(props: {
     return parts.join(' · ');
   };
 
+  const planItems = createMemo(() => plan()?.items ?? []);
+  const choices = createMemo(() => importSelection(planItems(), includeLikely()));
+  const summary = createMemo(() => summarizeImportPlan(planItems(), includeLikely()));
   const planStats = createMemo(() =>
-    computeImportPlanStats(plan()?.items || [], selectedSources(), includeLikely()),
+    withSelectedTotals(summary(), choices().selectable, selectedSources()),
   );
 
-  const folders = () => {
-    const groups = new Map<string, number>();
-    for (const item of plan()?.items || []) {
-      if (item.status !== 'pending') continue;
-      const folder = item.relative_path.includes('/')
-        ? item.relative_path.slice(0, item.relative_path.lastIndexOf('/'))
-        : '（根目录）';
-      groups.set(folder, (groups.get(folder) || 0) + 1);
-    }
-    return [...groups.entries()].sort((a, b) => b[1] - a[1]);
-  };
+  const destinations = createMemo(() => selectedDestinations(planItems(), selectedSources()));
+  const folders = () => destinations().folders;
+  const previewPath = createMemo(() =>
+    plan() ? destinations().example : organizeExample(rules()),
+  );
 
-  const isCheckingTarget = (library?: Library) =>
-    !!library && checkingTargetIds().has(library.id);
-
-  const writeStatus = (library?: Library): WriteCapability | undefined => {
-    if (!library || !isRemoteLibrary(library)) return undefined;
-    return (
-      targetWriteCapabilities()[library.id] ??
-      library.write_capability ??
-      locationOf(library)?.write_capability ??
-      'unverified'
-    );
-  };
-
-  async function recheckTarget(library: Library, manual = false) {
-    if (!desktop || !isRemoteLibrary(library) || !library.storage_id) return;
-    if (checkingTargetIds().has(library.id)) return;
-    setCheckingTargetIds((previous) => {
-      const next = new Set(previous);
-      next.add(library.id);
-      return next;
-    });
-    if (manual) {
-      setTargetWriteErrors((previous) => {
-        const next = { ...previous };
-        delete next[library.id];
-        return next;
-      });
-    }
-    try {
-      if (
-        props.onRetryConnection &&
-        (manual || !library.availability || library.availability === 'unchecked')
-      ) {
-        await props.onRetryConnection(library);
-      }
-      const check = await execute<WriteCheck>('storage.write_check', {
+  const verification = createWriteVerification({
+    target: selectedTarget,
+    active: () => desktop && props.active && !executing(),
+    check: (library) =>
+      execute<WriteCheck>('storage.write_check', {
         id: library.storage_id,
-        library_id: library.id,
-      });
-      setTargetWriteCapabilities((previous) => ({
-        ...previous,
-        [library.id]: check.write_capability,
-      }));
-      setTargetWriteErrors((previous) => {
-        const next = { ...previous };
-        if (check.write_capability === 'verified') delete next[library.id];
-        else if (check.error) next[library.id] = check.error;
-        else next[library.id] = '目标网络位置当前无法安全写入，请检查共享目录读写权限。';
-        return next;
-      });
+        ...reviewedLocation(library),
+      }),
+    apply: (library, result) => {
       setPlan((current) =>
-        current && (current.library_id === library.id || plannedTarget()?.id === library.id)
-          ? { ...current, write_capability: check.write_capability }
+        current && destinationKey(plannedTarget()) === destinationKey(library)
+          ? { ...current, write_capability: result.write_capability }
           : current,
       );
-      props.onWriteChecked?.(library, check);
-    } catch (e) {
-      setTargetWriteErrors((previous) => ({
-        ...previous,
-        [library.id]: errorMessage(e),
-      }));
-    } finally {
-      setCheckingTargetIds((previous) => {
-        const next = new Set(previous);
-        next.delete(library.id);
-        return next;
-      });
-    }
-  }
-
-  createEffect(() => {
-    if (!props.active || !desktop) return;
-    const candidate =
-      (plan()
-        ? targets().find((l) => l.id === plannedTarget()?.id) || plannedTarget()
-        : undefined) || selectedTarget();
-    if (!candidate || !isRemoteLibrary(candidate) || !candidate.storage_id) return;
-    const current = writeStatus(candidate);
-    if (current && current !== 'unverified') return;
-    const availability = candidate.availability || 'unchecked';
-    if (availability === 'auth_required' || availability === 'trust_required') return;
-    const key = `${candidate.id}:${availability}`;
-    if (autoCheckedKeys.has(key)) return;
-    autoCheckedKeys.add(key);
-    void recheckTarget(candidate, false);
+      props.onWriteChecked?.(library, result);
+    },
+    leftover: props.onWriteWarning,
   });
+  const writeBlocked = () =>
+    isRemoteLibrary(selectedTarget()) &&
+    (verification.failure() ||
+      (plan()?.write_capability ?? verification.capability()) !== 'verified');
 
-  const livePlannedTarget = () =>
-    targets().find((l) => l.id === plannedTarget()?.id) || plannedTarget() || selectedTarget();
-
-  const writeBlocked = () => {
-    const cap = plan()?.write_capability ?? writeStatus(livePlannedTarget());
-    return !!cap && cap !== 'verified';
-  };
-
+  const backup = createMemo(() => backupReview(plan(), includeLikely(), planner.scope()));
+  const repairBackup = () => backup().repairOnly;
   const canRun = () =>
     !busy() &&
     !planning() &&
     !executing() &&
-    !!plan() &&
-    selectedSources().size > 0 &&
+    planner.current() &&
+    canPlan() &&
+    !verification.checking() &&
+    (planStats().selectedCount > 0 || repairBackup()) &&
     !writeBlocked();
 
-  function toggleSourceItem(sourcePath: string, checked: boolean) {
-    const group = companionGroupKey(sourcePath);
-    const next = new Set(selectedSources());
-    for (const item of plan()?.items || []) {
-      if (!isSelectableImportItem(item, includeLikely())) continue;
-      if (companionGroupKey(item.source) !== group) continue;
-      if (checked) next.add(item.source);
-      else next.delete(item.source);
+  createEffect(() => {
+    if (!props.active) return;
+    function submit(event: KeyboardEvent) {
+      if (
+        event.key !== 'Enter' ||
+        !(event.ctrlKey || event.metaKey) ||
+        event.isComposing ||
+        event.repeat ||
+        event.shiftKey ||
+        event.altKey ||
+        event.defaultPrevented ||
+        document.querySelector('[role="dialog"], [role="listbox"], [role="menu"]')
+      )
+        return;
+      if (canRun()) {
+        event.preventDefault();
+        void runImport();
+      } else if (planner.canQueue() && !planner.queued()) {
+        event.preventDefault();
+        planner.queueNewFiles();
+      }
     }
-    setSelectedSources(next);
+    window.addEventListener('keydown', submit);
+    onCleanup(() => window.removeEventListener('keydown', submit));
+  });
+
+  const [copiedFraction, setCopiedFraction] = createSignal<number>();
+  trackBackgroundImport({
+    visible: () => props.active,
+    scanning,
+    found: () => planner.scan()?.progress?.source_files ?? 0,
+    scanProgress: () => planner.scan()?.progress,
+    copying: executing,
+    progress: copiedFraction,
+    result: () => {
+      const job = result();
+      if (!job) return;
+      if (job.status === 'cancelled') return '本次导入已取消';
+      return `导入完成 · 已复制 ${job.copied} 个文件`;
+    },
+    review: () => plan() && planStats().selectedCount,
+    attention: () => !!error() || !!outcome()?.warning || !!plan()?.warnings.length,
+  });
+
+  function updateSelection(selected: Set<string>) {
+    planner.recordSelection(selected);
+    setSelectedSources(selected);
   }
 
   function updateIncludeLikely(checked: boolean) {
+    const scope = planner.scope();
+    const paths = (plan()?.items ?? [])
+      .filter(
+        (item) =>
+          item.status === 'likely_duplicate' && (!checked || !scope || scope.has(item.source)),
+      )
+      .map((item) => item.source);
     setIncludeLikely(checked);
-    const next = new Set(selectedSources());
-    for (const item of plan()?.items || []) {
-      if (item.status !== 'likely_duplicate') continue;
-      if (checked) next.add(item.source);
-      else next.delete(item.source);
-    }
-    setSelectedSources(next);
+    setSelectedSources(choices().select(selectedSources(), paths, checked));
   }
 
-  const removableVolumePath = () => {
-    const raw = (plan()?.source || source()).trim();
-    if (!raw) return undefined;
-    return volumes().find(
-      (v) => v.removable && (raw === v.path || raw.startsWith(`${v.path}/`)),
-    )?.path;
-  };
+  const removableVolumePath = () =>
+    removableSourceForPath(volumes(), result()?.source || plan()?.source || source());
 
   const dateLayouts: { value: NonNullable<OrganizeRules['date_layout']>; label: string }[] = [
     { value: 'Y-M-D', label: '2026-10-22' },
@@ -829,20 +890,25 @@ export default function ImportWorkspace(props: {
   ];
 
   const Example = () => (
-    <code class="organize-example import-example">
-      <For each={organizeExample(rules()).split('/')}>
-        {(part, index) => (
-          <>
-            <Show when={index() > 0}>
-              <i>/</i>
-            </Show>
-            <b classList={{ file: index() === organizeExample(rules()).split('/').length - 1 }}>
-              {part}
-            </b>
-          </>
-        )}
-      </For>
-    </code>
+    <Show when={previewPath()}>
+      {(path) => (
+        <>
+          <span>{plan() ? '所选文件的计划路径' : '路径示例'}</span>
+          <code class="organize-example import-example" title={path()}>
+            <For each={path().split('/')}>
+              {(part, index) => (
+                <>
+                  <Show when={index() > 0}>
+                    <i>/</i>
+                  </Show>
+                  <b>{part}</b>
+                </>
+              )}
+            </For>
+          </code>
+        </>
+      )}
+    </Show>
   );
 
   const Summary = (summaryProps: { rows: [string, JSX.Element][] }) => (
@@ -851,7 +917,7 @@ export default function ImportWorkspace(props: {
         {([label, value]) => (
           <div>
             <dt>{label}</dt>
-            <dd>{value}</dd>
+            <dd title={typeof value === 'string' ? value : undefined}>{value}</dd>
           </div>
         )}
       </For>
@@ -862,8 +928,15 @@ export default function ImportWorkspace(props: {
     <section class="import-workspace" aria-label="导入工作区">
       <PageHeader
         title="导入"
+        center={() => (
+          <Steps
+            label="导入进度"
+            steps={['选择来源', '核对文件', '复制校验', '查看结果']}
+            current={result() ? 3 : executing() ? 2 : plan() || planning() ? 1 : 0}
+          />
+        )}
         actions={
-          <Button variant="ghost" icon="history" onClick={() => setHistoryOpen(true)}>
+          <Button variant="ghost" icon="history" onClick={history.show}>
             历史
           </Button>
         }
@@ -893,113 +966,56 @@ export default function ImportWorkspace(props: {
           asideStorageKey="nebulume.import.aside-width"
           main={
             <div class="import-workbench-main">
-              <form class="import-source-panel" onSubmit={generatePlan} aria-busy={planning()}>
-                <Group
-                  title="从哪里导入"
-                  action={
-                    <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        icon="folder-open"
-                        onClick={chooseSource}
-                        disabled={executing() || !desktop}
-                      >
-                        其他文件夹…
-                      </Button>
-                      <IconButton
-                        size="sm"
-                        icon="refresh"
-                        label="刷新设备"
-                        disabled={executing() || !desktop}
-                        onClick={() => {
-                          void refreshVolumes();
-                          void refreshHistory();
-                        }}
-                      />
-                    </>
-                  }
-                  plain
-                >
-                  <div class="import-sources">
-                    <For each={shownVolumes()}>
-                      {(volume) => (
-                        <button
-                          type="button"
-                          class="import-source source-tile"
-                          aria-pressed={source() === volume.path}
-                          onClick={() => void identify(volume)}
-                          disabled={executing()}
-                        >
-                          <span class="import-source-top">
-                            <Icon name={volume.removable ? 'sd' : 'device-laptop'} size={20} />
-                            <b>{volume.name || volume.path}</b>
-                            <Show when={source() === volume.path}>
-                              <Icon name="check" size={16} />
-                            </Show>
-                          </span>
-                          <span class="import-source-meta">
-                            {volume.available_bytes != null
-                              ? `${bytes(volume.available_bytes)} 可用`
-                              : volume.removable
-                                ? '可移动卷'
-                                : volume.kind}
-                          </span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                  <Show when={volumeError()}>
-                    <p class="import-note">设备检测未完成：{volumeError()}。仍可手动选择文件夹。</p>
+              <Show when={(plan() || scanning()) && !showSource()}>
+                <div class="import-route">
+                  <Icon name={selectedVolume() ? 'sd' : 'folder-open'} size={18} />
+                  <b title={source()}>{sourceLabel() || source()}</b>
+                  <Show when={identified() && !knownCard() && !scanning() && !executing()}>
+                    <Button size="sm" variant="ghost" onClick={showSources} disabled={executing()}>
+                      未登记的存储卡
+                    </Button>
                   </Show>
-                  <Show when={!shownVolumes().length && desktop}>
-                    <p class="import-note">未检测到存储卡。插卡后点刷新，或选择其他文件夹。</p>
+                  <Show when={!executing()}>
+                    <Button size="sm" variant="ghost" onClick={showSources}>
+                      更换来源
+                    </Button>
                   </Show>
-                  <div class="nl-list import-source-rows">
-                    <ListRow
-                      title="来源路径"
-                      labelFor="import-source-path"
-                      control={
-                        <div class="import-inline-controls">
-                          <TextInput
-                            id="import-source-path"
-                            size="sm"
-                            wrapClass="import-path-input"
-                            value={source()}
-                            onInput={(e) => {
-                              setSource(e.currentTarget.value);
-                              setIdentified(undefined);
-                              if (!e.currentTarget.value.trim()) setPlan(undefined);
-                            }}
-                            placeholder="/Volumes/NIKON 或 E:\"
-                            required
-                            disabled={executing()}
-                          />
-                          <Button
-                            type="submit"
-                            size="sm"
-                            variant="ghost"
-                            disabled={!canPlan() || planning()}
-                            busy={planning()}
-                          >
-                            {plan() ? '重新扫描' : '扫描来源'}
-                          </Button>
-                        </div>
-                      }
-                    />
-                    <ListRow
-                      title="显示所有卷"
-                      description="包括内置硬盘与网络卷"
-                      control={
-                        <Switch
-                          label="显示所有卷"
-                          checked={showAll()}
-                          onChange={setShowAll}
-                          disabled={executing()}
-                        />
-                      }
-                    />
-                  </div>
+                </div>
+              </Show>
+              <ImportLiveProgress
+                running={executing()}
+                label={busy()}
+                planId={plan()?.id}
+                onProgress={setCopiedFraction}
+              />
+              <Show when={scanning() && !plan()}>
+                <ImportScan
+                  identifying={identifying()}
+                  resolvingDefault={resolvingDefault()}
+                  status={planner.scan()}
+                  target={selectedTarget()?.name}
+                  queued={planner.queued()}
+                  onStop={stopScan}
+                />
+              </Show>
+              <Show when={(!plan() && !scanning()) || showSource()}>
+                <form class="import-source-panel" onSubmit={generatePlan} aria-busy={planning()}>
+                  <ImportSources
+                    volumes={shownVolumes()}
+                    source={source()}
+                    showAll={showAll()}
+                    volumeError={volumeError()}
+                    desktop={desktop}
+                    disabled={executing()}
+                    refreshing={refreshingVolumes()}
+                    reviewed={!!plan()}
+                    canRescan={canPlan() && !scanning()}
+                    onVolume={identify}
+                    onShowAll={setShowAll}
+                    onChange={changeSource}
+                    onRefresh={refreshVolumes}
+                    onChoose={chooseSource}
+                  />
                   <Show when={identified()}>
                     <div
                       class="nl-list card-identity"
@@ -1029,7 +1045,7 @@ export default function ImportWorkspace(props: {
                                   />
                                   <Button
                                     size="sm"
-                                    disabled={executing() || !cardName().trim()}
+                                    disabled={executing() || !!busy() || !cardName().trim()}
                                     onClick={() => void registerCard(false)}
                                   >
                                     登记这张卡
@@ -1063,7 +1079,7 @@ export default function ImportWorkspace(props: {
                                     />
                                     <Button
                                       size="sm"
-                                      disabled={executing() || !bindId()}
+                                      disabled={executing() || !!busy() || !bindId()}
                                       onClick={() => void registerCard(true)}
                                     >
                                       绑定到此记录
@@ -1096,28 +1112,18 @@ export default function ImportWorkspace(props: {
                       </Show>
                     </div>
                   </Show>
-                </Group>
-              </form>
-
-              <Show when={planning() && !plan()}>
-                <div class="import-scanning-state" role="status">
-                  <Spinner />
-                  <span>正在扫描来源并统计待导入照片与重复项…</span>
-                </div>
+                </form>
               </Show>
 
-              <Show
-                when={plan()}
-                fallback={
-                  <Show when={!planning()}>
-                    <EmptyState
-                      icon="sd"
-                      title="选择存储卡或文件夹以预览待导入内容"
-                      description="选择上方设备或任意目录后，系统会自动分析拍摄日期、RAW / JPEG / 视频分布与去重状态，确认无误后一键导入。"
-                    />
-                  </Show>
-                }
-              >
+              <Show when={scanStopped() && !plan() && !scanning()}>
+                <p class="import-note" role="status">
+                  已取消本次扫描，不会复制文件。可以重新扫描或更换来源。
+                </p>
+              </Show>
+              <Show when={planner.reviewNotice() && plan() && !executing()}>
+                <Banner tone="info" message={planner.reviewNotice()} />
+              </Show>
+              <Show when={!executing() && plan()}>
                 {(currentPlan) => (
                   <ImportPlanView
                     plan={currentPlan()}
@@ -1127,8 +1133,9 @@ export default function ImportWorkspace(props: {
                     disabled={executing() || planning()}
                     statusName={statusName}
                     onFilterChange={setFilter}
-                    onSelectedChange={setSelectedSources}
-                    onToggleItem={toggleSourceItem}
+                    onSelectedChange={updateSelection}
+                    choices={choices()}
+                    stats={planStats()}
                   />
                 )}
               </Show>
@@ -1136,345 +1143,409 @@ export default function ImportWorkspace(props: {
           }
           aside={
             <div class="import-rail">
-              <div class="import-rail-section">
-                <h3 class="import-aside-title">导入到</h3>
-                <Show
-                  when={targets().length}
-                  fallback={
-                    <Button size="sm" onClick={props.onCreateLibrary}>
-                      新建图片库
-                    </Button>
-                  }
-                >
-                  <Select
-                    id="import-target"
-                    size="sm"
-                    aria-label="目标图片库"
-                    value={targetId()}
-                    onChange={setTargetId}
-                    required
-                    disabled={executing()}
-                    options={[
-                      { value: '', label: '选择图片库', disabled: true },
-                      ...targets().map((library) => ({
-                        value: library.id,
-                        label: `${library.name} — ${libraryLocation(library)}`,
-                      })),
-                    ]}
-                  />
-                </Show>
-                <Show when={selectedTarget()}>
-                  {(library) => {
-                    const state = () => availabilityPresentation(library());
-                    const checking = () => isCheckingTarget(library());
-                    const capability = () => writeStatus(library());
-                    const probeError = () => targetWriteErrors()[library().id];
-                    return (
-                      <div class="import-target-status">
-                        <StatusDot
-                          showLabel
-                          state={
-                            library().availability === 'online'
-                              ? 'ok'
-                              : state().usable
-                                ? 'off'
-                                : 'bad'
-                          }
-                          label={`${sourceKind(library().source_kind)} · ${state().label}`}
-                        />
-                        <Show when={isRemoteLibrary(library())}>
-                          <Show
-                            when={!checking()}
-                            fallback={
-                              <Badge tone="neutral">
-                                <Spinner size="sm" />
-                                检测写入…
-                              </Badge>
-                            }
-                          >
-                            <Badge
-                              tone={
-                                capability() === 'verified'
-                                  ? 'pick'
-                                  : capability() === 'unsupported'
-                                    ? 'reject'
-                                    : probeError() || !state().usable
-                                      ? 'warn'
-                                      : 'neutral'
-                              }
-                            >
-                              {capability() === 'verified'
-                                ? '可写入'
-                                : capability() === 'unsupported'
-                                  ? '不可写入'
-                                  : probeError() || !state().usable
-                                    ? '暂不可写'
-                                    : '自动检测'}
-                            </Badge>
-                          </Show>
-                          <Show
-                            when={
-                              state().action?.kind === 'reconnect' && props.onReconnectSource
-                            }
-                          >
-                            <Button
-                              size="sm"
-                              onClick={() => props.onReconnectSource!(library())}
-                              disabled={executing()}
-                            >
-                              {state().action!.label}
-                            </Button>
-                          </Show>
-                          <IconButton
-                            icon="refresh"
-                            size="xs"
-                            label="刷新连接与写入状态"
-                            title="重新检测连接与写入状态"
-                            disabled={checking() || executing()}
-                            onClick={() => void recheckTarget(library(), true)}
-                          />
-                        </Show>
-                      </div>
-                    );
-                  }}
-                </Show>
-              </div>
-
-              <div class="import-rail-section">
-                <div class="import-rail-head">
-                  <h3 class="import-aside-title">导入方案</h3>
-                  <Show when={presetModified() && activePreset()}>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={executing()}
-                      onClick={() => applyPreset(activePreset()!.id)}
-                    >
-                      还原方案
-                    </Button>
-                  </Show>
-                </div>
-                <Select
-                  size="sm"
-                  aria-label="导入方案"
-                  value={presetId()}
-                  disabled={executing()}
-                  onChange={(value) => {
-                    if (value === '__save') {
-                      setPresetName('');
-                      setSavingPreset(true);
-                    } else if (value === '__card') void setCardDefault();
-                    else if (value) applyPreset(value);
-                    else setPresetId('');
-                  }}
-                  options={[
-                    { value: '', label: '手动设置' },
-                    ...presets().map((preset) => ({ value: preset.id, label: preset.name })),
-                    { value: '__save', label: '另存为方案…' },
-                    ...(knownCard() && knownCard()!.default_preset_id !== (presetId() || null)
-                      ? [
-                          {
-                            value: '__card',
-                            label: presetId() ? '设为这张卡的默认方案' : '清除这张卡的默认方案',
-                          },
-                        ]
-                      : []),
-                  ]}
-                />
-                <Show when={presets().length > 0}>
-                  <div class="import-preset-policy">
-                    <span class="import-note">打开导入时默认</span>
+              <Show
+                when={!executing()}
+                fallback={
+                  <div class="import-rail-section" aria-label="本次导入">
+                    <h3 class="import-aside-title">本次导入</h3>
+                    <Summary
+                      rows={[
+                        ['来源', sourceLabel() || source()],
+                        ['目标', plannedTarget()?.name || ''],
+                        [
+                          '已选文件',
+                          `${planStats().selectedCount} 项 · ${bytes(planStats().selectedBytes)}`,
+                        ],
+                        ['整理方式', ruleSummaryText()],
+                      ]}
+                    />
+                    <Show when={plannedTarget()}>
+                      {(target) => (
+                        <div class="import-preview">
+                          <span>目标位置</span>
+                          <code class="import-example" title={libraryLocation(target())}>
+                            {libraryLocation(target())}
+                          </code>
+                        </div>
+                      )}
+                    </Show>
+                    <Show when={plan()?.backup_destination}>
+                      {(path) => (
+                        <div class="import-preview">
+                          <span>同时备份到</span>
+                          <code class="import-example" title={path()}>
+                            {path()}
+                          </code>
+                        </div>
+                      )}
+                    </Show>
+                  </div>
+                }
+              >
+                <div class="import-rail-section">
+                  <h3 class="import-aside-title">导入到</h3>
+                  <Show
+                    when={targets().length}
+                    fallback={
+                      <Button size="sm" onClick={props.onCreateLibrary}>
+                        新建图片库
+                      </Button>
+                    }
+                  >
                     <Select
+                      id="import-target"
                       size="sm"
-                      aria-label="打开导入时的默认方案"
-                      value={defaultPresetMode()}
-                      disabled={executing()}
-                      onChange={(value) => {
-                        setDefaultPresetMode(value);
-                        if (value !== 'last') applyPreset(value);
-                      }}
+                      aria-label="目标图片库"
+                      value={selectedTarget()?.id ?? ''}
+                      onChange={setTargetId}
+                      required
+                      disabled={executing() || pendingDefault() || identifying()}
                       options={[
-                        { value: 'last', label: '跟随上次使用（推荐）' },
-                        ...presets().map((preset) => ({
-                          value: preset.id,
-                          label: `锁定：${preset.name}`,
+                        { value: '', label: '选择图片库', disabled: true },
+                        ...targets().map((library) => ({
+                          value: library.id,
+                          label: `${library.name} — ${libraryLocation(library)}`,
                         })),
                       ]}
                     />
-                  </div>
-                </Show>
-              </div>
-
-              <div class="nl-list import-rail-list">
-                <ListRow
-                  title="跳过库中已有照片"
-                  description="按文件内容判重，同名异内容另存"
-                  control={
-                    <Switch
-                      label="跳过图片库里已有的照片"
-                      checked={deduplicate()}
-                      onChange={setDeduplicate}
-                      disabled={executing()}
-                    />
-                  }
-                />
-                <ListRow
-                  title="包含视频文件"
-                  description="MP4 / MOV / MTS 等片段"
-                  control={
-                    <Switch
-                      label="包含视频文件"
-                      checked={rules().include_videos !== false}
-                      onChange={(on) => updateRules({ include_videos: on })}
-                      disabled={executing()}
-                    />
-                  }
-                />
-                <DualBackupSection
-                  enabled={backupEnabled()}
-                  path={backupPath()}
-                  disabled={executing()}
-                  stacked
-                  onToggle={setBackupEnabled}
-                  onPathChange={setBackupPath}
-                />
-              </div>
-
-              <div class="import-rail-section">
-                <div class="import-rail-head">
-                  <h3 class="import-aside-title">整理规则</h3>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-expanded={advancedOpen()}
-                    onClick={() => setAdvancedOpen((v) => !v)}
-                  >
-                    {advancedOpen() ? '收起高级规则' : '高级整理规则'}
-                  </Button>
-                </div>
-                <p class="import-note">{ruleSummaryText()}</p>
-                <div class="import-preview">
-                  <Example />
-                  <small>
-                    {(rules().rename_mode ?? 'keep') === 'keep'
-                      ? '保留相机原文件名，原卡文件只读不动。'
-                      : '同组 RAW + JPEG + XMP 自动保持同号主文件名。'}
-                  </small>
-                </div>
-                <Show when={advancedOpen()}>
-                  <div class="nl-list import-advanced-panel" aria-label="高级整理规则">
-                    <div class="import-stacked-row">
-                      <Field label="分类依据">
-                        {(id) => (
-                          <Select
-                            id={id}
-                            size="sm"
-                            aria-label="分类依据"
-                            value={rules().date_basis}
-                            disabled={executing()}
-                            onChange={(value) =>
-                              updateRules({ date_basis: value as OrganizeRules['date_basis'] })
+                  </Show>
+                  <Show when={(pendingDefault() && !resolvingDefault()) || targetNotice()}>
+                    <p class="import-write-note" role="status">
+                      {pendingDefault() ? '正在读取默认方案' : targetNotice()}
+                    </p>
+                  </Show>
+                  <Show when={selectedTarget()}>
+                    {(library) => {
+                      const state = () => availabilityPresentation(library());
+                      const { checking, capability, failure: probeError } = verification;
+                      return (
+                        <div class="import-target-status">
+                          <StatusDot
+                            showLabel
+                            state={
+                              library().availability === 'online'
+                                ? 'ok'
+                                : state().usable
+                                  ? 'off'
+                                  : 'bad'
                             }
-                            options={[
-                              { value: 'capture', label: '按拍摄日期（EXIF 拍摄时间）' },
-                              { value: 'import', label: '按导入日期' },
-                              { value: 'preserve', label: '保留卡内原目录结构' },
-                              { value: 'none', label: '不分日期（全部平铺）' },
-                            ]}
+                            label={`${access.targetIsRemote() && !isRemoteLibrary(library()) ? '网络文件夹' : sourceKind(library().source_kind)} · ${state().label}`}
                           />
-                        )}
-                      </Field>
+                          <Show when={isRemoteLibrary(library())}>
+                            <Show
+                              when={!checking()}
+                              fallback={
+                                <Badge tone="neutral">
+                                  <Spinner size="sm" />
+                                  检测写入…
+                                </Badge>
+                              }
+                            >
+                              <Badge
+                                tone={
+                                  capability() === 'verified'
+                                    ? 'pick'
+                                    : capability() === 'unsupported'
+                                      ? 'reject'
+                                      : probeError() || !state().usable
+                                        ? 'warn'
+                                        : 'neutral'
+                                }
+                              >
+                                {capability() === 'verified'
+                                  ? '可写入'
+                                  : capability() === 'unsupported'
+                                    ? '不可写入'
+                                    : probeError() || !state().usable
+                                      ? '暂不可写'
+                                      : '尚未检测'}
+                              </Badge>
+                            </Show>
+                            <Show
+                              when={state().action?.kind === 'reconnect' && props.onReconnectSource}
+                            >
+                              <Button
+                                size="sm"
+                                onClick={() => props.onReconnectSource!(library())}
+                                disabled={executing()}
+                              >
+                                {state().action!.label}
+                              </Button>
+                            </Show>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={checking() || executing()}
+                              onClick={() => void verification.verify()}
+                            >
+                              {probeError()
+                                ? '重新检测'
+                                : capability() === 'verified'
+                                  ? '重新验证'
+                                  : '验证写入'}
+                            </Button>
+                            <Show when={!checking() && capability() !== 'verified'}>
+                              <p class="import-note import-write-note">
+                                在目标目录创建小型测试文件，确认不会覆盖同名文件，然后删除测试文件。
+                              </p>
+                            </Show>
+                            <Show when={probeError()}>
+                              <p class="import-write-error" role="alert">
+                                {probeError()}
+                              </p>
+                            </Show>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </Show>
+                </div>
+
+                <div class="import-rail-section">
+                  <div class="import-rail-head">
+                    <h3 class="import-aside-title">导入方案</h3>
+                    <Show when={presetModified() && activePreset()}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={executing()}
+                        onClick={() => applyPreset(activePreset()!.id)}
+                      >
+                        还原方案
+                      </Button>
+                    </Show>
+                  </div>
+                  <Select
+                    size="sm"
+                    aria-label="导入方案"
+                    value={presetId()}
+                    disabled={executing() || pendingDefault() || identifying()}
+                    onChange={(value) => {
+                      if (value === '__save') {
+                        setPresetName('');
+                        setSavingPreset(true);
+                      } else if (value === '__card') void setCardDefault();
+                      else if (value) applyPreset(value);
+                      else setPresetId('');
+                    }}
+                    options={[
+                      { value: '', label: '手动设置' },
+                      ...presets().map((preset) => ({ value: preset.id, label: preset.name })),
+                      { value: '__save', label: '另存为方案…' },
+                      ...(knownCard() && knownCard()!.default_preset_id !== (presetId() || null)
+                        ? [
+                            {
+                              value: '__card',
+                              label: presetId() ? '设为这张卡的默认方案' : '清除这张卡的默认方案',
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
+                  <Show when={presets().length > 0}>
+                    <div class="import-preset-policy">
+                      <span class="import-note">打开导入时默认</span>
+                      <Select
+                        size="sm"
+                        aria-label="打开导入时的默认方案"
+                        value={defaultPresetMode()}
+                        disabled={executing()}
+                        onChange={(value) => {
+                          setDefaultPresetMode(value);
+                          if (value !== 'last') applyPreset(value);
+                        }}
+                        options={[
+                          { value: 'last', label: '跟随上次使用（推荐）' },
+                          ...presets().map((preset) => ({
+                            value: preset.id,
+                            label: `锁定：${preset.name}`,
+                          })),
+                        ]}
+                      />
                     </div>
-                    <Show when={rules().date_basis === 'capture' || rules().date_basis === 'import'}>
+                  </Show>
+                </div>
+
+                <div class="nl-list import-rail-list">
+                  <ListRow
+                    title="跳过库中已有照片"
+                    description={duplicateHint(deduplicate(), access.targetIsRemote(), isRemoteLibrary(selectedTarget()))}
+                    control={
+                      <Switch
+                        label="跳过图片库里已有的照片"
+                        checked={deduplicate()}
+                        onChange={setDeduplicate}
+                        disabled={executing()}
+                      />
+                    }
+                  />
+                  <ListRow
+                    title="包含视频文件"
+                    description="MP4 / MOV / MTS 等片段"
+                    control={
+                      <Switch
+                        label="包含视频文件"
+                        checked={rules().include_videos !== false}
+                        onChange={(on) => updateRules({ include_videos: on })}
+                        disabled={executing()}
+                      />
+                    }
+                  />
+                  <DualBackupSection
+                    enabled={backupEnabled()}
+                    path={backupPath()}
+                    disabled={executing()}
+                    stacked
+                    onToggle={setBackupEnabled}
+                    onPathChange={setBackupPath}
+                  />
+                </div>
+
+                <div class="import-rail-section">
+                  <div class="import-rail-head">
+                    <h3 class="import-aside-title">整理规则</h3>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-expanded={advancedOpen()}
+                      onClick={() => setAdvancedOpen((v) => !v)}
+                    >
+                      {advancedOpen() ? '收起高级规则' : '高级整理规则'}
+                    </Button>
+                  </div>
+                  <p class="import-note">{ruleSummaryText()}</p>
+                  <div class="import-preview">
+                    <Example />
+                    <small>
+                      {(rules().rename_mode ?? 'keep') === 'keep'
+                        ? '保留相机原文件名，原卡文件只读不动。'
+                        : '同组 RAW + JPEG + XMP 自动保持同号主文件名。'}
+                    </small>
+                  </div>
+                  <Show when={advancedOpen()}>
+                    <div class="nl-list import-advanced-panel" aria-label="高级整理规则">
                       <div class="import-stacked-row">
-                        <Field
-                          label="日期层级"
-                          help={
-                            rules().date_basis === 'import' ? '导入日在扫描来源时确定。' : undefined
-                          }
-                        >
-                          {(id, describedBy) => (
+                        <Field label="分类依据">
+                          {(id) => (
                             <Select
                               id={id}
                               size="sm"
-                              aria-label="日期层级"
-                              aria-describedby={describedBy}
-                              value={rules().date_layout ?? 'Y-M-D'}
+                              aria-label="分类依据"
+                              value={rules().date_basis}
                               disabled={executing()}
                               onChange={(value) =>
-                                updateRules({ date_layout: value as OrganizeRules['date_layout'] })
+                                updateRules({ date_basis: value as OrganizeRules['date_basis'] })
                               }
-                              options={dateLayouts}
+                              options={[
+                                { value: 'capture', label: '按拍摄日期（EXIF 拍摄时间）' },
+                                { value: 'import', label: '按导入日期' },
+                                { value: 'preserve', label: '保留卡内原目录结构' },
+                                { value: 'none', label: '不分日期（全部平铺）' },
+                              ]}
                             />
                           )}
                         </Field>
                       </div>
-                    </Show>
-                    <Show when={rules().date_basis === 'capture'}>
+                      <Show
+                        when={rules().date_basis === 'capture' || rules().date_basis === 'import'}
+                      >
+                        <div class="import-stacked-row">
+                          <Field
+                            label="日期层级"
+                            help={
+                              rules().date_basis === 'import'
+                                ? '导入日在扫描来源时确定。'
+                                : undefined
+                            }
+                          >
+                            {(id, describedBy) => (
+                              <Select
+                                id={id}
+                                size="sm"
+                                aria-label="日期层级"
+                                aria-describedby={describedBy}
+                                value={rules().date_layout ?? 'Y-M-D'}
+                                disabled={executing()}
+                                onChange={(value) =>
+                                  updateRules({
+                                    date_layout: value as OrganizeRules['date_layout'],
+                                  })
+                                }
+                                options={dateLayouts}
+                              />
+                            )}
+                          </Field>
+                        </div>
+                      </Show>
+                      <Show when={rules().date_basis === 'capture'}>
+                        <ListRow
+                          title="无拍摄时间时用修改日期"
+                          description="默认放进 unknown-date"
+                          control={
+                            <Switch
+                              label="无拍摄时间时用修改日期"
+                              checked={rules().unknown_date === 'modified_time'}
+                              disabled={executing()}
+                              onChange={(on) =>
+                                updateRules({ unknown_date: on ? 'modified_time' : 'folder' })
+                              }
+                            />
+                          }
+                        />
+                      </Show>
+                      <div class="import-stacked-row">
+                        <Field
+                          label="子目录"
+                          error={subfolderError(rules().subfolder) || undefined}
+                          help={
+                            subfolderError(rules().subfolder) ? undefined : '可选，例如 Camera/Z8'
+                          }
+                        >
+                          {(id, describedBy) => (
+                            <TextInput
+                              id={id}
+                              size="sm"
+                              aria-label="子目录（可选）"
+                              aria-describedby={describedBy}
+                              value={rules().subfolder ?? ''}
+                              disabled={executing()}
+                              onInput={(e) =>
+                                updateRules({ subfolder: e.currentTarget.value.trim() })
+                              }
+                              placeholder="例如 Camera/Z8"
+                              invalid={!!subfolderError(rules().subfolder)}
+                            />
+                          )}
+                        </Field>
+                      </div>
                       <ListRow
-                        title="无拍摄时间时用修改日期"
-                        description="默认放进 unknown-date"
+                        title="按类型分目录"
+                        description="RAW / JPG / TIFF / VIDEO"
                         control={
                           <Switch
-                            label="无拍摄时间时用修改日期"
-                            checked={rules().unknown_date === 'modified_time'}
+                            label="按类型分目录"
+                            checked={rules().type_split === 'by_kind'}
                             disabled={executing()}
-                            onChange={(on) =>
-                              updateRules({ unknown_date: on ? 'modified_time' : 'folder' })
-                            }
+                            onChange={(on) => updateRules({ type_split: on ? 'by_kind' : 'none' })}
                           />
                         }
                       />
-                    </Show>
-                    <div class="import-stacked-row">
-                      <Field
-                        label="子目录"
-                        error={subfolderError(rules().subfolder) || undefined}
-                        help={subfolderError(rules().subfolder) ? undefined : '可选，例如 Camera/Z8'}
-                      >
-                        {(id, describedBy) => (
-                          <TextInput
-                            id={id}
-                            size="sm"
-                            aria-label="子目录（可选）"
-                            aria-describedby={describedBy}
-                            value={rules().subfolder ?? ''}
-                            disabled={executing()}
-                            onInput={(e) => updateRules({ subfolder: e.currentTarget.value.trim() })}
-                            placeholder="例如 Camera/Z8"
-                            invalid={!!subfolderError(rules().subfolder)}
-                          />
-                        )}
-                      </Field>
+                      <RenameRuleSection
+                        rules={rules()}
+                        disabled={executing()}
+                        stacked
+                        onChange={updateRules}
+                      />
                     </div>
-                    <ListRow
-                      title="按类型分目录"
-                      description="RAW / JPG / TIFF / VIDEO"
-                      control={
-                        <Switch
-                          label="按类型分目录"
-                          checked={rules().type_split === 'by_kind'}
-                          disabled={executing()}
-                          onChange={(on) => updateRules({ type_split: on ? 'by_kind' : 'none' })}
-                        />
-                      }
-                    />
-                    <RenameRuleSection
-                      rules={rules()}
-                      disabled={executing()}
-                      stacked
-                      onChange={updateRules}
-                    />
-                  </div>
-                </Show>
-              </div>
-
+                  </Show>
+                </div>
+              </Show>
               <Show when={plan() && folders().length > 0}>
                 <div class="import-preview">
-                  <span>新文件将放入</span>
+                  <span>{executing() ? '本批目标文件夹' : '已勾选文件将放入'}</span>
                   <For each={folders().slice(0, 6)}>
                     {([folder, count]) => (
-                      <code class="import-folder">
+                      <code class="import-folder" title={folder}>
                         {folder}
                         <b>{count}</b>
                       </code>
@@ -1486,60 +1557,20 @@ export default function ImportWorkspace(props: {
                 </div>
               </Show>
 
-              <Show when={plan() && writeBlocked()}>
-                <Banner
-                  tone={isCheckingTarget(livePlannedTarget()) ? 'info' : 'warn'}
-                  message={
-                    plan()!.write_capability === 'unsupported'
-                      ? '这个网络位置无法保证不覆盖已有文件，Lumen 不会向它导入。'
-                      : isCheckingTarget(livePlannedTarget())
-                        ? '正在自动验证该网络位置的安全写入权限，完成后即可开始导入…'
-                        : (livePlannedTarget() && targetWriteErrors()[livePlannedTarget()!.id]) ||
-                          '当前网络位置尚未通过安全写入验证，请检查读写权限或连接状态后刷新重试。'
-                  }
-                  action={
-                    <Show when={livePlannedTarget() && isRemoteLibrary(livePlannedTarget())}>
-                      <Show
-                        when={
-                          livePlannedTarget() &&
-                          availabilityPresentation(livePlannedTarget()!).action?.kind ===
-                            'reconnect' &&
-                          props.onReconnectSource
-                        }
-                      >
-                        <Button
-                          size="sm"
-                          onClick={() => props.onReconnectSource!(livePlannedTarget()!)}
-                          disabled={executing()}
-                        >
-                          {availabilityPresentation(livePlannedTarget()!).action!.label}
-                        </Button>
-                      </Show>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={isCheckingTarget(livePlannedTarget()) || executing()}
-                        onClick={() =>
-                          livePlannedTarget() && void recheckTarget(livePlannedTarget()!, true)
-                        }
-                      >
-                        {isCheckingTarget(livePlannedTarget()) ? '正在检测…' : '重新检测'}
-                      </Button>
-                    </Show>
-                  }
-                />
-              </Show>
-
-              <For each={plan()?.warnings || []}>
+              <For each={executing() ? [] : plan()?.warnings || []}>
                 {(warning) => <Banner tone="warn" message={warning} />}
               </For>
 
-              <Show when={plan() && planStats().likelyCount > 0}>
+              <Show when={!executing() && plan() && planStats().likelyCount > 0}>
                 <Checkbox
                   checked={includeLikely()}
                   onChange={updateIncludeLikely}
                   disabled={executing()}
-                  help="文件名、大小与拍摄日期相同，但内容未经校验。"
+                  help={
+                    planner.scope()
+                      ? '内容未经校验。已保留手动选择，请在列表中勾选要导入的疑似项。'
+                      : '文件名、大小与拍摄日期相同，但内容未经校验。'
+                  }
                 >
                   仍然导入疑似重复项（{planStats().likelyCount} 项）
                 </Checkbox>
@@ -1548,43 +1579,104 @@ export default function ImportWorkspace(props: {
           }
           asideFooter={
             <>
-              <ImportLiveProgress running={executing()} label={busy()} />
               <Show
-                when={plan()}
+                when={!executing()}
                 fallback={
-                  <Button
-                    variant="primary"
-                    size="lg"
-                    disabled={!canPlan() || planning()}
-                    busy={planning()}
-                    onClick={() => void generatePlan()}
-                  >
-                    扫描来源
+                  <Button variant="primary" size="lg" onClick={props.onBrowse}>
+                    返回图片库
                   </Button>
                 }
               >
-                <Button
-                  variant="primary"
-                  size="lg"
-                  disabled={!canRun()}
-                  busy={executing()}
-                  onClick={() => void runImport()}
+                <Show
+                  when={plan()}
+                  fallback={
+                    <Show
+                      when={scanning()}
+                      fallback={
+                        <Button
+                          variant="primary"
+                          size="lg"
+                          disabled={!canPlan()}
+                          onClick={() => void generatePlan()}
+                        >
+                          扫描来源
+                        </Button>
+                      }
+                    >
+                      <Show when={planner.canQueue() || planner.queued()}>
+                        <Show
+                          when={planner.queued()}
+                          fallback={
+                            <Button
+                              variant="primary"
+                              size="lg"
+                              shortcut={KEYS.importFiles}
+                              onClick={planner.queueNewFiles}
+                            >
+                              扫描后导入新文件
+                            </Button>
+                          }
+                        >
+                          <Button size="lg" onClick={planner.unqueue}>
+                            取消自动导入
+                          </Button>
+                        </Show>
+                      </Show>
+                      <Button
+                        variant={planner.canQueue() && !planner.queued() ? 'ghost' : 'primary'}
+                        size="lg"
+                        icon="photo"
+                        onClick={props.onBrowse}
+                      >
+                        返回图片库
+                      </Button>
+                    </Show>
+                  }
                 >
-                  {planStats().selectedCount > 0
-                    ? `开始导入（${planStats().selectedCount} 项）`
-                    : '开始导入'}
-                </Button>
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    disabled={!canRun()}
+                    shortcut={KEYS.importFiles}
+                    onClick={() => void runImport()}
+                  >
+                    {repairBackup()
+                      ? '核验并补齐备份'
+                      : planStats().selectedCount > 0
+                        ? `开始导入（${planStats().selectedCount} 项）`
+                        : '开始导入'}
+                  </Button>
+                </Show>
               </Show>
               <span class="import-foot-note" role="status">
                 {executing()
-                  ? '正在复制并逐字节校验，请勿拔出存储卡'
-                  : planning()
-                    ? '正在扫描来源并核对目标库…'
-                    : plan()
-                      ? planStats().selectedCount > 0
-                        ? `将导入 ${planStats().selectedCount} 项 · ${bytes(planStats().selectedBytes)} · 原卡只读保留`
-                        : '当前没有勾选待导入的新文件'
-                      : `目标：${selectedTarget()?.name || '尚未选择'} · 来源：${sourceLabel() || '尚未选择'}`}
+                  ? '可以离开此页。导入会在后台继续，完成后会在应用内提醒你。'
+                  : scanning()
+                    ? planner.queued()
+                      ? `将自动导入到「${selectedTarget()?.name}」 · 仅本次`
+                      : '离开后会继续扫描，原卡文件保留。'
+                    : plan() && writeBlocked()
+                      ? verification.checking()
+                        ? '正在验证网络目录的写入权限…'
+                        : '请在“导入到”中验证写入权限，验证通过后即可开始导入。'
+                      : plan()
+                        ? repairBackup()
+                          ? `核验 ${backup().count} 项已有文件，按需补写主库和副盘。请保留来源连接。`
+                          : planStats().selectedCount > 0
+                            ? `将导入 ${planStats().selectedCount} 项 · ${bytes(planStats().selectedBytes)}` +
+                              (backup().count
+                                ? ` · 另核验 ${backup().count} 项已有文件`
+                                : ' · 原卡只读保留')
+                            : '当前没有勾选待导入的新文件'
+                        : !source().trim()
+                          ? '选择卡或文件夹即可扫描，原片保留在来源中。'
+                          : !permitted() && selectedTarget()
+                            ? unknownVolume()
+                              ? '尚未确认磁盘类型。请核对位置后扫描。'
+                              : needsBackupApproval()
+                                ? '扫描将核对目标图片库和网络备份目录。'
+                                : `扫描将核对网络目标「${selectedTarget()?.name}」中的文件。`
+                            : `目标：${selectedTarget()?.name || '尚未选择'} · 来源：${sourceLabel()}`}
               </span>
             </>
           }
@@ -1598,21 +1690,30 @@ export default function ImportWorkspace(props: {
           main={
             <section class="import-result-main" aria-label="导入结果">
               <EmptyState
-                icon={result()!.failed ? 'alert-triangle' : 'circle-check'}
-                title={statusName(result()!.status)}
+                icon={outcome()!.warning ? 'alert-triangle' : 'circle-check'}
+                title={outcome()!.title ?? statusName(result()!.status)}
                 description={
                   <>
                     已导入 {result()!.copied} 个文件到 {plannedTarget()?.name}
-                    {result()!.duplicates ? `，跳过 ${result()!.duplicates} 个已有文件` : ''}
-                    {result()!.skipped_unselected
-                      ? `，未勾选跳过 ${result()!.skipped_unselected} 个`
-                      : ''}
+                    {outcome()!.skipped ? `，${outcome()!.skipped}` : ''}
                     {result()!.failed ? `，${result()!.failed} 个失败` : ''}。卡上原片已保留。
                   </>
                 }
               />
+              <Show when={outcome()?.note}>
+                {(note) => <Banner tone="warn" message={note()} />}
+              </Show>
+              <Show when={result()?.journal_error}>
+                <Banner
+                  tone="error"
+                  message="导入记录未完整保存。请核对已复制的文件，再重新扫描来源。"
+                  detail={result()!.journal_error}
+                />
+              </Show>
               <ImportPostActions
                 result={result()!}
+                backup={outcome()!.backup}
+                disabled={executing()}
                 removableSource={removableVolumePath()}
                 onEjected={() => {
                   void refreshVolumes();
@@ -1624,7 +1725,7 @@ export default function ImportWorkspace(props: {
                   {scanMessage()}
                 </p>
               </Show>
-              <Show when={result()!.items.some((item) => item.status === 'failed')}>
+              <Show when={result()!.items?.some((item) => item.status === 'failed')}>
                 <DataTable
                   label="失败的文件"
                   rows={result()!.items.filter((item) => item.status === 'failed')}
@@ -1658,7 +1759,7 @@ export default function ImportWorkspace(props: {
                   ['来源', sourceLabel() || result()!.source],
                   ['目标', plannedTarget()?.name || ''],
                   ['已导入', `${result()!.copied}`],
-                  ['已跳过', `${result()!.duplicates}`],
+                  ...outcome()!.skipRows,
                   ['失败', `${result()!.failed}`],
                 ]}
               />
@@ -1667,7 +1768,7 @@ export default function ImportWorkspace(props: {
           asideFooter={
             <>
               <Show
-                when={result()?.batch?.asset_count && props.onCull}
+                when={completedBatch()}
                 fallback={
                   <Button
                     variant="primary"
@@ -1688,24 +1789,27 @@ export default function ImportWorkspace(props: {
                   size="lg"
                   icon="flag"
                   disabled={executing()}
-                  onClick={() => {
-                    const target = plannedTarget();
-                    const batch = result()?.batch;
-                    setResult(undefined);
-                    if (target && batch) props.onCull!(target, batch);
-                  }}
+                  onClick={() => showBatch('cull')}
                 >
-                  开始选图（{result()!.batch!.asset_count} 张）
+                  开始选片
+                </Button>
+                <Button disabled={executing()} onClick={() => showBatch('overview')}>
+                  查看本次导入
                 </Button>
                 <Button
+                  icon="list-check"
                   disabled={executing()}
                   onClick={() => {
-                    const target = plannedTarget();
-                    setResult(undefined);
-                    if (target) props.onOpenLibrary(target);
+                    const target = completedBatch();
+                    if (target) props.onCreateWork(target.item);
                   }}
                 >
-                  查看目标图片库
+                  新建工作
+                </Button>
+              </Show>
+              <Show when={outcome()!.warning}>
+                <Button disabled={executing() || !canPlan()} onClick={() => void generatePlan()}>
+                  重新扫描此来源
                 </Button>
               </Show>
               <Button variant="ghost" disabled={executing()} onClick={resetForAnotherSource}>
@@ -1731,7 +1835,7 @@ export default function ImportWorkspace(props: {
                 disabled={
                   !!busy() ||
                   !presetName().trim() ||
-                  !targetId() ||
+                  !selectedTarget() ||
                   !!subfolderError(rules().subfolder)
                 }
                 onClick={() => void savePreset().then(() => setSavingPreset(false))}
@@ -1755,44 +1859,17 @@ export default function ImportWorkspace(props: {
         </Dialog>
       </Show>
 
-      <Show when={historyOpen()}>
-        <Drawer title="导入历史" onClose={() => setHistoryOpen(false)}>
-          <For
-            each={historyJobs()}
-            fallback={
-              <EmptyState icon="history" title={result() ? '暂无其他导入记录' : '暂无导入记录'} />
-            }
-          >
-            {(job) => (
-              <details class={`import-history-item ${job.status}`}>
-                <summary>
-                  <StatusDot
-                    state={
-                      job.status === 'completed' ? 'ok' : job.status === 'failed' ? 'bad' : 'warn'
-                    }
-                    label={statusName(job.status)}
-                  />
-                  <span class="import-history-text">
-                    <b>{statusName(job.status)}</b>
-                    <small>{displayDate(job.started_at)}</small>
-                  </span>
-                  <span class="import-history-count">{job.copied} 张</span>
-                </summary>
-                <p>
-                  复制 {job.copied} · 重复 {job.duplicates} · 失败 {job.failed}
-                </p>
-                <p class="history-destination">{job.destination}</p>
-                <For each={job.items?.filter((item) => item.status === 'failed')}>
-                  {(item) => (
-                    <p class="history-failure">
-                      {item.source}：{item.error}
-                    </p>
-                  )}
-                </For>
-              </details>
-            )}
-          </For>
-        </Drawer>
+      <Show when={history.open()}>
+        <div hidden={props.creatingWork}>
+          <ImportHistory
+            history={history}
+            currentId={result()?.id}
+            statusName={statusName}
+            libraries={props.libraries}
+            onBatch={props.onBatch}
+            onCreateWork={props.onCreateWork}
+          />
+        </div>
       </Show>
     </section>
   );

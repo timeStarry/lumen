@@ -31,6 +31,17 @@ pub struct ViewerContext {
 pub struct ViewerQueue {
     pub library_id: String,
     pub options: serde_json::Value,
+    /// Keep a paired RAW/JPEG in its representative's position after reopening the whole queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_representative_id: Option<String>,
+}
+
+impl ViewerContext {
+    fn waits_for_work_scope(&self) -> bool {
+        self.queue
+            .as_ref()
+            .is_some_and(|queue| queue.options.get("workflow_id").is_some())
+    }
 }
 
 #[derive(Default)]
@@ -95,7 +106,11 @@ fn culling_context(
         let valid = !queue.library_id.is_empty()
             && queue.library_id.len() <= 128
             && !queue.library_id.chars().any(char::is_control);
-        if !valid || !queue.options.is_object() {
+        let invalid_pair = queue
+            .replace_representative_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control));
+        if !valid || invalid_pair || !queue.options.is_object() {
             return Err(error("E_INVALID", "Invalid viewer queue"));
         }
         if queue.options.to_string().len() > MAX_QUEUE_OPTIONS {
@@ -118,17 +133,24 @@ pub async fn open(
 }
 
 async fn open_context(app: AppHandle, context: ViewerContext) -> Result<String, CommandError> {
-    let service = Arc::clone(app.state::<Arc<Service>>().inner());
-    let selected = context.asset_id.clone();
-    let asset = tauri::async_runtime::spawn_blocking(move || {
-        service.execute("asset.get", json!({"id":selected}))
-    })
-    .await
-    .map_err(|_| error("E_WORKER", "Viewer lookup stopped unexpectedly"))??;
-    let title = asset
-        .get("filename")
-        .and_then(|value| value.as_str())
-        .unwrap_or("Image");
+    let title = if context.waits_for_work_scope() {
+        // The webview validates work membership in one asset.ids transaction.
+        // It sets the filename only after that snapshot accepts the requested photo.
+        "工作流".to_owned()
+    } else {
+        let service = Arc::clone(app.state::<Arc<Service>>().inner());
+        let selected = context.asset_id.clone();
+        let asset = tauri::async_runtime::spawn_blocking(move || {
+            service.execute("asset.get", json!({"id":selected}))
+        })
+        .await
+        .map_err(|_| error("E_WORKER", "Viewer lookup stopped unexpectedly"))??;
+        asset
+            .get("filename")
+            .and_then(|value| value.as_str())
+            .unwrap_or("Image")
+            .to_owned()
+    };
     let sessions = app.state::<ViewerSessions>();
     let label = format!("viewer-{}", sessions.next.fetch_add(1, Ordering::Relaxed));
     {
@@ -272,9 +294,28 @@ mod tests {
         let queue = |options| ViewerQueue {
             library_id: "library".into(),
             options,
+            replace_representative_id: None,
         };
+        let mut pair = queue(serde_json::json!({}));
+        pair.replace_representative_id = Some("jpg".into());
+        let raw = culling_context("raw".into(), vec![], None, Some(pair.clone())).unwrap();
+        assert_eq!(
+            raw.queue.unwrap().replace_representative_id.as_deref(),
+            Some("jpg")
+        );
+        pair.replace_representative_id = Some("x".repeat(129));
+        assert!(culling_context("raw".into(), vec![], None, Some(pair)).is_err());
         let plain = culling_context("a".into(), vec![], None, None).unwrap();
         assert_eq!(plain.mode, "view");
+        assert!(!plain.waits_for_work_scope());
+        let work = culling_context(
+            "a".into(),
+            vec![],
+            None,
+            Some(queue(serde_json::json!({"workflow_id":"session-1"}))),
+        )
+        .unwrap();
+        assert!(work.waits_for_work_scope());
         let cull = culling_context(
             "a".into(),
             vec![],

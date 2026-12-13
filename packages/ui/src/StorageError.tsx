@@ -5,6 +5,7 @@ import { Button } from './ui';
 
 export default function StorageError(props: {
   error: unknown;
+  sourceName?: string;
   onSettings?: () => void;
   disabled?: boolean;
 }) {
@@ -14,7 +15,12 @@ export default function StorageError(props: {
       <Icon name="alert-circle" size={18} />
       <div class="storage-error-content">
         <div class="storage-error-row">
-          <p>{presentation().summary}</p>
+          <p>
+            <Show when={props.sourceName}>
+              <strong>「{props.sourceName}」</strong>
+            </Show>
+            {presentation().summary}
+          </p>
           <Show when={props.onSettings}>
             <Button size="sm" onClick={props.onSettings} disabled={props.disabled}>
               打开连接设置

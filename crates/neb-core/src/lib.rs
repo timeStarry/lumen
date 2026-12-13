@@ -22,6 +22,7 @@ mod macos_imageio;
 #[cfg(target_os = "macos")]
 mod macos_video;
 mod model;
+mod network_path;
 mod nikon_raw;
 pub mod ort_runtime;
 pub mod pipeline;
@@ -42,7 +43,7 @@ pub use auto_edit::{
     OpticalAnalysis,
 };
 pub use cache::{CacheLease, CacheManager, Reservation};
-pub use catalog::{compute_xmp_update, Core, PendingXmpUpdate};
+pub use catalog::{compute_xmp_update, Core, IndexCandidate, IndexKind, PendingXmpUpdate};
 pub use edit::{
     build_curve_lut, constrain_rotated_crop, ColorEdit, CurveEdit, DetailEdit, EditRecipe,
     GeometryEdit, HslChannel, HslEdit, MaskAdjustments, MaskLayer, MaskShape, OpticsEdit, ToneEdit,
@@ -58,19 +59,25 @@ pub use imaging::{
     preview_super_res_base_cached, preview_with_edit, remote_preview, remote_preview_bundle,
     render_ai_proxy, render_ai_proxy_from_jpeg, render_contact_sheet_from_jpegs,
     render_edited_rgb_from_jpeg, stream_preview_from_bytes, AiProxyRender, ExportColorSpace,
-    ExportOptions, PreparedSuperResBase,
+    ExportOptions, OriginalIntegrity, PreparedSuperResBase,
 };
-pub use ingest_records::{Card, CardIdentity, ImportBatch, ImportPreset};
+pub use ingest_records::{
+    Card, CardIdentity, ImportBatch, ImportPreset, LocalImportFile, LocalImportIndex,
+};
 pub use model::{
     Asset, Collection, Crop, EditBatchSummary, EditPreset, EditSnapshot, Library, Location,
     ScanProgress, ScanReport,
 };
+pub use network_path::is_network_path;
 pub use pipeline::{AiProxyProfile, AiProxySource, ImageAnalysis};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
 pub use super_res::{
     super_res_file, validate_output_bounds, SuperResFormat, SuperResOptions, SuperResOutputMode,
     SuperResProgress, SuperResRenderResult, MAX_SR_OUTPUT_EDGE, MAX_SR_OUTPUT_PIXELS,
 };
+
+/// Pixel pipeline revision. Scope it to RAW derivatives, never to original-file identities.
+pub const RAW_RENDER_REVISION: &str = ":sensor-v2";
 
 pub fn image_kind(extension: &str) -> Option<&'static str> {
     imaging::kind(extension)

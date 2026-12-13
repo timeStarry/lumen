@@ -111,7 +111,24 @@ pub(crate) fn read_response(
     } else {
         dav_request(client, credentials, Method::GET, url).send()?
     };
-    checked(response)
+    checked_full_object(response)
+}
+
+// This also protects XMP read/modify/write: a prefix must never be accepted
+// as the complete sidecar and used as the basis for an update.
+fn checked_full_object(response: Response) -> Result<Response> {
+    let response = checked(response)?;
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        bail!(
+            "Expected a complete storage object, received HTTP {} or an unexpected range",
+            response.status().as_u16()
+        );
+    }
+    Ok(response)
 }
 
 pub(crate) fn read_sidecar_bytes(
@@ -134,7 +151,7 @@ pub(crate) fn read_sidecar_bytes(
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let response = checked(response)?;
+    let response = checked_full_object(response)?;
     if let Some(len) = response
         .headers()
         .get(CONTENT_LENGTH)

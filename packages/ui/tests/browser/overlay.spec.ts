@@ -93,6 +93,7 @@ test('pinning a field in the info panel moves it to the top and persists', async
   await page.keyboard.press('Alt+ArrowUp');
   await expect(pinned.getByRole('listitem').nth(-2)).toContainText('+0.3 EV');
   await page.reload();
+  await expect(page.locator('.viewer-filename strong')).toHaveText('Frame-1.png');
   await page.keyboard.press('i');
   await expect(
     page

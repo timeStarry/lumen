@@ -1,7 +1,10 @@
 import { For, Show, type JSX } from 'solid-js';
+import { ariaShortcut, KEYS } from './keymap';
 import BrandMark from './BrandMark';
 import Icon, { type IconName } from './Icon';
 import { useHasPendingUpdate } from './UpdatePanel';
+import { importActivity } from './import/scan-activity';
+import { Progress } from './ui/Feedback';
 import type { WorkspaceSection } from './workspace';
 import './AppShell.css';
 
@@ -9,6 +12,7 @@ const SECTIONS: readonly { id: WorkspaceSection; label: string; icon: IconName }
   { id: 'libraries', label: '图片库', icon: 'photo' },
   { id: 'cards', label: '导入', icon: 'download' },
   { id: 'sources', label: '位置', icon: 'server' },
+  { id: 'workflow', label: '工作流', icon: 'list-check' },
 ];
 
 /**
@@ -23,6 +27,7 @@ export default function AppShell(props: {
   onSection: (section: WorkspaceSection) => void;
   onOpenFile: () => void;
   openFileDisabled?: boolean;
+  compact: boolean;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onCloseDrawer: () => void;
@@ -34,19 +39,39 @@ export default function AppShell(props: {
   const hasUpdate = useHasPendingUpdate();
   const item = (entry: { id: WorkspaceSection; label: string; icon: IconName }) => {
     const showBadge = () => entry.id === 'settings' && hasUpdate();
+    const task = () => (entry.id === 'cards' ? importActivity() : undefined);
     return (
       <button
         type="button"
         class={`nl-rail-item workspace-nav-item${props.current === entry.id ? ' active' : ''}`}
         aria-label={entry.label}
+        data-kbd={entry.id === 'workflow' ? KEYS.workflow : undefined}
+        aria-keyshortcuts={entry.id === 'workflow' ? ariaShortcut(KEYS.workflow) : undefined}
         aria-current={props.current === entry.id ? 'page' : undefined}
-        data-tooltip={showBadge() ? `${entry.label} · 有新版本可用` : entry.label}
+        aria-description={task()?.message}
+        data-tooltip={
+          task()?.message ?? (showBadge() ? `${entry.label} · 有新版本可用` : entry.label)
+        }
         data-tip-side="right"
         data-has-update={showBadge() ? 'true' : undefined}
         onClick={() => props.onSection(entry.id)}
       >
         <Icon name={entry.icon} size={20} />
         <span class="nl-rail-label">{entry.label}</span>
+        <Show when={task()}>
+          {(active) => (
+            <Show
+              when={active().phase === 'working'}
+              fallback={
+                <span class="nl-rail-badge" data-import={active().phase} aria-hidden="true" />
+              }
+            >
+              <span class="nl-rail-progress" aria-hidden="true">
+                <Progress label={active().message} value={task()?.fraction} />
+              </span>
+            </Show>
+          )}
+        </Show>
         <Show when={showBadge()}>
           <span class="nl-rail-badge" aria-hidden="true" />
         </Show>
@@ -86,6 +111,7 @@ export default function AppShell(props: {
         id="manager-navigation"
         ref={props.railRef}
         class="nl-rail manager-navigation"
+        inert={(props.compact && !props.drawerOpen) || undefined}
         aria-label="主导航"
       >
         <span class="nl-rail-mark" aria-hidden="true">
@@ -98,6 +124,8 @@ export default function AppShell(props: {
           class="nl-rail-item workspace-nav-item rail-open"
           aria-label="打开文件…"
           data-tooltip="打开文件…"
+          data-kbd={KEYS.open}
+          aria-keyshortcuts={ariaShortcut(KEYS.open)}
           data-tip-side="right"
           disabled={props.openFileDisabled}
           onClick={() => props.onOpenFile()}

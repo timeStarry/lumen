@@ -6,7 +6,7 @@ import './Chip.css';
 export function Chip(props: { label: string; onRemove?: () => void; removeLabel?: string }) {
   return (
     <span class="nl-chip">
-      <span>{props.label}</span>
+      <span title={props.label}>{props.label}</span>
       <Show when={props.onRemove}>
         <button
           type="button"

@@ -4,6 +4,8 @@
 
 ## 本版本验证
 
+0.4.0 的本地验证见[产品评审与验证记录](PRODUCT-REVIEW-20261212.md)及[工作流验证](WORKFLOW-20261213.md#本地验证)。常规 Validate 配置覆盖 Rust 工作区（含桌面适配层）。Windows 作业额外执行 Edge 端到端测试、万图网格和万项工作列表的结构检查，以及真实 Rust 服务联调。工作流文件变更需经远程 CI 实际执行，以下历史版本记录不作为本轮证据。
+
 0.2.7（2026-11-30）完成一屏可视化导入工作台、四级状态记忆、沉浸式可折叠选片条、全库无 200 张上限查看器队列、单遍并行扫描与 `TaskPill` 实时进度、视频拍摄时间修复、`lumen` 桌面程序更名、SMB 看图全链路零重编码直通与带宽优先级优化，以及 Windows UNC/SMB 导入 `os error 3` 根因修复。本机 Windows x64 验证覆盖 Rust workspace 全量单测与集成测试、`rustfmt`、Clippy（`-D warnings`）、设计系统门禁（`check:design` 0 例外）、212 项 UI 单元测试、前端生产构建、真实 SMB 库实片冷启动基准与发布脚本单测；Windows x64 与 macOS Universal 双平台安装包、Playwright 浏览器全流程、真实 Rust/UI bridge（`smoke.mjs --ui`）、更新包签名及回读核验由 GitHub Actions `Release` 工作流执行。
 
 0.2.6（2026-11-22）完成 WebDAV / S3 远端存储库无损双向 `.xmp` 伴随同步（`RemoteXmpSyncer` 后台防抖队列、原子/条件更新与无条件头兼容 S3 平滑回退、目录级 `.xmp` 索引、远端 `RAW + JPEG` 配对同步、受限 NAS 共享根 `MKCOL` 按需回退及只读 `403/405` 在线可用性保护）。本机 Windows x64 全量验证覆盖 Rust workspace（364 项通过、3 项平台隔离测试默认显式忽略）、`rustfmt`、Clippy（`-D warnings`）、设计系统门禁（`check:design` 0 例外）、204 项 UI 单元测试、前端生产构建与 17 项发布脚本单测；Windows x64 与 macOS Universal 双平台安装包、Playwright 浏览器全流程、真实 Rust/UI bridge（`smoke.mjs --ui`）、更新包签名及回读核验由 GitHub Actions `Validate` 与 `Release` 工作流执行。
@@ -102,6 +104,10 @@ pnpm --filter @nebulume/ui test:browser
 Rust/UI bridge 检查先运行 `cargo build -p neb-cli`，再运行 `node scripts/smoke.mjs --ui`；脚本自行启动独立端口前端服务，可用 `NEB_BROWSER_CHANNEL=msedge` 选择已安装浏览器。
 
 原生桌面验收使用 release 程序和独立 `NEBULUME_DATA_DIR`。使用 `--data-dir` 隔离 CLI 数据。不要让自动化读取日常图库、真实凭据或无关目标路径。
+
+对仍使用 schema 15 的两个 CLI 构建，可运行 `python scripts/check-catalog-compat.py --previous <旧版 CLI 的路径> --candidate <候选 CLI 的路径>`。两者都需支持 `--data-dir` 和 `stdio`。脚本仅在新建临时目录生成 4 张 PNG，按旧版、候选、旧版、候选顺序读写同一临时图库，校验原片摘要、SQLite 完整性与外键、合集、标记、关键词、裁剪和编辑配方。每轮结束进程后再换版本。结构变更需另测迁移，脚本不能代替安装或升级验收。
+
+验证带工作流的候选版时，在上述命令末尾加 `--workflows`。脚本在同一批测试照片上创建两项工作，只推进一项。旧版 CLI 修改照片标记后，候选版须看到相同的照片标记和不同的工作进度。再由旧版 CLI 移除这个临时图库的登记，候选版须保留两项工作并标明来源失效。工作列表和照片墙的独立性能复测见[界面验收说明](UI_WORKFLOW.md#复测工作列表)。
 
 系统凭据库契约默认用可注入 mock 测试。真实凭据库测试需单独显式运行，只创建随机测试记录并在结束时清理，不读取用户凭据。
 

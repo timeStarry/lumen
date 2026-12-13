@@ -1,5 +1,5 @@
 //! Native desktop shell handoff: reveal in Finder/Explorer, external editor launch
-//! (with automatic `.xmp` companion flush), and safe removable-card ejection.
+//! (with optional `.xmp` sync), and safe removable-card ejection.
 use crate::{viewer, volumes};
 use neb_service::{CommandError, Service};
 use serde::Serialize;
@@ -63,6 +63,22 @@ fn validate_external_app(raw: &str) -> Result<PathBuf, CommandError> {
                 "E_INVALID",
                 "Choose an executable application file",
             ));
+        }
+    }
+    #[cfg(windows)]
+    if !canonical
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(viewer::error("E_INVALID", "请选择外部编辑器的 .exe 程序。"));
+    }
+    #[cfg(unix)]
+    if canonical.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let executable =
+            fs::metadata(&canonical).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0);
+        if !executable {
+            return Err(viewer::error("E_INVALID", "请选择可执行的外部编辑器。"));
         }
     }
     Ok(canonical)
@@ -248,17 +264,15 @@ pub async fn open_external(
                 "File extension is not a supported image format",
             ));
         }
-        if let Some(asset_id) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            // Best-effort companion sidecar flush so Lightroom / Camera Raw / Capture One
-            // immediately see catalog rating, pick/reject flag, and crop.
-            let _ = service.flush_xmp_for_external(asset_id);
-        }
         let chosen_app = app_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(validate_external_app)
             .transpose()?;
+        if let Some(asset_id) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            service.prepare_external(asset_id, &canonical, chosen_app.is_some())?;
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -411,7 +425,22 @@ pub async fn eject_volume(path: String) -> Result<EjectReport, CommandError> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_project_url;
+    use super::{validate_external_app, validate_project_url};
+
+    #[test]
+    fn reject_a_photo_chosen_as_an_editor_before_the_handoff() {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("image.jpg");
+        std::fs::write(&path, b"fixture").unwrap();
+        assert_eq!(
+            validate_external_app(path.to_str().unwrap())
+                .unwrap_err()
+                .code,
+            "E_INVALID"
+        );
+        let executable = std::env::current_exe().unwrap();
+        assert!(validate_external_app(executable.to_str().unwrap()).is_ok());
+    }
 
     #[test]
     fn allows_official_repository_url_and_rejects_untrusted_targets() {

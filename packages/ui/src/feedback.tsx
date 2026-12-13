@@ -1,7 +1,9 @@
 import { createEffect, createSignal, onCleanup, Show } from 'solid-js';
 import { Toast, createHud } from './ui';
-import { createUndoHistory, type UndoEntry } from './undo';
+import { createUndoHistory, type UndoEntry, type UndoHistory } from './undo';
 import { errorMessage } from './model';
+import { KEYS } from './keymap';
+import { dismissImportNotice, importNotice } from './import/scan-activity';
 
 export const NOTICE_DISMISS_MS = 6000;
 
@@ -50,12 +52,17 @@ export function createFeedback() {
       const done = await history.undo(entry);
       if (done) hud.show(`已撤销：${done.label}`, 'history');
     } catch (e) {
-      setError(`撤销失败：${errorMessage(e)}`);
+      if (!history.showsFailure(e)) setError(`撤销失败：${errorMessage(e)}`);
     } finally {
       if (options.busy) setBusy('');
     }
   }
+  async function requestUndo() {
+    if (busy() && !history.undoing() && !history.peek()?.pendingRemoval) return;
+    await undo(undefined, { busy: busy() ? undefined : '正在撤销…' });
+  }
   return {
+    requestUndo,
     busy,
     setBusy,
     error,
@@ -73,11 +80,43 @@ export function createFeedback() {
 }
 export type Feedback = ReturnType<typeof createFeedback>;
 
+/** Grid and viewer share the same receipt and failure state. The close
+ * button hides only this message. It never deletes a history entry. */
+export function UndoFailureToast(props: {
+  history: UndoHistory;
+  retry: (entry: UndoEntry) => void;
+  hud: ReturnType<typeof createHud>;
+}) {
+  return (
+    <Show when={props.history.failure()} keyed>
+      {(issue) => (
+        <Toast
+          tone="error"
+          message={`撤销失败（${issue.entry.label}）。${errorMessage(issue.cause)}`}
+          action={{ label: '重试撤销', run: () => props.retry(issue.entry) }}
+          secondaryAction={issue.canDefer ? {
+            label: '暂时跳过',
+            title: '把此记录移到撤销队尾，保留稍后重试的机会',
+            run: () => {
+              if (props.history.deferFailed(issue.entry))
+                props.hud.show('已跳过这一步，撤销记录仍保留', 'history');
+            },
+          } : undefined}
+          onClose={props.history.dismissFailure}
+          closeLabel="关闭撤销错误提示"
+        />
+      )}
+    </Show>
+  );
+}
+
 export function FeedbackStack(props: {
   feedback: Feedback;
   startup?: string;
   undoBusy?: string;
+  hideUndo?: boolean;
   onRetrySync?: () => void;
+  onOpenImport?: () => void;
 }) {
   const f = props.feedback;
   return (
@@ -101,7 +140,10 @@ export function FeedbackStack(props: {
             closeLabel="关闭错误提示"
           />
         </Show>
-        <Show when={f.history.offer()} keyed>
+        <Show when={!props.hideUndo && !f.busy()}>
+          <UndoFailureToast history={f.history} hud={f.hud} retry={(entry) => void f.undo(entry, { busy: '正在撤销…' })} />
+        </Show>
+        <Show when={!props.hideUndo && !f.history.failure() && f.history.offer()} keyed>
           {(entry) => (
             <Toast
               message={entry.label}
@@ -109,12 +151,23 @@ export function FeedbackStack(props: {
                 label: '撤销',
                 run: () => void f.undo(entry, { busy: props.undoBusy }),
               }}
-              shortcut="⌘Z"
+              shortcut={f.history.peek() === entry ? KEYS.undo : undefined}
             />
           )}
         </Show>
         <Show when={f.notice()}>
           <Toast message={f.notice()} onClose={() => f.setNotice('')} closeLabel="关闭完成提示" />
+        </Show>
+        <Show when={props.onOpenImport && !props.hideUndo && importNotice()}>
+          {(receipt) => (
+            <Toast
+              tone={receipt().phase === 'attention' ? 'error' : 'neutral'}
+              message={receipt().message}
+              action={{ label: '查看导入', run: () => props.onOpenImport?.() }}
+              onClose={dismissImportNotice}
+              closeLabel="关闭导入提示"
+            />
+          )}
         </Show>
         <f.hud.Host stacked />
       </div>

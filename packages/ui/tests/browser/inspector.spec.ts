@@ -133,6 +133,9 @@ async function openInspector(
       case 'library.scan_quick':
         result = { indexed: 0, skipped: 0, errors: [] };
         break;
+      case 'take_pending_import':
+        result = null;
+        break;
       case 'watch_libraries':
         result = [];
         break;
@@ -182,11 +185,9 @@ async function openInspector(
   await servePreviewImages(page);
   await page.goto(options.management ? '/' : '/?viewer=1');
   if (options.management) {
-    await page
-      .getByRole('button', { name: /远端测试相册/ })
-      .first()
-      .click();
     await page.getByRole('button', { name: '影像详情（I）', exact: true }).click();
+    await expect(page.getByText('预览载入后可查看直方图')).toBeVisible();
+    await page.getByRole('button', { name: '加载网络预览' }).click();
   } else {
     await expect(page.locator('.main-photo')).toBeVisible();
     await page.keyboard.press('i');
@@ -313,12 +314,21 @@ test('cold remote inspector uses histogram snapshot and explicitly updates its o
   expect(calls.filter((command) => command === 'asset.refresh')).toHaveLength(1);
 });
 
+test('an ordinary embedded preview does not imply an unsupported sensor', async ({ page }) => {
+  await openInspector(
+    page,
+    {},
+    { asset: { extension: 'nef', kind: 'raw' }, source: 'embedded_jpeg' },
+  );
+  await expect(page.locator('.histogram-source')).toHaveText('相机内嵌预览');
+});
+
 test('embedded RAW fallback keeps its decode limitation while remote embedded selection does not invent one', async ({
   page,
 }) => {
   await openInspector(
     page,
-    {},
+    { 'Decode Status': 'RAW 原始解码不可用' },
     { asset: { extension: 'nef', kind: 'raw' }, source: 'embedded_jpeg' },
   );
   await expect(page.locator('.histogram-source')).toHaveText('相机内嵌预览 · RAW 原始解码不可用');

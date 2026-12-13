@@ -8,6 +8,7 @@ export type CommandAction =
   | { type: 'library-overview' }
   | { type: 'open-import' }
   | { type: 'open-storage' }
+  | { type: 'open-workflow' }
   | {
       type: 'open-settings';
       section:
@@ -127,6 +128,16 @@ export function buildCommandItems(source: CommandPaletteSource): CommandItem[] {
       subtitle: 'WebDAV / S3 连接、外接盘重定位与路径检查',
       keywords: ['storage', 'nas', 's3', 'webdav', '存储位置', '外接盘', '重定位'],
       action: { type: 'open-storage' },
+    },
+    {
+      id: 'act:workflow',
+      category: 'action',
+      categoryLabel: '导航与操作',
+      title: '打开工作流',
+      subtitle: '查看待办、继续选片，或从图库文件夹新建工作',
+      keywords: ['workflow', '任务', '工作流', '进度', '待办', '交付'],
+      shortcut: '⌘4',
+      action: { type: 'open-workflow' },
     },
     {
       id: 'act:settings-appearance',

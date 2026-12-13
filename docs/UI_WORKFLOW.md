@@ -125,11 +125,53 @@
 CSS 静态规则由 `scripts/check-design.mjs` 检查。以下已由 Playwright 覆盖：
 
 - `tests/browser/desktop-shell.spec.ts`：四个工作区在 960×600 与 1440×900 下没有窗口级滚动；非输入区阻止 WebView 右键菜单；界面不可选、路径可选；动效偏好即时生效、持久化并同步到其他窗口。
+- `work-page.spec.ts` 和 `work-safety.spec.ts` 覆盖 12 个阶段的长标题工作在 1440×900、960×600、1024×700 之间缩放时的选中项和键盘焦点、列表与详情的独立滚动，以及万项工作列表的挂载上限、单项读取和撤销冲突。`work-navigation.spec.ts`、`work-startup.spec.ts` 与 `work-viewer.spec.ts` 覆盖从导入返回、首次创建、输入焦点、来源与查看器队列一致性。
 - `tests/browser/management-sync.spec.ts`：键盘评级显示 HUD 并立即生效，`⌘Z` 逐步复原；`⌘Z` 不点 toast 也能放回废纸篓里的照片；写入失败时回滚并提示。
 
-仍计划补充：
+- `desktop-shell.spec.ts` 还等待各工作区完成挂载，再检查两层祖先是否同时可滚动。当前照片栏的留用、淘汰、预览分别核对可见按键、悬浮提示和可访问按键。
+- `window-history.spec.ts`、`viewer-close.spec.ts` 与 `viewer-guards.spec.ts` 覆盖跨视图撤销顺序、排队写入、关闭保护和淘汰清理。`import-scale.spec.ts` 对一万项核对清单校验首屏和末屏挂载上限、跨日跳转、隐藏项勾选以及筛选后的键盘焦点。
 
-1. 嵌套双滚动：同一路径上的祖先不同时可滚动。
-2. 网格规模：注入 1 万张 fixture，滚动到底，断言 `.thumbnail` 节点数小于固定上限。
-3. 撤销：把剩余可逆命令（裁剪、批量标记、查看器内评级）纳入同一套「操作 → 撤销」断言。
-4. 快捷键：遍历 `src/keymap.ts`，断言每个对应按钮的 Tooltip 含该按键。
+### 复测导入清单
+
+运行 `pnpm build` 后，在仓库根目录执行 `node scripts/bench-review.mjs`。脚本将 1 万个模拟文件预先放入 IPC 测试环境，等待来源卡片可见后计时。分别记录点击后首次出现扫描状态、发出规划请求、整份计划送达后列表可用、清空、全选与单项切换的耗时。这些计时包含浏览器绘制机会，不含读卡或原生 IPC 序列化。随后连续滚动 5 秒，跳至最后一项，再回到首项检查勾选状态。
+
+使用 `NEBULUME_BROWSER_CHANNEL=msedge` 指定浏览器，用 `NEBULUME_REVIEW_TRACE` 指定未占用的 DevTools 跟踪文件。设置 `NEBULUME_STRICT_PERF=1` 时，滚动期间出现长任务会导致检查失败。测量实际导入规划与写入时，另用 [导入基准](RAW-IMPORT-20261213.md) 中的 CLI 命令。
+
+要测从点击来源到清单可用的全过程，在同一目录执行 `node scripts/bench-import-ui.mjs <lumen-cli路径>`。使用本轮构建的 CLI。脚本创建 400 个带拍摄日期的文件头和 3,000 个既有目标文件，运行三轮独立的临时图库会话。设备入口由浏览器模拟，卡识别、方案读取、扫描、去重和进度使用真实 Rust 服务与 `stdio --live-import`。记录首个扫描画面、首次可操作、首个计数、收到完整计划和清单可操作的时间。脚本不执行复制，测试结束自动清理临时目录。这里的通信方式、渲染器与文件系统都不能代替真机插卡测试。
+
+### 扫描期间打开历史
+
+运行 `node scripts/bench-import-ui.mjs <lumen-cli路径> --history`。需要约 3 GiB 可用临时空间。每轮在独立测试图库里用真实导入服务复制一张生成的单像素 PNG，随后扫描另 166 个合成文件。来源和目标各约 996 MiB，全部重复。仅在界面进入内容比对时点击「历史」，查看并展开已有回执。
+
+只有在规划仍在进行时，服务返回该批次的摘要，界面也能显示「查看本次导入」按钮，这一轮才算成功。脚本记录点击至回执、点击至批次入口可见、此后剩余的扫描时间。当前批次不执行复制。规划过快、没有重叠时会明确失败。可加 `--dist=目录` 对比不同的本地前端产物。测试覆盖真实服务和浏览器渲染，磁盘与设备入口仍为本地模拟。
+
+在浏览器回归中运行 `scan-history.spec.ts`，另行验证操作顺序。在图库 A 的规划响应尚未返回时，展开图库 B 的旧回执并进入概览，再返回导入。检查同一份进度、原有目标和最终清单，确认规划请求仅发出一次，也没有取消或自动复制。这项测试使用人为推迟的命令响应，不用于计时。
+
+### 复测工作列表
+
+先 `pnpm build`，再执行 `node scripts/bench-workflow.mjs`。脚本生成 5,000 项目录工作和 5,000 项批次工作，在 1440 × 900 窗口中滚动 5 秒并跳到最后一项。检查同时挂载少于 25 行、列表中部没有空帧、键盘可达末项、只读取一次当前工作统计和一页封面候选、滚动期间不枚举照片 ID。搜索计时包含输入事件和同步视图更新，不含后续异步读取。
+
+设置 `NEBULUME_BROWSER_CHANNEL=msedge` 可使用本机 Edge。`NEBULUME_WORKFLOW_TRACE` 指向新的跟踪文件。`NEBULUME_STRICT_PERF=1` 还会检查滚动期间没有长任务，且每次测试输入同步处理均少于 50 ms。应在构建和其他测试结束、负载稳定后采样。该脚本提供已经加载的命令响应，不测 Rust 查询、跨进程通信或本机文件读取。
+
+### 复测照片墙
+
+在仓库根目录运行 `pnpm build`，再运行 `node scripts/bench-grid.mjs`。可选参数是用于对照的前端产物目录。脚本在 1440 × 900 下使用已加载的 10,000 条记录和同一张轻量缩略图，滚动 5 秒后跳到末行。它校验挂载节点峰值低于 180、末张实际可达、仅一个网格 Tab 入口且没有页面异常。结果包含初始加载的 JS 体积、帧间隔和长任务。
+
+默认用 SVG 测量，保留历史对照。设置 `NEBULUME_GRID_IMAGE=jpeg` 可改用相同尺寸、相同色块的 JPEG 复测。两种方式均复用单个 384 × 256 的 Blob 地址，测试前检查图像可以解码。它们只用于分辨浏览器渲染差异，无法衡量从磁盘逐张载入不同照片的耗时。
+
+在 PowerShell 下可记录三个动效强度的 DevTools 跟踪。请在构建任务结束后、负载稳定时运行。脚本保留已有跟踪文件。
+
+```powershell
+$env:NEBULUME_BROWSER_CHANNEL = 'msedge'
+$env:NEBULUME_STRICT_PERF = '1'
+$run = Get-Date -Format 'yyyyMMdd-HHmmss'
+New-Item -ItemType Directory -Force artifacts | Out-Null
+foreach ($mode in @('full', 'standard', 'reduced')) {
+    $env:NEBULUME_GRID_MOTION = $mode
+    $env:NEBULUME_GRID_TRACE = "artifacts/grid-$run-$mode.trace.json"
+    node scripts/bench-grid.mjs
+    if ($LASTEXITCODE -ne 0) { throw "Grid check failed in $mode" }
+}
+```
+
+普通 CI 校验结构并输出计时。严格模式还要求滚动期间无 50ms 以上长任务。该工具不含原图解码、磁盘吞吐和真实 WebView 绘制成本。仍需逐项验证未覆盖的快捷键、完整键盘路径与真实设备上的窗口切换。

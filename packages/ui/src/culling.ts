@@ -162,12 +162,15 @@ export async function snapshotQueue(
   libraryId: string,
   options: AssetListOptions,
   startId: string,
-  /** Receives every listed photo, so the strip and counts need no extra reads. */
+  /** Receives listed photos for the filmstrip. */
   collect?: (items: Asset[]) => void,
   /** Optional progressive update after each fetched page so large libraries expand immediately. */
   onPage?: (partialIds: string[]) => void,
+  replaceRepresentativeId?: string,
+  strictMembership = false,
 ): Promise<string[]> {
   const ids: string[] = [];
+  let expected: number | undefined;
   for (let offset = 0; ids.length < CULL_QUEUE_LIMIT; ) {
     const page = await list('asset.list', {
       ...options,
@@ -175,16 +178,27 @@ export async function snapshotQueue(
       limit: 1000,
       offset,
     });
-    ids.push(...page.items.map((item) => item.id));
+    if (strictMembership) {
+      expected ??= page.total;
+      if (!Number.isSafeInteger(expected) || expected < 0 || expected > CULL_QUEUE_LIMIT ||
+          expected !== page.total || (!page.items.length && offset < expected))
+        throw new Error('选片范围已变化或过大，请回到图库缩小范围后重试。');
+    }
+    ids.push(...page.items.map((item) => item.id === replaceRepresentativeId ? startId : item.id));
     collect?.(page.items);
     if (onPage && page.items.length) {
       const partial = [...new Set(ids)].slice(0, CULL_QUEUE_LIMIT);
-      onPage(partial.includes(startId) ? partial : [startId, ...partial].slice(0, CULL_QUEUE_LIMIT));
+      onPage(strictMembership || partial.includes(startId) ? partial : [startId, ...partial].slice(0, CULL_QUEUE_LIMIT));
     }
     offset += page.items.length;
     if (!page.items.length || offset >= page.total) break;
   }
   const unique = [...new Set(ids)].slice(0, CULL_QUEUE_LIMIT);
+  if (strictMembership) {
+    if (unique.length !== expected || unique.length !== ids.length)
+      throw new Error('选片范围已变化，请回到图库重新选片。');
+    return unique;
+  }
   return unique.includes(startId) ? unique : [startId, ...unique].slice(0, CULL_QUEUE_LIMIT);
 }
 

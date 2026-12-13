@@ -1,4 +1,4 @@
-//! `neb://localhost/<id>/<tier>/<crop>/<rev>` and `neb://localhost/media/<id>/<rev>`
+//! `neb://localhost/<id>/<tier>/<crop>/<rev>[/cached]` and `neb://localhost/media/<id>/<rev>`
 //! (`http://neb.localhost/...` on Windows): preview JPEG bytes and byte-range video streams.
 use neb_core::PreviewTier;
 use neb_service::{ByteRangeSpec, CommandError, Service};
@@ -19,6 +19,7 @@ pub struct PreviewRequest {
     pub id: String,
     pub tier: PreviewTier,
     pub uncropped: bool,
+    pub cache_only: bool,
     pub prefer_raw: bool,
     pub super_res_scale: u8,
     pub max_edge: Option<u32>,
@@ -67,7 +68,8 @@ fn parse_route(path: &str) -> Result<ProtocolRoute, &'static str> {
     parse_request(path).map(ProtocolRoute::Preview)
 }
 
-/// Accepts `<id>/<tier>/<crop>/<rev>[/raw][/sr2|/sr4][/max<px>]`, either
+/// Accepts `<id>/<tier>/<crop>/<rev>[/raw][/sr2|/sr4][/max<px>]`
+/// or the separate `<id>/<grid-tier>/0/<rev>/cached` route, either
 /// raw or percent-encoded as one segment (`convertFileSrc` encodes `/` as `%2F`).
 pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
     let decoded = percent_decode_str(path)
@@ -81,11 +83,14 @@ pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
         return Err("Preview path must be <id>/<tier>/<crop>/<rev>[/raw][/sr2|/sr4][/max<px>]");
     }
     let (id, tier, crop, rev) = (parts[0], parts[1], parts[2], parts[3]);
+    let mut cache_only = false;
     let mut prefer_raw = false;
     let mut super_res_scale: u8 = 1;
     let mut max_edge: Option<u32> = None;
     for extra in &parts[4..] {
-        if *extra == "raw" && !prefer_raw {
+        if *extra == "cached" && parts.len() == 5 {
+            cache_only = true;
+        } else if *extra == "raw" && !prefer_raw {
             prefer_raw = true;
         } else if *extra == "sr2" && super_res_scale == 1 {
             super_res_scale = 2;
@@ -119,6 +124,9 @@ pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
     if !valid_revision(rev) {
         return Err("Revision must be digits");
     }
+    if cache_only && (!tier.is_grid() || uncropped) {
+        return Err("Cached previews require a cropped grid tier");
+    }
     if (super_res_scale > 1 || max_edge.is_some()) && !uncropped {
         return Err("Super-resolution preview modifiers require uncropped base");
     }
@@ -129,6 +137,7 @@ pub fn parse_request(path: &str) -> Result<PreviewRequest, &'static str> {
         id: id.to_owned(),
         tier,
         uncropped,
+        cache_only,
         prefer_raw,
         super_res_scale,
         max_edge,
@@ -190,22 +199,27 @@ fn command_error(error: &CommandError) -> Response<Vec<u8>> {
     error_response(status_for(error.code), error.code, &error.message)
 }
 
-/// Checks the ETag first so a revalidation never decodes pixels, and serves
-/// already-rendered memory hits in a single pass without repeating stat/locks.
+/// The restricted grid route serves only locally rendered network previews
+/// (including UNC folder libraries). A cold validator cannot trigger a render.
 pub fn respond(
     request: &PreviewRequest,
     if_none_match: Option<&str>,
     service: &Service,
 ) -> Response<Vec<u8>> {
-    match service.preview_response_with_options(
-        &request.id,
-        request.tier,
-        request.uncropped,
-        request.prefer_raw,
-        request.super_res_scale,
-        request.max_edge,
-        if_none_match,
-    ) {
+    let result = if request.cache_only {
+        service.cached_remote_preview_response(&request.id, request.tier, if_none_match)
+    } else {
+        service.preview_response_with_options(
+            &request.id,
+            request.tier,
+            request.uncropped,
+            request.prefer_raw,
+            request.super_res_scale,
+            request.max_edge,
+            if_none_match,
+        )
+    };
+    match result {
         Ok(neb_service::PreviewProtocolResponse::NotModified { etag }) => Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, &etag)
@@ -447,6 +461,7 @@ mod tests {
             id: "0f8c-ab".into(),
             tier: PreviewTier::T512,
             uncropped: false,
+            cache_only: false,
             prefer_raw: false,
             super_res_scale: 1,
             max_edge: None,
@@ -456,6 +471,7 @@ mod tests {
             id: "0f8c-ab".into(),
             tier: PreviewTier::T512,
             uncropped: false,
+            cache_only: false,
             prefer_raw: false,
             super_res_scale: 1,
             max_edge: None,
@@ -467,6 +483,7 @@ mod tests {
                 id: "x".into(),
                 tier: PreviewTier::P2560,
                 uncropped: true,
+                cache_only: false,
                 prefer_raw: false,
                 super_res_scale: 1,
                 max_edge: None,
@@ -478,6 +495,7 @@ mod tests {
                 id: "x".into(),
                 tier: PreviewTier::Full,
                 uncropped: false,
+                cache_only: false,
                 prefer_raw: true,
                 super_res_scale: 1,
                 max_edge: None,
@@ -489,11 +507,43 @@ mod tests {
                 id: "x".into(),
                 tier: PreviewTier::Full,
                 uncropped: true,
+                cache_only: false,
                 prefer_raw: true,
                 super_res_scale: 2,
                 max_edge: Some(8192),
             })
         );
+    }
+
+    #[test]
+    fn cached_route_is_an_exclusive_modifier_for_cropped_grid_tiers() {
+        for tier in ["t256", "t512", "t1024"] {
+            let path = format!("/photo-1/{tier}/0/9/cached");
+            let parsed = parse_request(&path).unwrap();
+            assert!(parsed.cache_only);
+            assert_eq!(parsed.tier.as_str(), tier);
+            assert!(!parsed.uncropped && !parsed.prefer_raw);
+            assert_eq!((parsed.super_res_scale, parsed.max_edge), (1, None));
+            let encoded = format!("/photo-1%2F{tier}%2F0%2F9%2Fcached");
+            assert_eq!(parse_request(&encoded), Ok(parsed));
+        }
+        for path in [
+            "/id/p2560/0/9/cached",
+            "/id/full/0/9/cached",
+            "/id/t256/1/9/cached",
+            "/id/t512/0/9/raw/cached",
+            "/id/t512/0/9/cached/raw",
+            "/id/t1024/1/9/sr2/cached",
+            "/id/t1024/0/9/cached/max1024",
+            "/id/t512/0/9/cached/cached",
+            "/id%2Ft256%2F0%2F9%2Fcached%2Fraw",
+            "/media/id/9/cached",
+        ] {
+            let request = Request::builder().uri(path).body(Vec::new()).unwrap();
+            let response = handle(&request, None);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(error_code(&response), "E_INVALID", "{path}");
+        }
     }
 
     #[test]
@@ -560,6 +610,7 @@ mod tests {
             id: asset["id"].as_str().unwrap().into(),
             tier: PreviewTier::T512,
             uncropped: false,
+            cache_only: false,
             prefer_raw: false,
             super_res_scale: 1,
             max_edge: None,
@@ -584,10 +635,24 @@ mod tests {
         let stale = respond(&request, Some("\"other\""), &service);
         assert_eq!(stale.status(), StatusCode::OK);
 
+        // A regular disk file is not a UNC library. Even an exact memory hit
+        // and validator must not cross this boundary or trigger a render.
+        let restricted = Request::builder()
+            .uri(format!("neb://localhost/{}/t512/0/1/cached", request.id))
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Vec::new())
+            .unwrap();
+        let miss = handle(&restricted, Some(&service));
+        assert_eq!(miss.status(), StatusCode::CONFLICT);
+        assert_eq!(miss.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(error_code(&miss), "E_CACHE_MISS");
+        assert!(!miss.headers().contains_key(header::ETAG));
+
         let missing = PreviewRequest {
             id: "0000-missing".into(),
             tier: PreviewTier::T512,
             uncropped: false,
+            cache_only: false,
             prefer_raw: false,
             super_res_scale: 1,
             max_edge: None,
@@ -601,6 +666,7 @@ mod tests {
             id: asset["id"].as_str().unwrap().into(),
             tier: PreviewTier::P2560,
             uncropped: true,
+            cache_only: false,
             prefer_raw: false,
             super_res_scale: 2,
             max_edge: None,
@@ -610,6 +676,17 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(sr_resp.body()).unwrap();
         assert_eq!(body["code"].as_str(), Some("E_CACHE_MISS"));
         assert_eq!(error_code(&missing), "E_NOT_FOUND");
+
+        fs::remove_file(&photo).unwrap();
+        let wildcard = Request::builder()
+            .uri(format!("neb://localhost/{}/t256/0/1/cached", request.id))
+            .header(header::IF_NONE_MATCH, "*")
+            .body(Vec::new())
+            .unwrap();
+        let miss = handle(&wildcard, Some(&service));
+        assert_eq!(miss.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(&miss), "E_CACHE_MISS");
+        assert!(!miss.headers().contains_key(header::ETAG));
     }
 
     #[test]

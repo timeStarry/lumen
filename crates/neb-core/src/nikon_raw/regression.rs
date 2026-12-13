@@ -114,7 +114,8 @@ fn shared_guard_decodes_local_and_memory_sources_from_a_small_stack() {
         let path = temp.path().join("synthetic.nef");
         fs::write(&path, &bytes).unwrap();
         for dummy in [true, false] {
-            for raw in [decode_path(&path, &exif, dummy).unwrap(), decode_bytes(&bytes, &exif, dummy).unwrap()] {
+            for (raw, meter) in [decode_path(&path, &exif, dummy).unwrap(), decode_bytes(&bytes, &exif, dummy).unwrap()] {
+                assert!(meter.is_none());
                 assert_eq!((raw.width, raw.height, raw.orientation.to_u16()), (8, 6, 8));
                 if !dummy {
                     assert!(matches!(raw.data, rawloader::RawImageData::Integer(data) if data.len() == 48));
@@ -186,7 +187,7 @@ fn nikon_z30_decodes_inspects_previews_and_exports_with_rawler_adapter() {
     let path = temp.path().join("DSC_Z30.NEF");
     fs::write(&path, &bytes).unwrap();
 
-    let raw = decode_path(&path, &exif, false).unwrap();
+    let (raw, _) = decode_path(&path, &exif, false).unwrap();
     assert_eq!(raw.model, MODEL_Z30);
     assert_eq!((raw.width, raw.height), (64, 40));
 

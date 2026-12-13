@@ -23,6 +23,9 @@ describe('settings-search', () => {
     expect(xmp.groups[0]?.sectionId).toBe('settings-edit');
     expect(xmp.groups[0]?.items[0]?.settingId).toBe('edit-xmp-sync');
 
+    const external = searchSettings('外部编辑器', { desktop: true });
+    expect(external.groups[0]?.items[0]?.settingId).toBe('edit-xmp-sync');
+
     const onnx = searchSettings('onnx', { desktop: true });
     expect(onnx.sectionCounts['settings-ai']).toBeGreaterThanOrEqual(2);
 

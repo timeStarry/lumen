@@ -198,6 +198,17 @@ pub fn target_path_with_seq(
     date: &ItemDate,
     seq: usize,
 ) -> Result<String> {
+    target_path_for_kind(rules, source_key, source_key, date, seq)
+}
+
+/// A sidecar keeps its own extension but belongs to its media anchor's folder.
+pub(super) fn target_path_for_kind(
+    rules: &OrganizeRules,
+    source_key: &str,
+    kind_key: &str,
+    date: &ItemDate,
+    seq: usize,
+) -> Result<String> {
     let filename = Path::new(source_key)
         .file_name()
         .and_then(|name| name.to_str())
@@ -221,7 +232,7 @@ pub fn target_path_with_seq(
         },
     }
     if rules.type_split == TypeSplit::ByKind {
-        parts.push(kind_folder(source_key).into());
+        parts.push(kind_folder(kind_key).into());
     }
     parts.push(format_filename(rules, filename, date.day.as_deref(), seq));
     Ok(parts.join("/"))

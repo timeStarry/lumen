@@ -1,45 +1,47 @@
-import { For, Show, createSignal } from 'solid-js';
-import { execute } from '../api';
+import { Show, createSignal } from 'solid-js';
+import { batchLabel } from './batch-navigation';
+import { FLAG_OPTIONS } from './photo-scope';
+import { needsRuleRepair, type Editor } from './collection-actions';
 import {
   errorMessage,
-  type Collection,
   type ColorLabelFilter,
   type FlagFilter,
+  type ImportBatch,
   type SmartCollectionRules,
 } from '../model';
-import { Button, Dialog, Field, Segmented, Select, TextInput } from '../ui';
+import { Button, Checkbox, Dialog, Field, Segmented, Select, TextInput } from '../ui';
 import './CollectionDialogs.css';
 
 export function CollectionEditorDialog(props: {
-  libraryId: string;
-  initialKind?: 'manual' | 'smart';
-  existing?: Collection;
-  seedAssetIds?: string[];
+  request: Editor;
+  batches?: ImportBatch[];
   cameras?: string[];
   keywords?: string[];
-  onClose: () => void;
-  onSaved: (collection: Collection) => void;
 }) {
-  const [kind, setKind] = createSignal<'manual' | 'smart'>(
-    props.existing?.kind ?? props.initialKind ?? 'manual',
+  const { existing, batch } = props.request;
+  const rules = existing?.rule_error ? undefined : existing?.rules;
+  const [kind, setKind] = createSignal(existing?.kind ?? props.request.kind);
+  const [includeSelection, setIncludeSelection] = createSignal(props.request.kind === 'manual');
+  const [name, setName] = createSignal(
+    existing?.name ?? (batch ? `导入 · ${batchLabel(batch)}` : ''),
   );
-  const [name, setName] = createSignal(props.existing?.name ?? '');
-  const [rating, setRating] = createSignal(String(props.existing?.rules?.rating ?? 0));
-  const [flag, setFlag] = createSignal<FlagFilter>(props.existing?.rules?.flag ?? 'any');
-  const [colorLabel, setColorLabel] = createSignal<ColorLabelFilter>(
-    props.existing?.rules?.color_label ?? 'any',
-  );
+  const [batchId, setBatchId] = createSignal(batch?.id ?? rules?.import_batch_id ?? '');
+  const [rating, setRating] = createSignal(String(rules?.rating ?? 0));
+  const [flag, setFlag] = createSignal<FlagFilter>(rules?.flag ?? 'any');
+  const [colorLabel, setColorLabel] = createSignal<ColorLabelFilter>(rules?.color_label ?? 'any');
   const [format, setFormat] = createSignal<NonNullable<SmartCollectionRules['format']>>(
-    props.existing?.rules?.format ?? 'all',
+    rules?.format ?? 'all',
   );
-  const [camera, setCamera] = createSignal(props.existing?.rules?.camera ?? '');
-  const [keyword, setKeyword] = createSignal(props.existing?.rules?.keyword ?? '');
-  const [query, setQuery] = createSignal(props.existing?.rules?.query ?? '');
+  const [camera, setCamera] = createSignal(rules?.camera ?? '');
+  const [keyword, setKeyword] = createSignal(rules?.keyword ?? '');
+  const [query, setQuery] = createSignal(rules?.query ?? '');
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
 
   function buildRules(): SmartCollectionRules {
     return {
+      ...rules,
+      import_batch_id: batchId() || undefined,
       rating: Number(rating()) > 0 ? Number(rating()) : undefined,
       flag: flag() === 'any' ? undefined : flag(),
       color_label: colorLabel() === 'any' ? undefined : colorLabel(),
@@ -52,6 +54,7 @@ export function CollectionEditorDialog(props: {
 
   async function submit(event?: Event) {
     event?.preventDefault();
+    if (busy() || needsRuleRepair(existing, buildRules())) return;
     const cleanName = name().trim();
     if (!cleanName) {
       setError('请输入精选集名称。');
@@ -60,22 +63,12 @@ export function CollectionEditorDialog(props: {
     setBusy(true);
     setError('');
     try {
-      const saved = props.existing
-        ? await execute<Collection>('collection.update', {
-            id: props.existing.id,
-            name: cleanName,
-            ...(props.existing.kind === 'smart' ? { rules: buildRules() } : {}),
-          })
-        : await execute<Collection>('collection.create', {
-            library_id: props.libraryId,
-            name: cleanName,
-            kind: kind(),
-            ...(kind() === 'smart' ? { rules: buildRules() } : {}),
-            ...(kind() === 'manual' && props.seedAssetIds?.length
-              ? { asset_ids: props.seedAssetIds }
-              : {}),
-          });
-      props.onSaved(saved);
+      await props.request.save({
+        name: cleanName,
+        kind: kind(),
+        rules: kind() === 'smart' ? buildRules() : undefined,
+        includeSelection: includeSelection(),
+      });
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -86,29 +79,37 @@ export function CollectionEditorDialog(props: {
   return (
     <Dialog
       title={
-        props.existing
-          ? `编辑${props.existing.kind === 'smart' ? '智能精选集' : '精选集'}`
+        existing
+          ? `编辑${existing.kind === 'smart' ? '智能精选集' : '精选集'}`
           : kind() === 'smart'
             ? '新建智能精选集'
             : '新建精选集'
       }
-      subtitle="跨目录组织选片与交付；原始文件始终留在原目录不动。"
+      subtitle={
+        batch
+          ? `收录 ${batchLabel(batch)} 这批导入的全部照片。可在左侧精选集里继续选片，原片不会移动。`
+          : '精选集可以跨目录整理照片，原片仍保留在原处。'
+      }
       width={500}
       busy={busy()}
-      onClose={props.onClose}
+      onClose={props.request.close}
       footer={
         <>
-          <Button variant="ghost" disabled={busy()} onClick={props.onClose}>
+          <Button variant="ghost" disabled={busy()} onClick={props.request.close}>
             取消
           </Button>
-          <Button variant="primary" disabled={busy() || !name().trim()} onClick={() => void submit()}>
-            {props.existing ? '保存更改' : '创建精选集'}
+          <Button
+            variant="primary"
+            disabled={busy() || !name().trim() || needsRuleRepair(existing, buildRules())}
+            onClick={() => void submit()}
+          >
+            {existing ? '保存更改' : '创建精选集'}
           </Button>
         </>
       }
     >
       <form class="collection-dialog-form" onSubmit={(e) => void submit(e)}>
-        <Show when={!props.existing}>
+        <Show when={!existing && !batch}>
           <Segmented
             size="sm"
             label="精选集类型"
@@ -131,8 +132,42 @@ export function CollectionEditorDialog(props: {
             />
           )}
         </Field>
-        <Show when={kind() === 'smart'}>
+        <Show when={kind() === 'manual' && props.request.count > 0}>
+          <Checkbox checked={includeSelection()} onChange={setIncludeSelection} disabled={busy()}>
+            加入打开此窗口时选中的 {props.request.count} 张照片
+          </Checkbox>
+        </Show>
+        <Show when={existing?.rule_error}>
+          <p class="form-error" role="alert">
+            原有规则无法读取。请重新指定至少一项筛选条件后保存，或取消以保留原规则。
+          </p>
+        </Show>
+        <Show when={kind() === 'smart' && !batch}>
           <div class="collection-rules-grid" role="group" aria-label="智能聚合规则">
+            <Show when={props.batches?.length || batchId()}>
+              <div class="collection-rule-wide">
+                <Field label="限定导入批次">
+                  {(id) => (
+                    <Select
+                      id={id}
+                      size="sm"
+                      value={batchId()}
+                      onChange={setBatchId}
+                      options={[
+                        { value: '', label: '所有导入' },
+                        ...(props.batches ?? []).map((item) => ({
+                          value: item.id,
+                          label: batchLabel(item),
+                        })),
+                        ...(batchId() && !props.batches?.some((item) => item.id === batchId())
+                          ? [{ value: batchId(), label: '已保存的历史批次' }]
+                          : []),
+                      ]}
+                    />
+                  )}
+                </Field>
+              </div>
+            </Show>
             <Field label="最低星级">
               {(id) => (
                 <Select
@@ -158,13 +193,7 @@ export function CollectionEditorDialog(props: {
                   size="sm"
                   value={flag()}
                   onChange={(v) => setFlag(v as FlagFilter)}
-                  options={[
-                    { value: 'any', label: '不限旗标' },
-                    { value: 'pick', label: '留用 (Pick)' },
-                    { value: 'not_reject', label: '排除淘汰' },
-                    { value: 'none', label: '未标记' },
-                    { value: 'reject', label: '淘汰' },
-                  ]}
+                  options={FLAG_OPTIONS}
                 />
               )}
             </Field>
@@ -192,9 +221,7 @@ export function CollectionEditorDialog(props: {
                   id={id}
                   size="sm"
                   value={format()}
-                  onChange={(v) =>
-                    setFormat(v as NonNullable<SmartCollectionRules['format']>)
-                  }
+                  onChange={(v) => setFormat(v as NonNullable<SmartCollectionRules['format']>)}
                   options={[
                     { value: 'all', label: '全部格式' },
                     { value: 'photo', label: '仅照片' },

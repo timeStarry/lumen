@@ -15,12 +15,19 @@ test('grid culls inside the library window over the filtered queue', async ({ pa
   await selectChoice(page.getByRole('combobox', { name: '旗标筛选' }), 'none');
   await expect(page.locator('.thumbnail')).toHaveCount(3);
   await page.locator('.thumbnail').first().click();
-  const listsBefore = calls.filter((call) => call.command === 'asset.list').length;
+  const before = calls.length;
   await page.keyboard.press('Shift+C');
   await expect(hud(page)).toContainText('1 / 3');
-  // The queue is frozen from the same filter the grid shows.
-  const snapshot = calls.filter((call) => call.command === 'asset.list').slice(listsBefore);
-  expect(snapshot.at(-1)?.params).toMatchObject({ flag: 'none', library_id: library.id });
+  // Freeze the grid filter once, then check exactly those photos regardless of later marks.
+  await expect
+    .poll(() => calls.slice(before).find((call) => call.command === 'asset.ids')?.params)
+    .toMatchObject({ flag: 'none', library_id: library.id });
+  await expect
+    .poll(() => calls.slice(before).find((call) => call.command === 'asset.cull_marks')?.params.ids)
+    .toEqual(['photo-1', 'photo-2', 'photo-3']);
+  expect(
+    calls.slice(before).some((call) => call.command === 'asset.cull_marks' && call.params.include_items),
+  ).toBe(false);
   expect(calls.some((call) => call.command === '$native/open_viewer')).toBe(false);
 });
 
@@ -48,7 +55,7 @@ test('marks advance after confirmation, keep a frozen queue and undo across phot
   await expect(hud(page)).toContainText('2 / 3');
   await page.keyboard.press('Control+z');
   await expect(hud(page)).toContainText('3 / 3');
-  await expect(hud(page)).toContainText('未标记');
+  await expect(hud(page)).toContainText('未打旗');
   expect(assets.get('photo-3')!.flag).toBe('none');
   await page.keyboard.press('Control+z');
   await expect(hud(page)).toContainText('2 / 3');
@@ -125,11 +132,14 @@ test('bracket keys step ratings with 0–5 saturation, CJK IME codes, and multi-
   // Back in Cull Mode on photo-1 (1 star): `]` + CJK `】` (BracketRight) -> 3 stars, then advances to 2 / 3.
   await page.keyboard.press('Shift+C');
   await expect(hud(page)).toContainText('1 / 3');
-  await page.keyboard.press(']');
+  // Dispatch one burst in the page. A round trip to a busy test runner can
+  // exceed the 450 ms dwell and legitimately address the next photo instead.
   await page.evaluate(() => {
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', { key: '】', code: 'BracketRight', bubbles: true }),
-    );
+    for (const key of [']', '】']) {
+      for (const type of ['keydown', 'keyup']) {
+        window.dispatchEvent(new KeyboardEvent(type, { key, code: 'BracketRight', bubbles: true }));
+      }
+    }
   });
   await expect.poll(() => assets.get('photo-1')!.rating).toBe(3);
   await expect(hud(page)).toContainText('2 / 3');
@@ -164,13 +174,14 @@ test('auto-advance off keeps the photo and a failed mark rolls back', async ({ p
     'aria-pressed',
     'false',
   );
+  await expect(hud(page)).toContainText('1 / 3');
   await page.keyboard.press('4');
   await expect(hud(page)).toContainText('1 / 3');
   await expect(hud(page).getByLabel('4 星')).toBeVisible();
-  expect(assets.get('photo-1')!.rating).toBe(4);
+  await expect.poll(() => assets.get('photo-1')!.rating).toBe(4);
   await page.keyboard.press('p');
   await expect(page.getByText(/标记未保存/)).toBeVisible();
-  await expect(hud(page)).toContainText('未标记');
+  await expect(hud(page)).toContainText('未打旗');
   await expect(hud(page)).toContainText('1 / 3');
 });
 
@@ -221,6 +232,10 @@ test('culling shows progress and marks beside the photo, then finishes with expo
   const review = page.getByRole('region', { name: '完成选片' });
   await expect(review).toContainText('留用 1 张');
   await expect(review).toContainText('淘汰 1 张');
+  expect(
+    calls.find((call) => call.command === 'asset.cull_marks' && call.params.include_items === true)
+      ?.params.ids,
+  ).toEqual(['photo-1', 'photo-2', 'photo-3']);
   await expect(review.getByRole('button', { name: '继续选片' })).toBeFocused();
   // Moving originals needs a second, explicit press.
   await review.getByRole('button', { name: '移到废纸篓…' }).click();
@@ -231,6 +246,8 @@ test('culling shows progress and marks beside the photo, then finishes with expo
     .poll(() => calls.find((call) => call.command === 'asset.trash')?.params)
     .toEqual({
       ids: ['photo-2'],
+      expected_flag: 'reject',
+      expected_members: { 'photo-2': ['photo-2'] },
     });
   await expect(page.locator('.filmstrip-item')).toHaveCount(2);
   await expect(panel).toContainText('0 淘汰');
@@ -252,9 +269,10 @@ test('⌘⌫ moves the photo on screen to the Trash and the viewer moves on', as
   await expect(hud(page)).toContainText('1 / 2');
   expect(calls.find((call) => call.command === 'asset.trash')?.params).toEqual({
     ids: ['photo-1'],
+    expected_members: { 'photo-1': ['photo-1'] },
   });
   await expect(
-    page.getByRole('status').filter({ hasText: '已把 1 张照片移到废纸篓' }),
+    page.getByRole('status').filter({ hasText: '已把 1 个文件移到废纸篓' }),
   ).toBeVisible();
 });
 
@@ -318,6 +336,7 @@ test('the viewer’s more menu reaches export, the path and the Trash', async ({
     .poll(() => calls.find((call) => call.command === 'asset.trash')?.params)
     .toEqual({
       ids: ['photo-1'],
+      expected_members: { 'photo-1': ['photo-1'] },
     });
   await expect(viewer.locator('.viewer-filename strong')).toHaveText('Frame-2.png');
 });

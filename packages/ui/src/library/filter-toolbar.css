@@ -1,0 +1,110 @@
+.library-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 240px) auto minmax(0, 1fr) max-content;
+  padding-block: var(--nl-s-2);
+  overflow: hidden;
+}
+.library-query,
+.library-view-tools {
+  display: flex;
+  gap: var(--nl-s-2);
+  align-items: center;
+  min-width: 0;
+}
+.library-view-tools {
+  grid-row: 1;
+  grid-column: 4;
+}
+.library-search {
+  flex: 1;
+}
+.library-search input:placeholder-shown {
+  text-overflow: ellipsis;
+}
+.filter-toggle[aria-expanded='true'] .filter-chevron {
+  transform: rotate(180deg);
+}
+.library-filter-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 var(--nl-s-1);
+  border-radius: var(--nl-r-pill);
+  background: var(--nl-primary);
+  color: var(--nl-inverse);
+  font-size: var(--nl-t-11);
+}
+/* Keep remove buttons reachable, including with the filter panel closed.
+ * Short lists share the toolbar when there is room. Longer ones use its width. */
+.library-chips {
+  display: flex;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--nl-s-1);
+  min-width: 0;
+}
+.library-chips:empty {
+  display: none;
+}
+@container library-main (min-width: 1120px) {
+  .library-chips:has(.nl-chip:only-child) {
+    grid-row: 1;
+    grid-column: 3;
+  }
+  .library-chips .nl-chip {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+}
+@container library-main (min-width: 1260px) {
+  .library-chips:has(.nl-chip:nth-child(2):last-child) {
+    grid-row: 1;
+    grid-column: 3;
+    flex-wrap: nowrap;
+  }
+}
+.library-count {
+  flex: none;
+  color: var(--nl-text-3);
+  font-size: var(--nl-t-12);
+  white-space: nowrap;
+}
+.library-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nl-s-2);
+  padding: var(--nl-s-3) var(--nl-s-5);
+  border-top: 1px solid var(--nl-line);
+}
+.library-filters .nl-select {
+  max-width: min(220px, 100%);
+}
+.library-dates {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nl-s-1);
+  max-width: 100%;
+  color: var(--nl-text-3);
+}
+.library-dates .nl-input {
+  width: 140px;
+}
+.library-toolbar .collection-status {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.library-toolbar .nl-select {
+  flex: none;
+  min-width: 112px;
+}
+.library-toolbar .nl-slider {
+  flex: none;
+}

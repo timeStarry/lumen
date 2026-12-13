@@ -2,6 +2,8 @@ import { expect, test } from '@playwright/test';
 
 async function loadTwoSamplePhotos(page: import('@playwright/test').Page) {
   await page.goto('/');
+  // The management module is loaded on demand after the window shell.
+  await page.locator('.app-loading').waitFor({ state: 'hidden', timeout: 25_000 });
   await expect(page.getByRole('heading', { name: '图片库尚无照片' })).toBeVisible();
   const [buf1, buf2] = await page.evaluate(() => {
     const make = (c1: string, c2: string) => {
@@ -269,7 +271,7 @@ test('Milestone 2: Intelligent auto-edit bar, style switching, 60fps strength bl
   expect(errors).toEqual([]);
 });
 
-test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe, and optional ONNX pack lifecycle', async ({
+test('browser demo identifies desktop-only CLI actions and simulates optional ONNX pack lifecycle', async ({
   page,
 }) => {
   const errors: string[] = [];
@@ -288,15 +290,12 @@ test('Milestone 3: Settings AI & Bundled CLI section supports PATH toggle, probe
 
   const section = page.getByTestId('settings-ai-section');
   await expect(section).toBeVisible();
-  await expect(section).toContainText('端内附带 CLI（lumen-cli）与 AI Agent 集成');
+  await expect(section).toContainText('命令行工具与 AI 助手');
   await expect(section).toContainText('lumen-cli skill');
-
-  // Toggle PATH registration and run CLI self-probe
-  await expect(section).toContainText('未加入 PATH');
-  await section.getByRole('button', { name: '加入系统 PATH' }).click();
-  await expect(section).toContainText('已加入 PATH');
-  await section.getByRole('button', { name: '通道自检' }).click();
-  await expect(section).toContainText('CLI 通道正常');
+  await expect(section).toContainText('浏览器中的模型操作仅供演示');
+  await expect(section.getByRole('button', { name: '通道自检' })).toBeDisabled();
+  await expect(section.getByRole('button', { name: '导出 SKILL.md…' })).toBeDisabled();
+  await expect(section).not.toContainText('CLI 通道正常');
 
   // Install, verify, and remove NAFNet optional AI pack
   await expect(section).toContainText('超分辨率 2× 模型（Real-ESRGAN x2）');

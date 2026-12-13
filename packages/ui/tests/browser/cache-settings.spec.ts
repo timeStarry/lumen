@@ -355,7 +355,9 @@ test('cache errors retry, invalid capacity is blocked, and service rejection pre
   expect(fixture.requests.filter((r) => r.command === 'cache.policy.set')).toHaveLength(0);
   await limit.fill('12');
   await page.getByRole('button', { name: '保存缓存策略' }).click();
+  await expect(page.locator('.cache-policy-actions').getByText('还原')).toHaveCount(0);
   await expect(limit).toHaveValue('12');
+  expect(fixture.state.policy.budget_bytes).toBe(12 * GiB);
   fixture.control.policyError = 'E_CACHE_IN_USE: protected contents exceed requested budget';
   await limit.fill('3');
   await page.getByRole('button', { name: '保存缓存策略' }).click();
@@ -373,7 +375,9 @@ test('offline cache permits local limit increases and never switches path', asyn
   await expect(page.locator('#cache-budget-help')).toContainText('降低需连接后核对');
   await page.getByLabel('缓存总上限，GiB').fill('12');
   await page.getByRole('button', { name: '保存缓存策略' }).click();
+  await expect(page.locator('.cache-policy-actions').getByText('还原')).toHaveCount(0);
   await expect(page.getByLabel('缓存总上限，GiB')).toHaveValue('12');
+  expect(fixture.state.policy.budget_bytes).toBe(12 * GiB);
   expect(fixture.state.location.path).toBe('C:\\Nebulume\\Cache');
   await expect(page.getByRole('button', { name: '清理缓存…', exact: true })).toBeDisabled();
 });
@@ -506,10 +510,16 @@ test('selectable remote preview cache modes save stream_preview and memory_only 
   await selectChoice(select, 'stream_preview');
   await expect(page.locator('.cache-policy-hint')).toContainText('仅在磁盘缓存轻量预览图');
   await page.getByRole('button', { name: '保存缓存策略' }).click();
+  // A click dispatches the save. The draft ends only after the policy is read back.
+  const dirty = page.locator('.cache-policy-actions').getByText('还原');
+  await expect(dirty).toHaveCount(0);
+  await expect(select).toHaveAttribute('data-value', 'stream_preview');
   expect(fixture.state.policy.preview_policy).toBe('stream_preview');
 
   await selectChoice(select, 'memory_only');
   await expect(page.locator('.cache-policy-hint')).toContainText('预览与解码全程仅驻留内存');
   await page.getByRole('button', { name: '保存缓存策略' }).click();
+  await expect(dirty).toHaveCount(0);
+  await expect(select).toHaveAttribute('data-value', 'memory_only');
   expect(fixture.state.policy.preview_policy).toBe('memory_only');
 });

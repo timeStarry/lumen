@@ -1,5 +1,6 @@
 import { For, Show } from 'solid-js';
 import Icon, { type IconName } from '../Icon';
+import { ariaShortcut } from '../keymap';
 import './Segmented.css';
 
 export interface SegmentedOption<T extends string> {
@@ -29,8 +30,11 @@ export default function Segmented<T extends string>(props: {
 }) {
   const role = () => props.role ?? 'tablist';
   const itemRole = () => (role() === 'tablist' ? 'tab' : 'radio');
+  const enabled = () => props.options.filter((option) => !option.disabled && !option.action);
+  const tabStop = () => enabled().find((option) => option.value === props.value) ?? enabled()[0];
   function key(event: KeyboardEvent) {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const group = event.currentTarget as HTMLElement;
     const enabled = props.options.filter((option) => !option.disabled && !option.action);
     const at = enabled.findIndex((option) => option.value === props.value);
     const next =
@@ -41,10 +45,10 @@ export default function Segmented<T extends string>(props: {
           : enabled[(at + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length];
     if (!next) return;
     event.preventDefault();
+    event.stopPropagation();
     props.onChange(next.value);
     queueMicrotask(() =>
-      (event.currentTarget as HTMLElement | null)
-        ?.querySelector<HTMLElement>(`[data-value="${CSS.escape(next.value)}"]`)
+      group.querySelector<HTMLElement>(`[data-value="${CSS.escape(next.value)}"]`)
         ?.focus(),
     );
   }
@@ -66,13 +70,14 @@ export default function Segmented<T extends string>(props: {
               aria-selected={itemRole() === 'tab' ? selected() : undefined}
               aria-checked={itemRole() === 'radio' ? selected() : undefined}
               aria-label={props.compact ? option.label : undefined}
-              aria-keyshortcuts={option.shortcut}
+              aria-keyshortcuts={ariaShortcut(option.shortcut)}
               tabIndex={
-                selected() || (props.value === undefined && option === props.options[0]) ? 0 : -1
+                option.action || option === tabStop() ? 0 : -1
               }
               disabled={option.disabled}
-              title={option.title}
-              data-tooltip={props.compact ? option.label : undefined}
+              title={option.title ?? (option.shortcut || props.compact ? undefined : option.label)}
+              data-tooltip={option.title ? undefined : option.shortcut || props.compact ? option.label : undefined}
+              data-kbd={option.shortcut}
               onClick={() => props.onChange(option.value)}
             >
               <Show when={option.icon}>{(name) => <Icon name={name()} />}</Show>

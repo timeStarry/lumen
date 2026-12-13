@@ -142,12 +142,20 @@ fn pairing_uses_unfiltered_exact_directory_stem_and_library_before_pagination() 
         .iter()
         .filter(|item| item["filename"] == "D.NEF" || item["filename"] == "E.NEF")
         .all(|item| item.get("variants").is_none()));
+    // Create a genuinely asymmetric pair. Once grouping is enabled, rating
+    // either member also marks its partner, including in a remote library.
+    core.update_library(&libraries[0], None, Some(false), None)
+        .unwrap();
     core.dispatch(
         "asset.rate",
         json!({"id":ids[&(0,"A.NEF".into())],"rating":5}),
     )
     .unwrap();
+    assert_eq!(core.asset(&ids[&(0, "A.JPG".into())]).unwrap().rating, 0);
+    core.update_library(&libraries[0], None, Some(true), None)
+        .unwrap();
     let rated = list(&core, &libraries[0], json!({"rating":4}));
+    assert_eq!(rated["file_total"], 1);
     assert_eq!(rated["total"], 1);
     assert_eq!(rated["items"][0]["filename"], "A.NEF");
     assert_eq!(rated["items"][0]["variants"].as_array().unwrap().len(), 2);
@@ -160,6 +168,9 @@ fn pairing_uses_unfiltered_exact_directory_stem_and_library_before_pagination() 
     assert_eq!(both["file_total"], 2);
     assert_eq!(both["total"], 1);
     assert_eq!(both["items"][0]["filename"], "A.JPG");
+    assert_eq!(core.asset(&ids[&(0, "A.NEF".into())]).unwrap().rating, 4);
+    assert_eq!(core.asset(&ids[&(0, "A.JPG".into())]).unwrap().rating, 4);
+    assert_eq!(list(&core, &libraries[0], json!({"rating":5}))["total"], 0);
     assert_eq!(list(&core, &libraries[1], json!({}))["total"], 1);
     assert_eq!(core.dispatch("asset.list", json!({})).unwrap()["total"], 14);
     core.update_library(&libraries[0], None, Some(false), None)

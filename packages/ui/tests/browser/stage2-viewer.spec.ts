@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { Asset, Crop, Library } from '../../src/model';
-import { servePreviewImages } from './fixtures';
+import { browserCullMarks } from '../../src/library/cull-snapshot';
+import { applyBrowserMarks } from '../../src/library/marks';
+import { parseNebUrl, servePreviewImages } from './fixtures';
 
 const library: Library = {
   id: 'library-stage2',
@@ -70,24 +72,17 @@ async function setupStage2Fixture(page: Page, mode: 'view' | 'cull' = 'cull') {
         result = { ids, total: ids.length };
         break;
       }
+      case 'asset.cull_marks':
+        result = browserCullMarks(assets, call.params);
+        break;
       case 'asset.get':
         result = { ...target };
         break;
-      case 'asset.rate':
-        target!.rating = Number(call.params.rating);
-        result = { ...target };
-        break;
-      case 'asset.flag':
-        target!.flag = call.params.flag as Asset['flag'];
-        result = { ...target };
-        break;
       case 'asset.mark_batch':
-        for (const id of call.params.ids as string[]) {
-          const item = assets.get(id)!;
-          if (call.params.rating !== undefined) item.rating = Number(call.params.rating);
-          if (call.params.flag !== undefined) item.flag = call.params.flag as Asset['flag'];
-        }
-        result = { updated: (call.params.ids as string[]).length };
+        result = applyBrowserMarks(
+          (call.params.ids as string[]).map((id) => assets.get(id)!),
+          call.params,
+        );
         break;
       case 'asset.crop': {
         const crop: Crop = {
@@ -128,6 +123,10 @@ async function setupStage2Fixture(page: Page, mode: 'view' | 'cull' = 'cull') {
           regions: [],
         };
         break;
+      case 'asset.offline.set':
+        target!.cache_pinned = Boolean(call.params.pinned);
+        result = { pinned: target!.cache_pinned };
+        break;
       case 'asset.histogram':
         result = {
           red: Array(256).fill(2),
@@ -135,7 +134,7 @@ async function setupStage2Fixture(page: Page, mode: 'view' | 'cull' = 'cull') {
           blue: Array(256).fill(2),
           luminance: Array(256).fill(2),
           pixels: 512,
-          source: 'embedded_jpeg',
+          source: call.params.prefer_raw ? 'raw_demosaic' : 'embedded_jpeg',
         };
         break;
       case 'asset.preview': {
@@ -154,7 +153,11 @@ async function setupStage2Fixture(page: Page, mode: 'view' | 'cull' = 'cull') {
           height,
           tier,
           source:
-            target?.kind === 'raw' ? (preferRaw ? 'raw_sensor' : 'embedded_jpeg') : 'raster',
+            target?.kind === 'raw'
+              ? preferRaw || target.has_edits
+                ? 'raw_demosaic'
+                : 'embedded_jpeg'
+              : 'raster',
           coordinate_mapping: {
             source_space: 'oriented_full_image',
             full_width: 6000,
@@ -264,6 +267,146 @@ test('1:1 zoom (Z) upgrades to native full tier and R toggles RAW sensor decode'
   ).toBe(true);
 });
 
+test('inspector histogram follows the displayed sensor mode in both directions', async ({
+  page,
+}) => {
+  const { calls, assets } = await setupStage2Fixture(page, 'view');
+  Object.assign(assets.get('shot-1')!, { extension: 'nef', filename: 'snow.nef' });
+  const histogramModes = () =>
+    calls
+      .filter((c) => c.command === 'asset.histogram' && c.params.id === 'shot-1')
+      .map((c) => Boolean(c.params.prefer_raw));
+  await page.goto('/?viewer=1');
+  await expect(page.locator('img.main-photo')).toBeVisible();
+  await page.keyboard.press('i');
+  await expect.poll(() => histogramModes().at(-1)).toBe(false);
+  await page.keyboard.press('Shift+R');
+  await expect.poll(() => histogramModes().at(-1)).toBe(true);
+  await page.keyboard.press('Shift+R');
+  await expect.poll(() => histogramModes().at(-1)).toBe(false);
+});
+
+test('the mode button reports the actual decoded source for edited RAWs', async ({ page }) => {
+  const { assets } = await setupStage2Fixture(page, 'view');
+  Object.assign(assets.get('shot-1')!, { extension: 'nef', filename: 'snow.nef', has_edits: true });
+  await page.goto('/?viewer=1');
+  const mode = page.getByTestId('zoom-raw-toggle');
+  await expect(mode).toHaveAttribute('aria-label', /RAW 显影，自动选择/);
+  await expect(mode).toHaveAttribute('aria-pressed', 'false');
+  await mode.click();
+  await expect(mode).toHaveAttribute('aria-label', /RAW 显影，已优先使用 RAW/);
+  await mode.click();
+  await expect(mode).toHaveAttribute('aria-label', /RAW 显影，自动选择/);
+});
+
+test('pinning and unpinning in the inspector updates RAW controls in place', async ({ page }) => {
+  const { assets, calls } = await setupStage2Fixture(page, 'view');
+  Object.assign(assets.get('shot-1')!, {
+    extension: 'nef',
+    filename: 'snow.nef',
+    source_key: 'card/snow.nef',
+    cache_pinned: false,
+  });
+  await page.goto('/?viewer=1');
+  await expect(page.getByTestId('zoom-raw-status')).toHaveAttribute('aria-label', /未开启离线保留/);
+  await page.keyboard.press('i');
+  await page.getByRole('button', { name: '离线保留', exact: true }).click();
+  const mode = page.getByTestId('zoom-raw-toggle');
+  await expect(mode).toBeVisible();
+  await mode.click();
+  await expect(mode).toHaveAttribute('aria-label', /RAW 显影，已优先使用 RAW/);
+  await page.getByRole('button', { name: '解除离线保留' }).click();
+  await expect(mode).toHaveCount(0);
+  await expect(page.getByTestId('zoom-raw-status')).toHaveAttribute('aria-label', /未开启离线保留/);
+  expect(
+    calls.filter((c) => c.command === 'asset.offline.set').map((c) => c.params.pinned),
+  ).toEqual([true, false]);
+});
+
+test('edit navigator uses the developed portrait and updates without another preview', async ({
+  page,
+}) => {
+  const { assets, imageRequests } = await setupStage2Fixture(page, 'view');
+  Object.assign(assets.get('shot-1')!, { extension: 'nef', filename: 'snow.nef' });
+  const png = await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 120;
+    c.height = 180;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = 'rgb(128, 85, 65)';
+    ctx.fillRect(0, 0, 120, 90);
+    ctx.fillStyle = 'rgb(65, 85, 128)';
+    ctx.fillRect(0, 90, 120, 90);
+    return c.toDataURL().split(',')[1];
+  });
+  let sensorRequests = 0;
+  await page.route('http://neb.localhost/**', async (route) => {
+    const req = parseNebUrl(route.request().url());
+    if (req.id !== 'shot-1' || !req.preferRaw) return route.fallback();
+    sensorRequests++;
+    await route.fulfill({
+      contentType: 'image/png',
+      headers: { 'access-control-allow-origin': '*' },
+      body: Buffer.from(png, 'base64'),
+    });
+  });
+  await page.goto('/?viewer=1');
+  await expect(page.locator('img.main-photo')).toBeVisible();
+  await page.keyboard.press('e');
+  const nav = page.locator('.edit-nav-image canvas');
+  await expect(nav).toBeVisible();
+  const pixel = () =>
+    nav.evaluate((el: HTMLCanvasElement) => {
+      const top = getComputedStyle(el).transform === 'none' ? 0.25 : 0.75;
+      return Array.from(
+        el.getContext('2d')!.getImageData(el.width / 2, el.height * top, 1, 1).data,
+      );
+    });
+  const before = await pixel();
+  expect(before[0]).toBeGreaterThan(before[2]);
+  const size = await nav.boundingBox();
+  expect(size!.width / size!.height).toBeCloseTo(2 / 3, 1);
+  const exposure = page.getByTestId('edit-panel').getByLabel('曝光', { exact: true });
+  await exposure.fill('1');
+  await exposure.press('Enter');
+  await expect.poll(async () => (await pixel())[0]).toBeGreaterThan(before[0] + 10);
+  expect(sensorRequests).toBe(1);
+  expect(
+    imageRequests.filter(
+      (req) => req.id === 'shot-1' && req.tier === 't512' && req.crop === 'base',
+    ),
+  ).toHaveLength(0);
+});
+
+test('native pixel zoom stays at 100% across stage resizes and fit remains responsive', async ({
+  page,
+}) => {
+  await setupStage2Fixture(page, 'view');
+  await page.goto('/?viewer=1');
+  await expect(page.locator('img.main-photo')).toBeVisible();
+  const wrap = page.locator('.photo-wrap');
+  const actual = page.getByTestId('zoom-actual-btn');
+  await actual.click();
+  await expect(wrap).toHaveCSS('width', '6000px');
+  await page.setViewportSize({ width: 960, height: 600 });
+  // Wait for layout and its ResizeObserver callback, not just the viewport.
+  await page.evaluate(
+    () =>
+      new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+  );
+  await expect(wrap).toHaveCSS('width', '6000px');
+  await expect(wrap).toHaveCSS('height', '4000px');
+  await expect(actual).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.zoom-percent')).toHaveText('100%');
+  await page.keyboard.press('z');
+  await expect(page.getByTestId('zoom-fit-btn')).toHaveAttribute('aria-pressed', 'true');
+  const small = await wrap.boundingBox();
+  expect(small!.width).toBeLessThanOrEqual(960);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await expect.poll(async () => (await wrap.boundingBox())?.width).toBeGreaterThan(small!.width);
+  await expect(page.getByTestId('zoom-fit-btn')).toHaveAttribute('aria-pressed', 'true');
+});
+
 test('J shortcut toggles highlight/shadow clipping zebra overlay', async ({ page }) => {
   await setupStage2Fixture(page, 'view');
   await page.goto('/?viewer=1');
@@ -334,6 +477,9 @@ test('aspect-ratio crop presets constrain pixel ratio and swap orientation clean
   await expect(page.locator('img.main-photo')).toBeVisible();
 
   await page.keyboard.press('r');
+  // The editing workspace is a dynamic chunk. Wait for its mount separately
+  // from the assertion that R opened the crop tools in that workspace.
+  await page.getByTestId('edit-panel').waitFor({ state: 'visible' });
   const bar = page.getByRole('group', { name: '裁切画幅比例' });
   await expect(bar).toBeVisible();
 

@@ -2,8 +2,9 @@ import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMou
 import { execute } from '../api';
 import Icon from '../Icon';
 import { errorMessage, type Asset } from '../model';
-import { decodedThumbnail, type PhotoViewportState } from '../PhotoView';
-import { previewCrossOrigin, previewUrl } from '../preview-url';
+import type { PhotoViewportState } from '../PhotoView';
+import DevelopNavigator from './DevelopNavigator';
+import type { DevelopedSurface } from './webgl-engine';
 import { Button, Checkbox, IconButton, TextInput } from '../ui';
 import {
   DEFAULT_SYNC_SECTIONS,
@@ -98,6 +99,7 @@ export default function EditLeftRail(props: {
   asset: Asset;
   recipe: EditRecipe;
   viewport: PhotoViewportState | null;
+  surface?: DevelopedSurface;
   history: EditHistoryEntry[];
   historyIndex: number;
   onJumpHistory: (index: number) => void;
@@ -123,12 +125,10 @@ export default function EditLeftRail(props: {
   const [pasteSections, setPasteSections] = createSignal<EditSection[]>([...DEFAULT_SYNC_SECTIONS]);
   const [presetsOpen, setPresetsOpen] = createSignal(false);
   const [snapshotsOpen, setSnapshotsOpen] = createSignal(false);
-  const [thumbSrc, setThumbSrc] = createSignal<string>('');
   const [presets, setPresets] = createSignal<EditPreset[]>([]);
   const [snapshots, setSnapshots] = createSignal<EditSnapshot[]>([]);
   const [newPresetName, setNewPresetName] = createSignal('');
   const [newSnapshotName, setNewSnapshotName] = createSignal('');
-  let navFrame!: HTMLDivElement;
   let historyListEl!: HTMLDivElement;
 
   onMount(() => {
@@ -191,29 +191,6 @@ export default function EditLeftRail(props: {
   }
 
   const assetId = createMemo(() => props.asset.id);
-  const thumbKey = createMemo(() => `${props.asset.id}:${props.asset.source_revision ?? 0}`);
-
-  createEffect(
-    on(thumbKey, () => {
-      const id = props.asset.id;
-      const rev = props.asset.preview_revision;
-      const srcRev = props.asset.source_revision;
-      const cached = decodedThumbnail({ id, preview_revision: rev });
-      if (cached) setThumbSrc(cached);
-      let alive = true;
-      void Promise.resolve(
-        previewUrl({ id, preview_revision: rev, source_revision: srcRev }, 't512', true),
-      ).then(
-        (url) => {
-          if (alive) setThumbSrc(url);
-        },
-        () => undefined,
-      );
-      onCleanup(() => {
-        alive = false;
-      });
-    }),
-  );
 
   createEffect(
     on(assetId, () => {
@@ -242,31 +219,6 @@ export default function EditLeftRail(props: {
     if (Math.abs(vp.actualScale - 2) < 0.08) return '2:1';
     return 'custom';
   });
-
-  function panFromPointer(event: PointerEvent) {
-    if (!navFrame) return;
-    const rect = navFrame.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-    props.onNavigateCenter(nx, ny);
-  }
-
-  function onNavPointerDown(event: PointerEvent) {
-    if (event.button !== 0 || !props.viewport?.pannable) return;
-    event.preventDefault();
-    navFrame.setPointerCapture(event.pointerId);
-    panFromPointer(event);
-    const onMove = (e: PointerEvent) => panFromPointer(e);
-    const onUp = () => {
-      navFrame.removeEventListener('pointermove', onMove);
-      navFrame.removeEventListener('pointerup', onUp);
-      navFrame.removeEventListener('pointercancel', onUp);
-    };
-    navFrame.addEventListener('pointermove', onMove);
-    navFrame.addEventListener('pointerup', onUp);
-    navFrame.addEventListener('pointercancel', onUp);
-  }
 
   async function loadPresets() {
     try {
@@ -412,37 +364,12 @@ export default function EditLeftRail(props: {
             </button>
           </div>
         </div>
-        <div
-          ref={navFrame}
-          class="edit-nav-preview"
-          classList={{ 'is-pannable': Boolean(props.viewport?.pannable) }}
-          onPointerDown={onNavPointerDown}
-          title={props.viewport?.pannable ? '拖动视口框平移主画面' : '放大画面后可在此处快速平移'}
-        >
-          <Show when={thumbSrc()}>
-            {(src) => (
-              <img
-                src={src()}
-                crossOrigin={previewCrossOrigin(src())}
-                alt={props.asset.filename}
-                draggable={false}
-              />
-            )}
-          </Show>
-          <Show when={props.viewport?.pannable && props.viewport?.rect}>
-            {(rect) => (
-              <div
-                class="edit-nav-viewport"
-                style={{
-                  left: `${rect().x * 100}%`,
-                  top: `${rect().y * 100}%`,
-                  width: `${rect().width * 100}%`,
-                  height: `${rect().height * 100}%`,
-                }}
-              />
-            )}
-          </Show>
-        </div>
+        <DevelopNavigator
+          asset={props.asset}
+          viewport={props.viewport}
+          surface={props.surface}
+          onNavigateCenter={props.onNavigateCenter}
+        />
       </section>
 
       <div class="edit-left-scroll">

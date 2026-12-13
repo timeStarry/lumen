@@ -1,311 +1,204 @@
 import { createMemo, createResource, For, Show } from 'solid-js';
 import { execute } from './api';
-import { Badge, Button, EmptyState } from './ui';
-import './library/overview.css';
-import type { AssetListOptions, LibraryStats } from './model';
+import Icon from './Icon';
+import { Button, EmptyState } from './ui';
+import EmptyPhotos from './library/EmptyPhotos';
 import {
-  buildTimelineBuckets,
-  cullFunnelSegments,
-  formatCaptureSpan,
-  formatSharePercent,
-  formatStorageBytes,
-  granularityLabel,
-  pickRatePercent,
-  statsBinItems,
-  type OverviewPick,
-} from './overview-model';
+  errorMessage,
+  type Asset,
+  type AssetListOptions,
+  type ImportBatch,
+  type LibraryStats,
+} from './model';
+import { formatStorageBytes, type OverviewPick } from './overview-model';
+import { batchLabel } from './library/batch-navigation';
+import {
+  contactSheet,
+  overviewAction,
+  overviewBatches,
+  overviewDays,
+  overviewQuery,
+} from './library/overview-actions';
+import OverviewDetails from './library/OverviewDetails';
+import OverviewPhoto from './library/OverviewPhoto';
+import MarkBreakdown from './library/MarkBreakdown';
+import './library/overview.css';
 
 export type { OverviewPick };
 
-/**
- * Card-based insight dashboard for the currently scoped library or folder/filter set.
- * Every bar, funnel stage, KPI action, and equipment row drills straight into matching photos.
- */
 export default function LibraryOverview(props: {
   options: AssetListOptions;
-  refreshToken?: number;
+  items: Asset[];
+  cachedOnly: boolean;
+  batches: ImportBatch[];
+  batch?: ImportBatch;
+  refreshToken: string;
   scanning?: boolean;
   onPick: (pick: OverviewPick) => void;
-  onCull: () => void;
+  onCull: (pick: OverviewPick) => void;
+  onOpen: (item: Asset) => void;
+  onGrid: () => void;
+  onClear?: () => void;
+  onReturn?: () => void;
+  onWork?: () => void;
+  onBatch: (batch: ImportBatch) => void;
+  onCollect: (batch: ImportBatch) => void;
+  onCreateWork: (batch: ImportBatch) => void;
 }) {
-  const [stats] = createResource(
-    () => ({
-      query: JSON.stringify({
-        ...props.options,
-        limit: undefined,
-        offset: undefined,
-        sort_by: undefined,
-        sort_direction: undefined,
-      }),
-      rev: props.refreshToken ?? 0,
-    }),
-    ({ query }) => execute<LibraryStats>('asset.stats', JSON.parse(query)),
-  );
-
-  const Bars = (barProps: {
-    label: string;
-    compact?: boolean;
-    items: { key: string; tick: string; count: number; title: string; pick?: OverviewPick }[];
-  }) => {
-    const max = () => Math.max(1, ...barProps.items.map((item) => item.count));
-    return (
-      <div
-        class={`ov-bars${barProps.compact ? ' ov-bars--compact' : ''}`}
-        role="list"
-        aria-label={barProps.label}
-      >
-        <For each={barProps.items}>
-          {(item) => (
-            <button
-              type="button"
-              class="ov-bar"
-              role="listitem"
-              disabled={!item.count || !item.pick}
-              aria-label={`${item.title}：${item.count} 张`}
-              title={`${item.title}：${item.count.toLocaleString()} 张`}
-              onClick={() => item.count && item.pick && props.onPick(item.pick)}
-            >
-              <span class="ov-bar-track">
-                <span class="ov-bar-fill" style={{ height: `${(item.count / max()) * 100}%` }} />
-              </span>
-              <Show when={item.tick}>
-                <span class="ov-bar-tick">{item.tick}</span>
-              </Show>
-            </button>
-          )}
-        </For>
-      </div>
-    );
+  const query = createMemo(() => overviewQuery(props.options));
+  const revision = createMemo(() => JSON.stringify([query(), props.refreshToken]));
+  const [stats, { refetch }] = createResource(revision, async (key) => {
+    const [scope] = JSON.parse(key);
+    try {
+      const data = await execute<LibraryStats>('asset.stats', JSON.parse(scope));
+      if (!data || !Number.isFinite(data.photos)) throw new Error('暂时无法读取这个范围的统计。');
+      return { data, scope };
+    } catch (error) {
+      throw new Error(errorMessage(error));
+    }
+  });
+  const data = () => {
+    if (stats.error) return;
+    const result = stats();
+    return result?.scope === query() ? result.data : undefined;
   };
-
-  const Ranked = (rankedProps: {
-    rows: { name: string; count: number }[];
-    total: number;
-    filter: 'camera' | 'lens';
-  }) => {
-    const max = () => Math.max(1, ...rankedProps.rows.map((row) => row.count));
-    return (
-      <ul class="ov-ranked">
-        <For each={rankedProps.rows} fallback={<li class="ov-empty">没有记录</li>}>
-          {(row) => (
-            <li>
-              <button
-                type="button"
-                title={`${row.name} · ${row.count.toLocaleString()} 张`}
-                onClick={() =>
-                  props.onPick({ label: row.name, options: { [rankedProps.filter]: row.name } })
-                }
-              >
-                <span class="ov-name">{row.name}</span>
-                <span class="ov-meter" aria-hidden="true">
-                  <span style={{ width: `${(row.count / max()) * 100}%` }} />
-                </span>
-                <span class="ov-share">{formatSharePercent(row.count, rankedProps.total)}</span>
-                <span class="ov-num">{row.count.toLocaleString()}</span>
-              </button>
-            </li>
-          )}
-        </For>
-      </ul>
-    );
-  };
-
+  const recent = createMemo(() => overviewBatches(props.options, props.batches));
+  const sheet = createMemo(() => contactSheet(props.items));
   return (
-    <div class="library-overview" aria-label="图片库概览" aria-busy={stats.loading}>
-      <Show when={stats.error}>
-        <p class="ov-error" role="alert">
-          无法读取统计：{String(stats.error?.message ?? stats.error)}
-        </p>
+    <div class="library-overview" role="region" aria-label="图片库概览" aria-busy={stats.loading}>
+      <Show when={stats.loading && !data()}>
+        <EmptyState icon="chart-bar" loading role="status" title="正在读取统计…" />
       </Show>
-      <Show when={stats()}>
-        {(data) => {
-          const pickRate = createMemo(() => pickRatePercent(data()));
-          const segments = createMemo(() => cullFunnelSegments(data()));
-          const timeline = createMemo(() => buildTimelineBuckets(data().days));
-          const spanText = createMemo(() => formatCaptureSpan(data().days));
-          const focalItems = createMemo(() => statsBinItems(data().focal, 'focal'));
-          const isoItems = createMemo(() => statsBinItems(data().iso, 'iso'));
+      <Show when={stats.error}>
+        <div class="ov-error" role="alert">
+          <p>{errorMessage(stats.error)}</p>
+          <Button onClick={() => void refetch()}>重试读取统计</Button>
+        </div>
+      </Show>
+      <Show when={data()}>
+        {(current) => {
+          const selection = createMemo(() => overviewAction(current()));
+          const dates = createMemo(() => overviewDays(current().days));
           return (
             <Show
-              when={!props.scanning || data().photos > 0}
+              when={current().photos > 0}
               fallback={
-                <EmptyState
-                  icon="chart-bar"
-                  loading
-                  role="status"
-                  title="正在扫描图片库…"
-                  description="正在扫描目录并建立照片索引，完成后将自动生成统计概览。"
+                <EmptyPhotos
+                  overview
+                  batch={!!props.batch}
+                  scanning={props.scanning}
+                  onClear={props.onClear}
+                  onReturn={props.onReturn}
+                  onWork={props.onWork}
+                  onDefault={props.onGrid}
                 />
               }
             >
-              <>
-                <div class="ov-kpi-grid">
-                <div class="ov-kpi-card">
-                  <div class="ov-kpi-main">
-                    <b>{data().photos}</b>
-                    <span>张照片</span>
+              <section class="ov-continue" aria-label="选片建议">
+                <div class="ov-lead">
+                  <div class="ov-scope">
+                    <span>{current().photos.toLocaleString()} 张照片</span>
+                    <span>{current().files.toLocaleString()} 个文件</span>
+                    <span>{formatStorageBytes(current().bytes)}</span>
                   </div>
-                  <p class="ov-kpi-sub">{data().files.toLocaleString()} 个原始文件</p>
-                </div>
-
-                <button
-                  type="button"
-                  class="ov-kpi-card ov-kpi-action"
-                  disabled={!data().picks}
-                  onClick={() =>
-                    data().picks && props.onPick({ label: '留用', options: { flag: 'pick' } })
-                  }
-                >
-                  <div class="ov-kpi-main">
-                    <b>{pickRate()}%</b>
-                    <span>留用率</span>
-                  </div>
-                  <p class="ov-kpi-sub">已留用 {data().picks.toLocaleString()} 张</p>
-                </button>
-
-                <button
-                  type="button"
-                  class="ov-kpi-card ov-kpi-action"
-                  disabled={!data().unprocessed}
-                  onClick={() =>
-                    data().unprocessed &&
-                    props.onPick({ label: '未处理', options: { flag: 'none', rating_max: 0 } })
-                  }
-                >
-                  <div class="ov-kpi-main">
-                    <b>{data().unprocessed}</b>
-                    <span>张待选片</span>
-                  </div>
-                  <p class="ov-kpi-sub">
-                    {data().rated > 0 ? `已评星 ${data().rated.toLocaleString()} 张` : '尚未开始筛选'}
-                  </p>
-                </button>
-
-                <div class="ov-kpi-card">
-                  <div class="ov-kpi-main">
-                    <b>{formatStorageBytes(data().bytes)}</b>
-                    <span>原片体积</span>
-                  </div>
-                  <p class="ov-kpi-sub">
-                    {data().undated ? `${data().undated.toLocaleString()} 张缺拍摄时间` : '拍摄时间完整'}
-                  </p>
-                </div>
-              </div>
-
-              <section class="ov-card">
-                <div class="ov-card-head">
-                  <div class="ov-card-titles">
-                    <h2>选片漏斗</h2>
-                    <span class="ov-subtitle">点按任一阶段直接过滤对应照片</span>
-                  </div>
-                  <Button size="sm" variant="primary" icon="flag" onClick={() => props.onCull()}>
-                    继续选片
-                  </Button>
-                </div>
-                <div class="ov-funnel">
-                  <For each={segments()}>
-                    {(seg) => (
-                      <Show when={seg.count > 0}>
-                        <button
-                          type="button"
-                          class={`f-${seg.tone}`}
-                          style={{ width: `${seg.widthPercent}%` }}
-                          aria-label={`${seg.label} ${seg.count} 张`}
-                          title={`${seg.label}：${seg.count.toLocaleString()} 张（${seg.shareLabel}）`}
-                          onClick={() => props.onPick(seg.pick)}
-                        />
-                      </Show>
+                  <Show when={selection().action}>
+                    {(action) => (
+                      <>
+                        <h2>
+                          {action().group.count.toLocaleString()} 张{action().title}
+                        </h2>
+                        <p>{action().note}</p>
+                        <div class="ov-controls">
+                          <Button
+                            variant="primary"
+                            icon="flag"
+                            onClick={() => props.onCull(action().group.pick)}
+                          >
+                            {action().button}
+                          </Button>
+                          <Button variant="ghost" onClick={props.onGrid}>
+                            查看照片
+                          </Button>
+                        </div>
+                      </>
                     )}
-                  </For>
-                </div>
-                <div class="ov-pills">
-                  <For each={segments()}>
-                    {(seg) => (
-                      <button
-                        type="button"
-                        class="ov-pill"
-                        disabled={!seg.count}
-                        aria-label={`按${seg.label}筛选（${seg.shareLabel}）`}
-                        onClick={() => seg.count && props.onPick(seg.pick)}
-                      >
-                        <i class={`f-${seg.tone}`} aria-hidden="true" />
-                        <span>{seg.label}</span>
-                        <b>{seg.count.toLocaleString()}</b>
-                        <em>{seg.shareLabel}</em>
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </section>
-
-              <section class="ov-card">
-                <div class="ov-card-head">
-                  <div class="ov-card-titles">
-                    <h2>拍摄时间分布</h2>
-                    <Show when={timeline().buckets.length}>
-                      <Badge tone="info">{granularityLabel(timeline().granularity)}</Badge>
-                      <span class="ov-subtitle">{spanText()}</span>
-                    </Show>
-                  </div>
-                  <Show when={data().undated}>
-                    <span class="ov-meta-note">另有 {data().undated.toLocaleString()} 张缺拍摄时间</span>
                   </Show>
                 </div>
-                <Show
-                  when={timeline().buckets.length}
-                  fallback={<p class="ov-empty">没有拍摄时间记录</p>}
-                >
-                  <Bars
-                    label="拍摄时间分布"
-                    items={timeline().buckets.map((bucket) => ({
-                      key: bucket.key,
-                      tick: bucket.tick,
-                      count: bucket.count,
-                      title: bucket.title,
-                      pick: {
-                        label: bucket.title,
-                        options: { captured_from: bucket.from, captured_to: bucket.to },
-                      },
-                    }))}
-                  />
+                <Show when={sheet().length}>
+                  <div class="ov-strip" role="group" aria-label="当前范围的照片">
+                    <For each={sheet()}>
+                      {(asset) => (
+                        <OverviewPhoto
+                          asset={asset}
+                          cachedOnly={props.cachedOnly}
+                          onOpen={props.onOpen}
+                        />
+                      )}
+                    </For>
+                  </div>
                 </Show>
               </section>
-
-              <div class="ov-two-grid">
-                <section class="ov-card">
-                  <div class="ov-card-head">
-                    <h2>常用机身</h2>
-                  </div>
-                  <Ranked rows={data().cameras} total={data().photos} filter="camera" />
+              <div class="ov-work">
+                <section class="ov-section" aria-label="按标记查看">
+                  <h2>选片标记</h2>
+                  <MarkBreakdown groups={selection().groups} onPick={props.onPick} />
                 </section>
-
-                <section class="ov-card">
-                  <div class="ov-card-head">
-                    <h2>常用镜头</h2>
-                  </div>
-                  <Ranked rows={data().lenses} total={data().photos} filter="lens" />
-                </section>
-
-                <section class="ov-card">
-                  <div class="ov-card-head">
-                    <h2>焦段分布</h2>
-                    <span class="ov-subtitle">等效 / 物理焦距 mm</span>
-                  </div>
-                  <Show when={data().focal.length} fallback={<p class="ov-empty">没有焦段记录</p>}>
-                    <Bars label="焦段分布" compact items={focalItems()} />
+                <section class="ov-section ov-browse">
+                  <Show when={props.batch}>
+                    {(item) => (
+                      <div class="ov-batch">
+                        <div>
+                          <h2>本次导入</h2>
+                          <span>{batchLabel(item())}</span>
+                        </div>
+                        <Button
+                          size="sm"
+                          icon="list-check"
+                          onClick={() => props.onCreateWork(item())}
+                        >
+                          用整批新建工作
+                        </Button>
+                        <Button size="sm" icon="bookmark" onClick={() => props.onCollect(item())}>
+                          保存整批为精选集
+                        </Button>
+                      </div>
+                    )}
                   </Show>
-                </section>
-
-                <section class="ov-card">
-                  <div class="ov-card-head">
-                    <h2>感光度 ISO</h2>
-                  </div>
-                  <Show when={data().iso.length} fallback={<p class="ov-empty">没有感光度记录</p>}>
-                    <Bars label="感光度 ISO" compact items={isoItems()} />
+                  <Show
+                    when={recent().length}
+                    fallback={
+                      <>
+                        <h2>最近拍摄</h2>
+                        <For each={dates()} fallback={<p class="ov-empty">没有可用的拍摄日期</p>}>
+                          {(item) => (
+                            <button
+                              type="button"
+                              class="ov-row"
+                              onClick={() => props.onPick(item.pick)}
+                            >
+                              <span>{item.day}</span>
+                              <b>{item.count.toLocaleString()} 张</b>
+                              <Icon name="chevron-right" size={14} />
+                            </button>
+                          )}
+                        </For>
+                      </>
+                    }
+                  >
+                    <h2>最近导入</h2>
+                    <For each={recent()}>
+                      {(item) => (
+                        <button type="button" class="ov-row" onClick={() => props.onBatch(item)}>
+                          <span>{batchLabel(item)}</span>
+                          <b>{item.asset_count.toLocaleString()} 个文件</b>
+                          <Icon name="chevron-right" size={14} />
+                        </button>
+                      )}
+                    </For>
                   </Show>
                 </section>
               </div>
-              </>
+              <OverviewDetails data={current()} onPick={props.onPick} />
             </Show>
           );
         }}

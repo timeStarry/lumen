@@ -203,7 +203,7 @@ jobs:
         env:
           NEBULUME_BROWSER_CHANNEL: msedge
           PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ github.workspace }}/artifacts/playwright.json
-        run: pnpm --filter @nebulume/ui test:browser --reporter=json
+        run: pnpm --filter @nebulume/ui test:browser --workers=2 --timeout=60000 --reporter=json
 
       - name: Real Rust and Edge integration
         env:

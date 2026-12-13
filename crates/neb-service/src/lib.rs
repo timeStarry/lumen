@@ -2,7 +2,7 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use neb_core::{CacheManager, Core, Library, PreviewImage, PreviewMemory, PreviewTier};
 use neb_ingest::IngestService;
-use neb_storage::{AddStorageRequest, StorageConfig, StorageRegistry};
+use neb_storage::{StorageConfig, StorageRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,19 +17,41 @@ use std::{
     },
 };
 
+mod cached_preview;
 mod capture_index;
+#[cfg(test)]
+mod network_path_tests;
 mod pregenerate;
 pub use pregenerate::PregenerateReport;
 mod cards;
 mod fingerprint;
+mod import_history;
+mod import_local;
+mod import_plan;
+mod import_progress;
+mod import_sidecar;
+mod library_job;
+use import_progress::ImportProgressTracker;
 mod remote_cache;
 pub use remote_cache::{ByteRangeSpec, MediaChunk, MediaStream};
 mod remote_xmp;
+mod storage_commands;
+mod update_gate;
+pub use update_gate::UpdatePreparation;
 
 const PREVIEW_MEMORY_ENTRIES: usize = 1024;
 const PREVIEW_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 
 type AssetOperations = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+/// Catalog queries take shared snapshot locks. They have no single asset ID
+/// and must bypass the original/preview refresh and remote dispatch paths.
+fn asset_catalog_query(command: &str) -> bool {
+    matches!(
+        command,
+        "asset.list" | "asset.ids" | "asset.cull_marks" | "asset.facets" | "asset.stats"
+    )
+}
 
 // Independent handles are intentional: duplicated handles can share a lock's
 // ownership on some platforms. Entry points acquire library, catalog, asset/cache
@@ -66,18 +88,7 @@ fn process_scoped_lock(
     id: &str,
     exclusive: bool,
 ) -> Result<ProcessCatalogGuard> {
-    let directory = data_dir.join("catalog").join(scope);
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!(
-        "{}.lock",
-        hex::encode(Sha256::digest(id.as_bytes()))
-    ));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let file = scoped_lock_file(data_dir, scope, id)?;
     if exclusive {
         file.lock()?;
     } else {
@@ -86,33 +97,31 @@ fn process_scoped_lock(
     Ok(ProcessCatalogGuard(file))
 }
 
-#[derive(Default)]
-struct ImportProgressTracker {
-    active: AtomicBool,
-    cancel: AtomicBool,
-    state: Mutex<Option<neb_ingest::ImportProgress>>,
+fn scoped_lock_file(data_dir: &Path, scope: &str, id: &str) -> Result<File> {
+    let directory = data_dir.join("catalog").join(scope);
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!(
+        "{}.lock",
+        hex::encode(Sha256::digest(id.as_bytes()))
+    ));
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
 }
 
-struct ActiveImportGuard<'a>(&'a ImportProgressTracker);
-
-impl<'a> ActiveImportGuard<'a> {
-    fn acquire(tracker: &'a ImportProgressTracker) -> Result<Self> {
-        tracker
-            .active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| anyhow!("E_IN_USE: Another import is already running"))?;
-        tracker.cancel.store(false, Ordering::Release);
-        if let Ok(mut state) = tracker.state.lock() {
-            *state = None;
-        }
-        Ok(Self(tracker))
-    }
-}
-
-impl Drop for ActiveImportGuard<'_> {
-    fn drop(&mut self) {
-        self.0.cancel.store(false, Ordering::Release);
-        self.0.active.store(false, Ordering::Release);
+// library.add only learns the existing ID after matching a directory, while
+// already holding the catalog lease. Never wait here in reverse lock order.
+fn try_attach_local_library(data_dir: &Path, id: &str) -> Result<ProcessCatalogGuard> {
+    let file = scoped_lock_file(data_dir, "library-locks", id)?;
+    match file.try_lock() {
+        Ok(()) => Ok(ProcessCatalogGuard(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(anyhow!(
+            "E_IN_USE: Library is busy. Retry attaching storage after its active operation finishes"
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
@@ -220,6 +229,7 @@ pub struct Service {
     core: Arc<Core>,
     storage: Arc<Mutex<StorageRegistry>>,
     ingest: Mutex<IngestService>,
+    plan_scans: import_plan::Tracker,
     import_progress: ImportProgressTracker,
     scan_progress: ScanProgressTracker,
     cache_root: PathBuf,
@@ -233,6 +243,7 @@ pub struct Service {
     histograms: HistogramMemory,
     data_dir: PathBuf,
     catalog_operations: RwLock<()>,
+    update_gate: update_gate::UpdateGate,
     capture_index: capture_index::CaptureIndexController,
     fingerprints: fingerprint::FingerprintController,
     remote_xmp: remote_xmp::RemoteXmpSyncer,
@@ -284,19 +295,28 @@ impl From<anyhow::Error> for CommandError {
             "E_DOWNLOAD_REQUIRED",
             "E_CACHE_MISS",
             "E_CACHE_BUSY",
-            // Longer codes first: matching is by prefix.
             "E_RANGE_UNSATISFIABLE",
             "E_UNSUPPORTED_CODEC",
             "E_UNSUPPORTED",
             "E_NOT_FOUND",
+            "E_TRASH",
+            "E_RECOVERY",
+            "E_REMOTE",
+            "E_SCHEMA",
+            "E_PATH",
             "E_CONFLICT",
+            "E_CONFIRM_ACCOUNT",
             "E_IN_USE",
             "E_WRITE_UNVERIFIED",
             "E_VERIFY",
             "E_IO",
         ]
         .into_iter()
-        .find(|code| message.starts_with(code))
+        .find(|code| {
+            message
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
         .unwrap_or("E_OPERATION");
         Self { code, message }
     }
@@ -330,14 +350,14 @@ fn etag_header_matches(if_none_match: Option<&str>, etag: &str) -> bool {
 }
 
 impl Service {
-    /// Cancels running capture-index jobs, then waits (polling every 50 ms)
-    /// until they have stopped and no preview write is pending, or `timeout`.
+    /// Requests cancellation of both catalog indexers, then waits up to
+    /// `timeout` for them and pending preview / remote XMP writes.
     pub fn quiesce(&self, timeout: std::time::Duration) -> Result<QuiesceReport, CommandError> {
         let deadline = std::time::Instant::now() + timeout;
-        let cancelled_jobs = self.cancel_all_capture_index()?;
+        let cancelled_jobs = self.cancel_all_capture_index()? + self.fingerprints.request_stop()?;
         loop {
             let pending_writes = self.pending_preview_writes() + self.remote_xmp.pending_count();
-            let jobs_active = self.capture_index_active()?;
+            let jobs_active = self.capture_index_active()? || self.fingerprints.active()?;
             if pending_writes == 0 && !jobs_active {
                 return Ok(QuiesceReport {
                     cancelled_jobs,
@@ -383,6 +403,7 @@ impl Service {
             )?),
             storage: Arc::new(Mutex::new(StorageRegistry::open(data_dir.join("storage"))?)),
             ingest: Mutex::new(IngestService::open(data_dir.join("ingest"))?),
+            plan_scans: import_plan::Tracker::default(),
             import_progress: ImportProgressTracker::default(),
             scan_progress: ScanProgressTracker::default(),
             cache_root: data_dir.join("remote-cache"),
@@ -397,6 +418,7 @@ impl Service {
             histograms: HistogramMemory::default(),
             data_dir: data_dir.to_path_buf(),
             catalog_operations: RwLock::new(()),
+            update_gate: update_gate::UpdateGate::default(),
             capture_index: capture_index::CaptureIndexController::default(),
             fingerprints: fingerprint::FingerprintController::default(),
             remote_xmp: remote_xmp::RemoteXmpSyncer::new(),
@@ -439,6 +461,23 @@ impl Service {
                 message: "params must be a JSON object".into(),
             });
         }
+        // Status polling must still report the terminal state while the
+        // installer waits. All work-starting commands participate in the gate.
+        let _operation = if matches!(
+            command,
+            "system.info"
+                | "library.capture_index.status"
+                | "library.fingerprint.status"
+                | "import.status"
+                | "import.plan.status"
+                | "import.plan.cancel"
+                | "library.scan.status"
+                | "cache.migration.get"
+        ) {
+            None
+        } else {
+            Some(self.update_gate.enter()?)
+        };
         let structural_write =
             matches!(
                 command,
@@ -454,6 +493,8 @@ impl Service {
                         | "collection.create"
                         | "collection.update"
                         | "collection.delete"
+                        | "workflow.create"
+                        | "workflow.update"
                 );
         // Long operations hold only their own library lease. A slow remote file
         // or scan cannot monopolize the catalog for unrelated local libraries.
@@ -476,6 +517,10 @@ impl Service {
             // Every id must belong to one library so a single lease covers the batch.
             let ids: Vec<String> = params
                 .get("ids")
+                .filter(|ids| {
+                    ids.as_array()
+                        .is_some_and(|ids| (1..=1000).contains(&ids.len()))
+                })
                 .and_then(|ids| serde_json::from_value(ids.clone()).ok())
                 .ok_or_else(|| CommandError {
                     code: "E_INVALID",
@@ -514,11 +559,7 @@ impl Service {
             } else {
                 None
             }
-        } else if (command.starts_with("asset.")
-            && !matches!(
-                command,
-                "asset.list" | "asset.ids" | "asset.facets" | "asset.stats"
-            ))
+        } else if (command.starts_with("asset.") && !asset_catalog_query(command))
             || matches!(
                 command,
                 "edit.get" | "edit.set" | "edit.reset" | "edit.analyze" | "edit.auto"
@@ -539,14 +580,13 @@ impl Service {
             None
         };
         let _process_catalog = if structural_write
+            || asset_catalog_query(command)
             || matches!(
                 command,
-                "asset.list"
-                    | "asset.ids"
-                    | "asset.facets"
-                    | "asset.stats"
-                    | "collection.list"
+                "collection.list"
                     | "collection.get"
+                    | "workflow.list"
+                    | "workflow.get"
                     | "collection.add_assets"
                     | "collection.remove_assets"
                     | "library.keywords"
@@ -570,16 +610,15 @@ impl Service {
         };
         // Lists need a coherent catalog snapshot. Long asset I/O uses the
         // per-library lease above without occupying this global lock.
-        let _catalog_read = if matches!(
-            command,
-            "asset.list"
-                | "asset.ids"
-                | "asset.facets"
-                | "asset.stats"
-                | "collection.list"
-                | "collection.get"
-                | "library.keywords"
-        ) {
+        let _catalog_read = if asset_catalog_query(command)
+            || matches!(
+                command,
+                "collection.list"
+                    | "collection.get"
+                    | "library.keywords"
+                    | "workflow.list"
+                    | "workflow.get"
+            ) {
             Some(self.catalog_operations.read().map_err(|_| CommandError {
                 code: "E_OPERATION",
                 message: "Catalog operation state is unavailable".into(),
@@ -587,6 +626,25 @@ impl Service {
         } else {
             None
         };
+        // The desktop and a long-running CLI can both outlive edits by the
+        // other process. Read only local metadata before constructing a
+        // snapshot. Publication and probes take their own registry lock.
+        if matches!(
+            command,
+            "storage.list"
+                | "location.list"
+                | "library.list"
+                | "library.add"
+                | "library.update"
+                | "library.scan"
+                | "library.scan_quick"
+                | "import.execute"
+        ) {
+            self.storage
+                .lock()
+                .map_err(|_| anyhow!("Storage state unavailable"))?
+                .refresh()?;
+        }
         self.dispatch(command, params).map_err(Into::into)
     }
 
@@ -825,10 +883,14 @@ impl Service {
         Ok(PreviewProtocolResponse::Image { etag, image })
     }
 
-    pub fn flush_xmp_for_external(&self, id: &str) -> Result<(), CommandError> {
+    pub fn prepare_external(
+        &self,
+        id: &str,
+        requested: &Path,
+        external_editor: bool,
+    ) -> Result<(), CommandError> {
         self.preview_entry(id, || {
-            let _ = self.core.flush_asset_xmp_for_handoff(id)?;
-            Ok(())
+            self.core.prepare_external(id, requested, external_editor)
         })
     }
 
@@ -837,6 +899,7 @@ impl Service {
         id: &str,
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T, CommandError> {
+        let _operation = self.update_gate.enter()?;
         (|| {
             let asset = self.core.asset(id)?;
             let _library = process_library_lock(&self.data_dir, &asset.library_id, false)?;
@@ -875,6 +938,10 @@ impl Service {
                 let mut value = serde_json::to_value(&location)?;
                 let availability = match sources.iter().find(|s| s.id == location.id) {
                     Some(source) if source.kind != "local" => source.availability.clone(),
+                    _ if neb_core::is_network_path(&location.endpoint) => {
+                        value["network_path"] = json!(true);
+                        "unchecked".to_owned()
+                    }
                     _ => if Path::new(&location.endpoint).is_dir() {
                         "online"
                     } else {
@@ -896,10 +963,19 @@ impl Service {
 
     /// `library_id` naming a WebDAV/S3 library selects the remote import path.
     fn remote_import_target(&self, params: &Value) -> Result<Option<(Library, StorageConfig)>> {
-        let Some(id) = params.get("library_id").and_then(Value::as_str) else {
+        let expected = storage_commands::expected(params, "expected_storage_id")?;
+        let Some(id) = import_library_id(params)? else {
+            ensure!(
+                expected.is_none(),
+                "E_INVALID: expected_storage_id requires library_id"
+            );
             return Ok(None);
         };
         let library = self.core.library(id)?;
+        ensure!(
+            expected.is_none_or(|source| library.storage_id.as_deref() == Some(source)),
+            "E_CONFLICT: Storage location changed; review the import plan again"
+        );
         let Some(source) = library
             .storage_id
             .as_deref()
@@ -917,15 +993,37 @@ impl Service {
         source: &StorageConfig,
         params: &Value,
     ) -> Result<Value> {
-        let _active_guard = ActiveImportGuard::acquire(&self.import_progress)?;
-        let (writer, capability) = {
-            let storage = self
-                .storage
-                .lock()
-                .map_err(|_| anyhow!("Storage state unavailable"))?;
-            let capability = storage.write_capability_at(&source.id, &library.source_prefix);
-            (storage.open_writer(&source.id)?, capability)
+        let plan_id = import_plan_id(params)?;
+        let progress_cb = |progress| self.import_progress.report(progress);
+        let options = neb_ingest::ExecuteOptions {
+            selected_sources: parse_selected_sources(params)?,
+            backup_destination: parse_backup_destination(params)?,
+            include_likely_duplicates: import_flag(params, "include_likely_duplicates", false)?,
+            progress: Some(&progress_cb),
+            cancel: Some(&self.import_progress.cancel),
         };
+        // The capability probe itself writes a temporary object. Reject a
+        // stale target or invalid subset before even opening its writer.
+        let mut ingest = self
+            .ingest
+            .lock()
+            .map_err(|_| anyhow!("Import state unavailable"))?;
+        let matches = ingest.reviewed_remote_matches(
+            plan_id,
+            &source.id,
+            &library.source_prefix,
+            &options,
+        )?;
+        let revision = ingest.reviewed_connection(plan_id, &library.id)?;
+        // A later import can republish the same key at exactly the old size.
+        // Recheck the catalog under the scan lease before any remote access.
+        self.core.validate_import_matches(&library.id, &matches)?;
+        let writer = self
+            .storage
+            .lock()
+            .map_err(|_| anyhow!("Storage state unavailable"))?
+            .open_reviewed_writer(&source.id, revision)?;
+        let capability = writer.capability_at(&library.source_prefix);
         match capability {
             neb_storage::WriteCapability::Verified => {}
             neb_storage::WriteCapability::Unsupported => {
@@ -949,70 +1047,35 @@ impl Service {
                 }
             }
         }
-        let include_likely = params
-            .get("include_likely_duplicates")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let selected_sources = parse_selected_sources(params)?;
-        let backup_destination = parse_backup_destination(params);
-        let progress_cb = |progress: neb_ingest::ImportProgress| {
-            if let Ok(mut guard) = self.import_progress.state.lock() {
-                *guard = Some(progress);
-            }
-        };
-        let outcome = {
-            let mut ingest = self
-                .ingest
-                .lock()
-                .map_err(|_| anyhow!("Import state unavailable"))?;
-            ingest.execute_remote_with_options(
-                string(params, "plan_id")?,
-                &writer,
-                neb_ingest::ExecuteOptions {
-                    selected_sources,
-                    backup_destination,
-                    include_likely_duplicates: include_likely,
-                    progress: Some(&progress_cb),
-                    cancel: Some(&self.import_progress.cancel),
-                },
-            )?
-        };
+        let (outcome, source_scope) = ingest.execute_remote_scoped(plan_id, &writer, options)?;
+        drop(ingest);
         let mut result = serde_json::to_value(&outcome)?;
         result["library_id"] = json!(library.id);
         // Register published files directly from known keys and sizes; no rescan.
         let mut registered = 0;
         let mut errors = Vec::new();
-        let mut copied_xmp: HashMap<String, (String, String)> = HashMap::new();
+        let mut copied_xmp = HashMap::new();
+        let mut sidecars = import_sidecar::SidecarIndex::default();
         let mut new_assets: Vec<(String, String)> = Vec::new();
-        for item in outcome.items.iter().filter(|item| item.status == "copied") {
+        for item in outcome
+            .items
+            .iter()
+            .filter(|item| matches!(item.status.as_str(), "copied" | "duplicate"))
+        {
             let extension = Path::new(&item.destination)
                 .extension()
                 .and_then(|v| v.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if extension == "xmp" {
-                copied_xmp.insert(
-                    item.destination.to_ascii_lowercase(),
-                    (item.destination.clone(), item.source.clone()),
-                );
+                sidecars.insert(item.destination.clone());
+                copied_xmp.insert(item.destination.as_str(), item);
                 continue;
             }
-            if neb_core::image_kind(&extension).is_none() {
+            if item.status != "copied" || neb_core::image_kind(&extension).is_none() {
                 continue;
             }
-            let cache_name = format!(
-                "{}.{}",
-                hex::encode(Sha256::digest(
-                    format!("{}:{}", item.destination, item.size).as_bytes()
-                )),
-                extension
-            );
-            match self.core.register_remote_asset_status(
-                &library.id,
-                &item.destination,
-                &cache_name,
-                item.size,
-            ) {
+            match self.register_uploaded_asset(library, item, &extension) {
                 Ok((asset, is_new)) => {
                     registered += 1;
                     if is_new {
@@ -1028,36 +1091,43 @@ impl Service {
             let mut parsed_cache: HashMap<String, Option<neb_core::xmp::SidecarData>> =
                 HashMap::new();
             for (asset_id, dest_key) in new_assets {
-                let Some(candidates) = neb_core::xmp::sidecar_candidates_for_key(&dest_key) else {
-                    continue;
-                };
-                let Some((remote_xmp_key, local_src)) = candidates
-                    .into_iter()
-                    .find_map(|cand| copied_xmp.get(&cand.to_ascii_lowercase()).cloned())
-                else {
-                    continue;
+                let item = match sidecars.resolve(&dest_key) {
+                    Ok(Some(key)) => copied_xmp[key],
+                    Ok(None) => continue,
+                    Err(error) => {
+                        errors.push(json!({"path":dest_key,"message":format!("{error:#}")}));
+                        continue;
+                    }
                 };
                 let parsed = parsed_cache
-                    .entry(remote_xmp_key.clone())
+                    .entry(item.destination.clone())
                     .or_insert_with(|| {
-                        let local_bytes = fs::metadata(&local_src)
-                            .ok()
-                            .filter(|m| m.is_file() && m.len() <= neb_core::xmp::MAX_XMP_BYTES)
-                            .and_then(|_| fs::read(&local_src).ok());
-                        let bytes = local_bytes.or_else(|| {
-                            writer
-                                .read_sidecar(&remote_xmp_key, neb_core::xmp::MAX_XMP_BYTES)
-                                .ok()
-                                .flatten()
-                                .map(|s| s.bytes)
-                        })?;
-                        neb_core::xmp::parse_xmp_bytes(&bytes).ok()
-                    })
-                    .clone();
+                        import_sidecar::read_published(
+                            &source_scope,
+                            Path::new(&outcome.source),
+                            item,
+                            || {
+                                Ok(writer
+                                    .read_sidecar(&item.destination, neb_core::xmp::MAX_XMP_BYTES)?
+                                    .map(|sidecar| sidecar.bytes))
+                            },
+                        )
+                        .map_err(|error| {
+                            errors.push(
+                                json!({"path":item.destination,"message":format!("{error:#}")}),
+                            )
+                        })
+                        .ok()
+                    });
                 if let Some(sidecar) = parsed {
-                    let _ = self
-                        .core
-                        .apply_initial_remote_sidecar(&asset_id, &library.id, sidecar);
+                    if let Err(error) = self.core.apply_initial_remote_sidecar(
+                        &asset_id,
+                        &library.id,
+                        sidecar.clone(),
+                    ) {
+                        errors
+                            .push(json!({"path":item.destination,"message":format!("{error:#}")}));
+                    }
                 }
             }
         }
@@ -1069,7 +1139,67 @@ impl Service {
         Ok(result)
     }
 
+    fn register_uploaded_asset(
+        &self,
+        library: &Library,
+        item: &neb_ingest::ItemResult,
+        extension: &str,
+    ) -> Result<(neb_core::Asset, bool)> {
+        let digest = item
+            .sha256
+            .as_deref()
+            .context("E_CHECKSUM: Upload receipt has no SHA-256")?;
+        let cache_name = format!(
+            "{}.{extension}",
+            hex::encode(Sha256::digest(format!("{}:{digest}", item.destination)))
+        );
+        let register = || {
+            self.core.register_remote_publication(
+                &library.id,
+                &item.destination,
+                &cache_name,
+                item.size,
+                digest,
+            )
+        };
+        // The scan lease already excludes concurrent registrations. Serialize
+        // a replacement with downloads and refreshes of the existing asset.
+        if let Some(id) = self
+            .core
+            .remote_id_for_key(&library.id, &item.destination)?
+        {
+            self.with_asset_operation(&id, register)
+        } else {
+            register()
+        }
+    }
+
     fn record_batch(
+        &self,
+        library: &Library,
+        result: &Value,
+        card: Option<&Value>,
+    ) -> Result<neb_core::ImportBatch> {
+        let batch = self.batch_metadata(library, result, card)?;
+        // Remote receipts use location keys. Local rows are tagged by the
+        // exact id and stamp accepted by the import indexer.
+        let copied: Vec<(String, String)> = result
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("status").and_then(Value::as_str) == Some("copied"))
+            .filter_map(|item| {
+                Some((
+                    item.get("destination")?.as_str()?.to_owned(),
+                    item.get("sha256")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        self.core.record_import_batch(&batch, &copied)
+    }
+
+    fn batch_metadata(
         &self,
         library: &Library,
         result: &Value,
@@ -1087,49 +1217,23 @@ impl Service {
                 .unwrap_or_default()
                 .to_owned()
         };
-        // Only files this import wrote are tagged; skipped duplicates keep their batch.
-        let copied: Vec<(String, String)> = result
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|item| item.get("status").and_then(Value::as_str) == Some("copied"))
-            .filter_map(|item| {
-                let destination = item.get("destination")?.as_str()?;
-                // Local results are paths; remote results are location keys.
-                let path = if library.storage_id.is_some() && !Path::new(destination).is_absolute()
-                {
-                    destination.to_owned()
-                } else {
-                    // Match the catalog's path form: no Windows verbatim prefix.
-                    dunce::canonicalize(destination)
-                        .ok()?
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                Some((path, item.get("sha256")?.as_str()?.to_owned()))
-            })
-            .collect();
-        self.core.record_import_batch(
-            &neb_core::ImportBatch {
-                id: text("id"),
-                library_id: library.id.clone(),
-                card_id,
-                source: text("source"),
-                rules: result.get("rules").cloned().unwrap_or_else(|| json!({})),
-                started_at: text("started_at"),
-                finished_at: result
-                    .get("finished_at")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                status: text("status"),
-                copied: count("copied"),
-                duplicates: count("duplicates"),
-                failed: count("failed"),
-                asset_count: 0,
-            },
-            &copied,
-        )
+        Ok(neb_core::ImportBatch {
+            id: text("id"),
+            library_id: library.id.clone(),
+            card_id,
+            source: text("source"),
+            rules: result.get("rules").cloned().unwrap_or_else(|| json!({})),
+            started_at: text("started_at"),
+            finished_at: result
+                .get("finished_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            status: text("status"),
+            copied: count("copied"),
+            duplicates: count("duplicates"),
+            failed: count("failed"),
+            asset_count: 0,
+        })
     }
 
     fn source(&self, id: &str) -> Result<StorageConfig> {
@@ -1158,23 +1262,30 @@ impl Service {
             .as_ref()
             .map(|s| s.endpoint.as_str())
             .unwrap_or(&library.root));
-        // Local directories are checked directly (cheap, no network). Remote sources
-        // report only the result of the latest real operation; listing never connects.
-        let local_online = || Path::new(&library.root).is_dir();
+        // A folder source can be a share. Do not use existence, volume or
+        // relocation probes to determine a network library's status.
+        let network_folder = source.as_ref().is_none_or(|s| s.kind == "local")
+            && neb_core::is_network_path(&library.root);
         let availability = match source.as_ref() {
             Some(s) if s.kind != "local" => s.availability.clone(),
-            _ => if local_online() { "online" } else { "offline" }.to_owned(),
+            _ if network_folder => {
+                value["network_path"] = json!(true);
+                "unchecked".to_owned()
+            }
+            _ if Path::new(&library.root).is_dir() => "online".to_owned(),
+            _ => "offline".to_owned(),
         };
         value["connected"] = json!(availability == "online");
         value["availability"] = json!(availability);
         if let Some(s) = source.as_ref().filter(|s| s.kind != "local") {
+            value["source_revision"] = json!(s.revision);
             if let Ok(storage) = self.storage.lock() {
                 value["write_capability"] = json!(storage
                     .write_capability_at(&s.id, &library.source_prefix)
                     .as_str());
             }
         }
-        if source.as_ref().is_none_or(|s| s.kind == "local") {
+        if !network_folder && source.as_ref().is_none_or(|s| s.kind == "local") {
             let (removable, volume_label, relocatable_path) =
                 detect_removable_library_mount(&library.root, availability == "online");
             value["removable"] = json!(removable);
@@ -1239,7 +1350,12 @@ impl Service {
         }
         let root = self.source_library_root(&source, prefix)?;
         let library = self.core.add_library_with_options(name, &root, pair)?;
-        let library = self.core.bind_storage(&library.id, &source.id, prefix)?;
+        let library = {
+            let _attach = (source.kind == "local" && library.storage_id.is_none())
+                .then(|| try_attach_local_library(&self.data_dir, &library.id))
+                .transpose()?;
+            self.core.bind_storage(&library.id, &source.id, prefix)?
+        };
         self.library_value(&library)
     }
 
@@ -1316,26 +1432,6 @@ impl Service {
         self.library_value(&library)
     }
 
-    fn remove_storage(&self, id: &str) -> Result<Value> {
-        let references = self.core.libraries_for_storage(id)?;
-        ensure!(
-            references.is_empty(),
-            "E_IN_USE: Storage is used by libraries: {}",
-            references
-                .iter()
-                .map(|library| library.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let removed = self
-            .storage
-            .lock()
-            .map_err(|_| anyhow!("Storage state unavailable"))?
-            .remove(id)?;
-        self.core.remove_location(id)?;
-        Ok(serde_json::to_value(removed)?)
-    }
-
     fn check_scan_binding(&self, expected: &Library) -> Result<()> {
         let current = self.core.library(&expected.id)?;
         ensure!(
@@ -1396,7 +1492,7 @@ impl Service {
         let mut pending = VecDeque::from([library.source_prefix.clone()]);
         let mut seen = HashSet::new();
         let mut keys = Vec::new();
-        let mut xmp_keys: HashMap<String, String> = HashMap::new();
+        let mut xmp_keys = import_sidecar::SidecarIndex::default();
         let mut new_remote_assets: Vec<(String, String)> = Vec::new();
         let (mut indexed, mut skipped, mut entries_seen, mut pages_seen) =
             (0usize, 0usize, 0usize, 0usize);
@@ -1409,6 +1505,7 @@ impl Service {
                     &browser,
                     &xmp_keys,
                     &mut new_remote_assets,
+                    &mut errors,
                 );
                 return Ok(
                     json!({"indexed":indexed,"skipped":skipped,"errors":errors,"partial":true,"cancelled":true,"source_kind":source.kind,"cached_on_demand":true}),
@@ -1446,6 +1543,7 @@ impl Service {
                         &browser,
                         &xmp_keys,
                         &mut new_remote_assets,
+                        &mut errors,
                     );
                     return Ok(
                         json!({"indexed":indexed,"skipped":skipped,"errors":errors,"partial":true,"cancelled":true,"source_kind":source.kind,"cached_on_demand":true}),
@@ -1464,6 +1562,7 @@ impl Service {
                             &browser,
                             &xmp_keys,
                             &mut new_remote_assets,
+                            &mut errors,
                         );
                         errors.push(json!({"path":prefix,"message":format!("{error:#}")}));
                         return Ok(
@@ -1496,7 +1595,7 @@ impl Service {
                             .unwrap_or_default()
                             .to_ascii_lowercase();
                         if extension == "xmp" {
-                            xmp_keys.insert(entry.key.to_ascii_lowercase(), entry.key);
+                            xmp_keys.insert(entry.key);
                             skipped += 1;
                             continue;
                         }
@@ -1558,6 +1657,7 @@ impl Service {
                 &browser,
                 &xmp_keys,
                 &mut new_remote_assets,
+                &mut errors,
             )?;
             xmp_keys.clear();
         }
@@ -1586,8 +1686,9 @@ impl Service {
         library: &Library,
         id: &str,
         browser: &neb_storage::StorageBrowser,
-        xmp_keys: &HashMap<String, String>,
+        xmp_keys: &import_sidecar::SidecarIndex,
         new_remote_assets: &mut Vec<(String, String)>,
+        errors: &mut Vec<Value>,
     ) -> Result<()> {
         if new_remote_assets.is_empty() {
             return Ok(());
@@ -1598,14 +1699,13 @@ impl Service {
         }
         let mut parsed_cache: HashMap<String, Option<neb_core::xmp::SidecarData>> = HashMap::new();
         for (asset_id, source_key) in batch {
-            let Some(candidates) = neb_core::xmp::sidecar_candidates_for_key(&source_key) else {
-                continue;
-            };
-            let Some(sidecar_key) = candidates
-                .into_iter()
-                .find_map(|cand| xmp_keys.get(&cand.to_ascii_lowercase()).cloned())
-            else {
-                continue;
+            let sidecar_key = match xmp_keys.resolve(&source_key) {
+                Ok(Some(key)) => key.to_owned(),
+                Ok(None) => continue,
+                Err(error) => {
+                    errors.push(json!({"path":source_key,"message":format!("{error:#}")}));
+                    continue;
+                }
             };
             let parsed = parsed_cache
                 .entry(sidecar_key.clone())
@@ -1637,13 +1737,14 @@ impl Service {
         if command == "asset.xmp.read" {
             return self.read_xmp_sidecars(params);
         }
-        if matches!(command, "asset.mark_batch" | "asset.keywords.set") {
-            let ids: Vec<String> = params
-                .get("ids")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let value = self.core.dispatch(command, params)?;
-            self.enqueue_remote_xmp_if_enabled(&ids, command == "asset.keywords.set");
+        if command == "asset.mark_batch" {
+            let (result, changed) = self.core.mark_batch_with_effects(params)?;
+            self.enqueue_remote_xmp_if_enabled(&changed, false);
+            return Ok(result);
+        }
+        if command == "asset.keywords.set" {
+            let (value, changed) = self.core.set_keywords_with_effects(params)?;
+            self.enqueue_remote_xmp_if_enabled(&changed, true);
             return Ok(value);
         }
         if command == "edit.analyze" {
@@ -1966,11 +2067,14 @@ impl Service {
         }
         if command == "edit.batch_undo" {
             let mut value = self.core.dispatch(command, params)?;
-            self.previews.clear();
             if let Some(ids) = value
                 .get("restored_ids")
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
             {
+                for asset_id in &ids {
+                    self.previews
+                        .remove_prefix(&format!("preview-v3:{asset_id}:"));
+                }
                 if !ids.is_empty() {
                     self.enqueue_remote_xmp_if_enabled(&ids, false);
                 }
@@ -1990,7 +2094,12 @@ impl Service {
             }
             return Ok(value);
         }
-        if command.starts_with("edit.") {
+        if command.starts_with("edit.")
+            || matches!(
+                command,
+                "workflow.list" | "workflow.get" | "workflow.create" | "workflow.update"
+            )
+        {
             return self.core.dispatch(command, params);
         }
         if matches!(
@@ -2014,24 +2123,11 @@ impl Service {
             }
             return Ok(value);
         }
-        if command.starts_with("asset.")
-            && !matches!(
-                command,
-                "asset.list" | "asset.ids" | "asset.facets" | "asset.stats"
-            )
-        {
-            return self.asset_dispatch(command, params);
-        }
-        if matches!(
-            command,
-            "asset.list"
-                | "asset.ids"
-                | "asset.facets"
-                | "asset.stats"
-                | "file.open"
-                | "file.siblings"
-        ) {
+        if asset_catalog_query(command) || matches!(command, "file.open" | "file.siblings") {
             return self.core.dispatch(command, params);
+        }
+        if command.starts_with("asset.") {
+            return self.asset_dispatch(command, params);
         }
         if command.starts_with("cache.") {
             return self.cache_dispatch(command, params);
@@ -2078,31 +2174,7 @@ impl Service {
                 "imaging": neb_core::capabilities(),
                 "limits": ["Remote libraries index metadata and cache originals on demand; 50k entries / 2048 directories per scan", "Managed remote cache with shared disk quota, protected offline originals and version-locked bounded previews", "No source deletion", "Basic RAW rendering; not a color-managed developing suite"]
             })),
-            "storage.list" => {
-                let storage = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?;
-                let mut list = serde_json::to_value(storage.list())?;
-                // Write capability is a per-process result of the explicit write test.
-                for source in list.as_array_mut().into_iter().flatten() {
-                    let id = source["id"].as_str().unwrap_or_default().to_owned();
-                    source["write_capability"] = json!(storage.write_capability(&id).as_str());
-                }
-                Ok(list)
-            }
-            "storage.add" => {
-                let request: AddStorageRequest =
-                    serde_json::from_value(params).context("Invalid storage configuration")?;
-                let mut storage = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?;
-                let added = storage.add(request)?;
-                drop(storage);
-                self.core.sync_location(&location_of(&added))?;
-                Ok(serde_json::to_value(added)?)
-            }
+            cmd if cmd.starts_with("storage.") => self.storage_command(command, params),
             "location.list" => self.location_list(),
             "card.list" => Ok(serde_json::to_value(self.core.cards()?)?),
             "card.identify" => cards::identify(&self.core, &params),
@@ -2122,297 +2194,19 @@ impl Service {
             "import.batches" => Ok(serde_json::to_value(
                 self.core.import_batches(string(&params, "library_id")?)?,
             )?),
-            "storage.remove" => self.remove_storage(string(&params, "id")?),
-            "storage.write_check" => {
-                // Writes and removes one small test object on the server, scoped to the
-                // target library prefix when provided (or falling back to a library prefix
-                // when the storage endpoint sits at a virtual NAS root).
-                let id = string(&params, "id")?;
-                let explicit_prefix = if let Some(library_id) = params
-                    .get("library_id")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                {
-                    let library = self.core.library(library_id)?;
-                    ensure!(
-                        library.storage_id.as_deref() == Some(id),
-                        "E_INVALID: Library does not belong to storage {id}"
-                    );
-                    Some(library.source_prefix)
-                } else {
-                    params
-                        .get("prefix")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                };
-                let (writer, root_empty) = {
-                    let storage = self
-                        .storage
-                        .lock()
-                        .map_err(|_| anyhow!("Storage state unavailable"))?;
-                    let root_empty = storage
-                        .list()
-                        .into_iter()
-                        .find(|c| c.id == id)
-                        .is_some_and(|c| c.root.trim_matches('/').is_empty());
-                    (storage.open_writer(id)?, root_empty)
-                };
-                let check = if let Some(prefix) = explicit_prefix {
-                    writer.probe_at(&prefix)
-                } else {
-                    let root_check = writer.probe();
-                    if root_check.write_capability == "unverified" && root_empty {
-                        let fallback_prefix = self.core.libraries().ok().and_then(|libs| {
-                            libs.into_iter().find_map(|lib| {
-                                (lib.storage_id.as_deref() == Some(id)
-                                    && !lib.source_prefix.trim_matches('/').is_empty())
-                                .then_some(lib.source_prefix)
-                            })
-                        });
-                        match fallback_prefix {
-                            Some(prefix) => writer.probe_at(&prefix),
-                            None => root_check,
-                        }
-                    } else {
-                        root_check
-                    }
-                };
-                Ok(serde_json::to_value(check)?)
-            }
-            "storage.probe" => {
-                let request: AddStorageRequest =
-                    serde_json::from_value(params).context("Invalid storage configuration")?;
-                let browser = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?
-                    .open_probe(request)?;
-                Ok(serde_json::to_value(browser.check()?)?)
-            }
-            "storage.check" => {
-                let id = string(&params, "id")?;
-                let (snapshot, config) = {
-                    let storage = self
-                        .storage
-                        .lock()
-                        .map_err(|_| anyhow!("Storage state unavailable"))?;
-                    let snapshot = storage.open_browser(id);
-                    let config = storage
-                        .list()
-                        .into_iter()
-                        .find(|source| source.id == id)
-                        .context("E_NOT_FOUND: Storage source does not exist")?;
-                    (snapshot, config)
-                };
-                match snapshot {
-                    Ok(browser) => Ok(serde_json::to_value(browser.check()?)?),
-                    Err(error) => Ok(
-                        json!({"id":id,"connected":false,"availability":neb_storage::classify(&error).as_str(),"credential_status":config.credential_status,"checked_at":chrono::Utc::now().to_rfc3339(),"error":format!("{error:#}")}),
-                    ),
-                }
-            }
-            "storage.inspect_tls" => Ok(serde_json::to_value(neb_storage::inspect_tls(string(
-                &params, "endpoint",
-            )?)?)?),
-            "storage.browse" => {
-                let browser = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?
-                    .open_browser(string(&params, "id")?)?;
-                let limit = params
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(200)
-                    .clamp(1, 1000) as usize;
-                Ok(serde_json::to_value(browser.browse(
-                    params.get("prefix").and_then(Value::as_str).unwrap_or(""),
-                    limit,
-                    params.get("cursor").and_then(Value::as_str),
-                )?)?)
-            }
-            "storage.fetch" => {
-                let mut reader = self
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow!("Storage state unavailable"))?
-                    .open_reader(string(&params, "id")?, string(&params, "key")?)?;
-                let destination = Path::new(string(&params, "destination")?);
-                let (size, sha256) = neb_storage::publish_reader(&mut reader, destination, None)?;
-                Ok(serde_json::to_value(neb_storage::FetchResult {
-                    path: destination.to_string_lossy().into_owned(),
-                    size,
-                    sha256,
-                })?)
-            }
-            "import.plan" => {
-                let mut ingest = self
-                    .ingest
-                    .lock()
-                    .map_err(|_| anyhow!("Import state unavailable"))?;
-                // Structured `rules` take precedence; `layout` remains a compatibility alias.
-                let rules = match params.get("rules").filter(|rules| !rules.is_null()) {
-                    Some(rules) => {
-                        serde_json::from_value::<neb_ingest::OrganizeRules>(rules.clone())
-                            .context("E_INVALID: Invalid import organization rules")?
-                    }
-                    None => neb_ingest::OrganizeRules::from_legacy_layout(
-                        params
-                            .get("layout")
-                            .and_then(Value::as_str)
-                            .unwrap_or("preserve"),
-                    )?,
-                };
-                let deduplicate = params
-                    .get("deduplicate")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let backup_destination = parse_backup_destination(&params);
-                // A remote library is addressed by id; local targets keep `destination`.
-                if let Some(target) = self.remote_import_target(&params)? {
-                    let (library, source) = target;
-                    let known: Vec<neb_ingest::KnownAsset> = self
-                        .core
-                        .import_known_assets(&library.id)?
-                        .into_iter()
-                        .map(
-                            |(key, size, sha256, filename, captured_at)| neb_ingest::KnownAsset {
-                                key,
-                                size,
-                                sha256,
-                                filename,
-                                captured_at,
-                            },
-                        )
-                        .collect();
-                    let mut plan = serde_json::to_value(ingest.plan_remote_with_options(
-                        string(&params, "source")?,
-                        &source.id,
-                        &library.source_prefix,
-                        &rules,
-                        deduplicate,
-                        &known,
-                        backup_destination.as_deref(),
-                    )?)?;
-                    plan["library_id"] = json!(library.id);
-                    plan["write_capability"] = json!(self
-                        .storage
-                        .lock()
-                        .map_err(|_| anyhow!("Storage state unavailable"))?
-                        .write_capability_at(&source.id, &library.source_prefix)
-                        .as_str());
-                    return Ok(plan);
-                }
-                Ok(serde_json::to_value(ingest.plan_with_options(
-                    string(&params, "source")?,
-                    string(&params, "destination")?,
-                    &rules,
-                    deduplicate,
-                    backup_destination.as_deref(),
-                )?)?)
-            }
-            "import.execute" if self.remote_import_target(&params)?.is_some() => {
-                let (library, source) = self
-                    .remote_import_target(&params)?
-                    .expect("checked by the match guard");
-                self.execute_remote_import(&library, &source, &params)
-            }
-            "import.execute" => {
-                let _active_guard = ActiveImportGuard::acquire(&self.import_progress)?;
-                let selected_sources = parse_selected_sources(&params)?;
-                let backup_destination = parse_backup_destination(&params);
-                let progress_cb = |progress: neb_ingest::ImportProgress| {
-                    if let Ok(mut guard) = self.import_progress.state.lock() {
-                        *guard = Some(progress);
-                    }
-                };
-                let mut result = {
-                    let mut ingest = self
-                        .ingest
-                        .lock()
-                        .map_err(|_| anyhow!("Import state unavailable"))?;
-                    serde_json::to_value(ingest.execute_with_options(
-                        string(&params, "plan_id")?,
-                        neb_ingest::ExecuteOptions {
-                            selected_sources,
-                            backup_destination,
-                            include_likely_duplicates: false,
-                            progress: Some(&progress_cb),
-                            cancel: Some(&self.import_progress.cancel),
-                        },
-                    )?)?
-                };
-                if let Some(destination) = result
-                    .get("destination")
-                    .and_then(Value::as_str)
-                    .and_then(|path| fs::canonicalize(path).ok())
-                {
-                    let target = self
-                        .core
-                        .libraries()?
-                        .into_iter()
-                        .filter(|library| {
-                            library
-                                .storage_id
-                                .as_deref()
-                                .and_then(|id| self.source(id).ok())
-                                .is_none_or(|source| source.kind == "local")
-                                && fs::canonicalize(&library.root)
-                                    .is_ok_and(|root| destination.starts_with(root))
-                        })
-                        .max_by_key(|library| library.root.len());
-                    if let Some(library) = target {
-                        result["library_id"] = json!(library.id);
-                        match self.scan_library(&library.id, false) {
-                            Ok(report) => result["indexing"] = report,
-                            Err(error) => result["indexing_error"] = json!(format!("{error:#}")),
-                        }
-                        // The batch is recorded after indexing so it can tag new assets.
-                        match self.record_batch(&library, &result, params.get("card_id")) {
-                            Ok(batch) => result["batch"] = serde_json::to_value(batch)?,
-                            Err(error) => result["batch_error"] = json!(format!("{error:#}")),
-                        }
-                    }
-                }
-                Ok(result)
-            }
-            "import.status" => {
-                let active = self.import_progress.active.load(Ordering::Acquire);
-                let cancelling = self.import_progress.cancel.load(Ordering::Acquire);
-                let progress = self
-                    .import_progress
-                    .state
-                    .lock()
-                    .map_err(|_| anyhow!("Import progress state unavailable"))?
-                    .clone();
-                Ok(json!({
-                    "active": active,
-                    "cancelling": cancelling,
-                    "progress": progress,
-                }))
-            }
+            "import.plan" => self.plan_import(&params),
+            "import.plan.status" => self.plan_scans.query(&params, false),
+            "import.plan.cancel" => self.plan_scans.query(&params, true),
+            "import.execute" => self.execute_import(&params),
+            "import.status" => self.import_progress.status(),
             "import.cancel" => {
-                let active = self.import_progress.active.load(Ordering::Acquire);
-                if active {
-                    self.import_progress.cancel.store(true, Ordering::Release);
-                    if let Ok(mut guard) = self.import_progress.state.lock() {
-                        if let Some(state) = guard.as_mut() {
-                            state.cancelling = true;
-                        }
-                    }
-                }
-                Ok(json!({
-                    "active": active,
-                    "cancelling": active,
-                }))
+                let requested = params
+                    .get("plan_id")
+                    .map(|_| import_plan_id(&params))
+                    .transpose()?;
+                self.import_progress.request_cancel(requested)
             }
-            "import.history" => {
-                let ingest = self
-                    .ingest
-                    .lock()
-                    .map_err(|_| anyhow!("Import state unavailable"))?;
-                Ok(serde_json::to_value(ingest.history()?)?)
-            }
+            "import.history" => self.import_history(&params),
             _ => Err(anyhow!("Unknown command: {command}")),
         }
     }
@@ -2447,6 +2241,20 @@ impl Read for BoundedImageReader {
     }
 }
 
+fn import_plan_id(params: &Value) -> Result<&str> {
+    string(params, "plan_id").context("E_INVALID: plan_id must be a non-empty string")
+}
+
+fn import_library_id(params: &Value) -> Result<Option<&str>> {
+    params
+        .get("library_id")
+        .filter(|v| !v.is_null())
+        .map(|_| {
+            string(params, "library_id").context("E_INVALID: library_id must be a non-empty string")
+        })
+        .transpose()
+}
+
 fn parse_selected_sources(params: &Value) -> Result<Option<HashSet<String>>> {
     let Some(raw) = params.get("selected_sources").filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -2460,13 +2268,25 @@ fn parse_selected_sources(params: &Value) -> Result<Option<HashSet<String>>> {
     Ok(Some(list.into_iter().collect()))
 }
 
-fn parse_backup_destination(params: &Value) -> Option<PathBuf> {
-    params
-        .get("backup_destination")
-        .and_then(Value::as_str)
+fn parse_backup_destination(params: &Value) -> Result<Option<PathBuf>> {
+    let Some(value) = params.get("backup_destination").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let path = value
+        .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .context("E_INVALID: backup_destination must be a non-empty path")?;
+    Ok(Some(PathBuf::from(path)))
+}
+
+fn import_flag(params: &Value, key: &str, default: bool) -> Result<bool> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_bool()
+            .with_context(|| format!("E_INVALID: {key} must be a boolean")),
+    }
 }
 
 fn detect_removable_library_mount(
@@ -2575,6 +2395,7 @@ impl Service {
         cancel: Option<&AtomicBool>,
         on_progress: impl FnMut(neb_core::SuperResProgress),
     ) -> std::result::Result<Value, CommandError> {
+        let _operation = self.update_gate.enter()?;
         let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
         let _library_guard = process_library_lock(&self.data_dir, &asset.library_id, false)
             .map_err(CommandError::from)?;
@@ -2623,6 +2444,7 @@ impl Service {
         cancel: Option<&AtomicBool>,
         on_progress: impl FnMut(neb_core::SuperResProgress),
     ) -> std::result::Result<Value, CommandError> {
+        let _operation = self.update_gate.enter()?;
         let asset = self.core.asset(asset_id).map_err(CommandError::from)?;
         let _library_guard = process_library_lock(&self.data_dir, &asset.library_id, false)
             .map_err(CommandError::from)?;
@@ -2704,6 +2526,56 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_and_cli_observe_new_and_removed_sources_and_reject_stale_removal() {
+        let data = tempfile::tempdir().unwrap();
+        let photos = tempfile::tempdir().unwrap();
+        let cli = Service::open(data.path()).unwrap();
+        let desktop = Service::open(data.path()).unwrap();
+        let source = cli
+            .execute(
+                "storage.add",
+                json!({"name":"Local","kind":"local","endpoint":photos.path()}),
+            )
+            .unwrap();
+        let listed = desktop.execute("storage.list", json!({})).unwrap();
+        assert_eq!(listed[0]["revision"], source["revision"]);
+        let renamed = cli
+            .execute(
+                "storage.add",
+                json!({"name":"Renamed","kind":"local","endpoint":photos.path(),
+                "expected_id":source["id"],"expected_revision":source["revision"]}),
+            )
+            .unwrap();
+        for (revision, code) in [
+            (source["revision"].clone(), "E_CONFLICT"),
+            (json!(true), "E_INVALID"),
+        ] {
+            assert_eq!(
+                desktop
+                    .execute(
+                        "storage.remove",
+                        json!({"id":source["id"],"expected_revision":revision})
+                    )
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+        assert_eq!(
+            desktop.execute("storage.list", json!({})).unwrap()[0]["name"],
+            "Renamed"
+        );
+        desktop
+            .execute(
+                "storage.remove",
+                json!({"id":source["id"],"expected_revision":renamed["revision"]}),
+            )
+            .unwrap();
+        assert_eq!(cli.execute("storage.list", json!({})).unwrap(), json!([]));
+        assert!(photos.path().is_dir());
+    }
+
     #[test]
     fn hidden_library_references_also_prevent_storage_removal() {
         let data = tempfile::tempdir().unwrap();

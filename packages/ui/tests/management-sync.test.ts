@@ -88,6 +88,15 @@ describe('management change classification', () => {
       }),
     ).toBe(true);
   });
+  it('a merged row restores all active membership and ordering rules, even when its last event is unrelated', () => {
+    const updated = { ...asset, rating: 3, flag: 'pick' as const, keywords: ['studio'] };
+    const change = mergePendingUpdate({id:'a',change:'rating'}, {id:'a', change:'flag',asset:updated});
+    expect(needsCatalogReconcile({sort_by:'rating'},change.change,asset,updated)).toBe(true);
+    expect(needsCatalogReconcile({rating_max:0},change.change,asset,updated)).toBe(true);
+    expect(needsCatalogReconcile({flag:'none'},'crop',asset,updated)).toBe(true);
+    expect(needsCatalogReconcile({keyword:'studio'},'flag',asset,updated)).toBe(true);
+    expect(needsCatalogReconcile({sort_by:'filename'},'flag',asset,updated)).toBe(false);
+  });
   it('a later rating keeps pending crop/refresh invalidation and the latest full asset', () => {
     const next = { ...asset, rating: 4, preview_revision: 42 };
     expect(

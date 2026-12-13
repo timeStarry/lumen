@@ -20,6 +20,8 @@ test('stage 3: XMP sidecar policy/sync and preset-driven JPEG delivery export', 
     .click();
   const xmpSwitch = page.getByRole('switch', { name: '自动同步 .xmp 伴随文件' });
   await expect(xmpSwitch).toBeVisible();
+  await expect(page.getByText(/浏览器演示只在当前会话中模拟同步/)).toBeVisible();
+  await expect(page.getByRole('switch', { name: '同步网络图片库的 .xmp' })).toHaveCount(0);
   await expect(xmpSwitch).toBeChecked();
   await xmpSwitch.click();
   await expect(xmpSwitch).not.toBeChecked();
@@ -109,7 +111,14 @@ test('stage 3: XMP sidecar policy/sync and preset-driven JPEG delivery export', 
   await dialog.getByRole('tab', { name: '自定义', exact: true }).click();
   await dialog.getByLabel('自定义长边像素').fill('1080');
   await selectChoice(dialog.getByLabel('导出文件命名'), 'prefix_seq');
-  await dialog.getByLabel('导出命名前缀').fill('Lookbook');
+  const prefix = dialog.getByLabel('导出命名前缀');
+  await prefix.fill('/');
+  await expect(prefix).toHaveAccessibleDescription(/不能包含路径分隔符/);
+  await expect(prefix).toBeFocused();
+  await prefix.press('ControlOrMeta+a');
+  await prefix.pressSequentially('Lookbook');
+  await expect(prefix).toBeFocused();
+  await expect(prefix).toHaveAccessibleDescription('');
   await expect(dialog.locator('.export-preview-box code')).toHaveText('Lookbook_0001.jpg');
 
   // Save as custom preset and verify it becomes active and deletable.

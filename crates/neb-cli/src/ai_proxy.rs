@@ -1,42 +1,19 @@
-//! AI-native Vision Proxy helpers for `neb` CLI:
-//! - `--profile ai-triage|ai-edit|ai-detail` token-efficient sRGB proxies
-//! - `--recipe <json|@file>` sandbox rendering without catalog mutation
-//! - `--compare-before` side-by-side Before/After verification sprite
-//! - `neb contact-sheet` (up to 16 numbered tiles in 1 JPEG + JSON manifest)
-//! - `neb ai-context` (single-call context bundle for multimodal AI Agents)
+//! Catalog previews, sRGB proxies, contact sheets and context bundles.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
-use neb_core::{AiProxyProfile, AiProxySource, EditRecipe};
-use neb_service::{CommandError, Service};
+use neb_core::{AiProxyProfile, AiProxySource, EditRecipe, PreviewTier};
+use neb_service::Service;
 use serde_json::{json, Value};
 
-pub fn parse_recipe_arg(raw: &str) -> Result<EditRecipe, CommandError> {
-    let trimmed = raw.trim();
-    let json_text = if let Some(file_path) = trimmed.strip_prefix('@') {
-        fs::read_to_string(file_path).map_err(|err| CommandError {
-            code: "E_INVALID",
-            message: format!("Cannot read recipe file {file_path}: {err}"),
-        })?
-    } else {
-        trimmed.to_owned()
-    };
-    let mut recipe: EditRecipe = serde_json::from_str(&json_text).map_err(|err| CommandError {
-        code: "E_INVALID",
-        message: format!("Invalid --recipe JSON: {err}"),
-    })?;
-    recipe.canonicalize();
-    recipe.validate().map_err(|err| CommandError {
-        code: "E_INVALID",
-        message: format!("{err:#}"),
-    })?;
-    Ok(recipe)
-}
+use crate::{
+    args::{PreviewArgs, ProxyArgs},
+    error, input,
+    output::Outputs,
+    CliResult,
+};
 
-pub fn encode_base64(input: &[u8]) -> String {
+fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -68,114 +45,153 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_ai_preview(
-    service: &Service,
-    id: &str,
-    profile_raw: &str,
-    source_raw: &str,
-    recipe_raw: Option<&str>,
-    compare_before: bool,
-    out: Option<&Path>,
-    detail_out: Option<&Path>,
-    as_base64: bool,
-) -> Result<Option<Value>, CommandError> {
-    let profile = AiProxyProfile::parse(profile_raw).ok_or_else(|| CommandError {
-        code: "E_INVALID",
-        message: format!(
-            "E_INVALID: Unknown --profile {profile_raw} (expected ai-triage, ai-edit, or ai-detail)"
-        ),
+struct Request {
+    profile: AiProxyProfile,
+    source: AiProxySource,
+    recipe: Option<EditRecipe>,
+}
+
+fn source(raw: &str) -> CliResult<AiProxySource> {
+    AiProxySource::parse(raw)
+        .ok_or_else(|| error("E_INVALID", "Expected --source auto, raw or embedded"))
+}
+
+impl Request {
+    fn parse(options: &ProxyArgs) -> CliResult<Self> {
+        let profile = AiProxyProfile::parse(options.profile.as_deref().unwrap_or("ai-edit"))
+            .ok_or_else(|| {
+                error(
+                    "E_INVALID",
+                    "Expected --profile ai-triage, ai-edit or ai-detail",
+                )
+            })?;
+        Ok(Self {
+            profile,
+            source: source(&options.source)?,
+            recipe: options.recipe.as_deref().map(input::recipe).transpose()?,
+        })
+    }
+
+    fn render(&self, service: &Service, options: &ProxyArgs) -> CliResult<neb_core::AiProxyRender> {
+        service.render_ai_proxy(
+            &options.id,
+            self.profile,
+            self.source,
+            self.recipe.as_ref(),
+            options.compare_before,
+        )
+    }
+}
+
+fn catalog_preview(service: &Service, args: &PreviewArgs) -> CliResult<Option<Value>> {
+    let tier = PreviewTier::parse(args.tier.as_deref().unwrap_or("p2560")).ok_or_else(|| {
+        error(
+            "E_INVALID",
+            "Expected --tier t256, t512, t1024, p2560 or full",
+        )
     })?;
-    let source_mode = AiProxySource::parse(source_raw).ok_or_else(|| CommandError {
-        code: "E_INVALID",
-        message: format!(
-            "E_INVALID: Unknown --source {source_raw} (expected auto, raw, or embedded)"
-        ),
-    })?;
-    let sandbox_recipe = match recipe_raw {
-        Some(raw) => Some(parse_recipe_arg(raw)?),
-        None => None,
-    };
-    let rendered = service.render_ai_proxy(
-        id,
-        profile,
-        source_mode,
-        sandbox_recipe.as_ref(),
-        compare_before,
+    if args.out.is_none() && !args.base64 {
+        return Err(error(
+            "E_INVALID",
+            "--out is required unless --base64 is set",
+        ));
+    }
+    let mode = source(&args.options.source)?;
+    if args.prefer_raw && mode == AiProxySource::Embedded {
+        return Err(error(
+            "E_INVALID",
+            "--prefer-raw conflicts with --source embedded",
+        ));
+    }
+    let outputs = Outputs::new(args.out.as_deref(), None)?;
+    let image = service.preview_image_with_mode(
+        &args.options.id,
+        tier,
+        args.uncropped,
+        args.prefer_raw || mode == AiProxySource::Raw,
     )?;
-
-    if let Some(path) = out {
-        fs::write(path, &rendered.jpeg).map_err(|err| CommandError {
-            code: "E_OPERATION",
-            message: format!("Cannot write {}: {err}", path.display()),
-        })?;
-    }
-    if let (Some(detail_bytes), Some(d_path)) = (&rendered.detail_crop_jpeg, detail_out) {
-        fs::write(d_path, detail_bytes).map_err(|err| CommandError {
-            code: "E_OPERATION",
-            message: format!("Cannot write {}: {err}", d_path.display()),
-        })?;
-    }
-
-    if as_base64 || out.is_none() {
-        let mut payload = json!({
-            "id": id,
-            "profile": profile.as_str(),
-            "source_kind": rendered.source_kind,
-            "compare_before": compare_before,
+    outputs.publish(&image.jpeg, None)?;
+    Ok(args.base64.then(|| {
+        json!({
+            "id": args.options.id,
+            "tier": tier.as_str(),
+            "source_kind": image.source,
+            "width": image.width,
+            "height": image.height,
+            "bytes": image.jpeg.len(),
+            "out": args.out.as_deref().map(Path::to_string_lossy),
             "mime": "image/jpeg",
-            "width": rendered.width,
-            "height": rendered.height,
-            "bytes": rendered.jpeg.len(),
-            "analysis": rendered.analysis,
-        });
-        if as_base64 {
-            payload["base64"] = json!(encode_base64(&rendered.jpeg));
-            if let (Some(detail_bytes), Some((dw, dh))) =
-                (&rendered.detail_crop_jpeg, rendered.detail_crop_size)
-            {
-                payload["detail_crop"] = json!({
-                    "mime": "image/jpeg",
-                    "width": dw,
-                    "height": dh,
-                    "bytes": detail_bytes.len(),
-                    "base64": encode_base64(detail_bytes),
-                });
-            }
-        }
-        return Ok(Some(payload));
-    }
+            "base64": encode_base64(&image.jpeg),
+        })
+    }))
+}
 
-    Ok(Some(json!({
-        "id": id,
-        "profile": profile.as_str(),
+pub(crate) fn preview(service: &Service, args: &PreviewArgs) -> CliResult<Option<Value>> {
+    let options = &args.options;
+    // Keep the established --base64 shorthand for ai-edit. An explicit tier
+    // or viewer option must always use the catalog path and its color profile.
+    if options.profile.is_none()
+        && options.recipe.is_none()
+        && (!args.base64 || args.tier.is_some() || args.prefer_raw || args.uncropped)
+    {
+        return catalog_preview(service, args);
+    }
+    let request = Request::parse(options)?;
+    if args.detail_out.is_some() && request.profile != AiProxyProfile::AiDetail {
+        return Err(error(
+            "E_INVALID",
+            "--detail-out requires --profile ai-detail",
+        ));
+    }
+    let outputs = Outputs::new(args.out.as_deref(), args.detail_out.as_deref())?;
+    let rendered = request.render(service, options)?;
+    outputs.publish(&rendered.jpeg, rendered.detail_crop_jpeg.as_deref())?;
+    let mut payload = json!({
+        "id": options.id,
+        "profile": request.profile.as_str(),
         "source_kind": rendered.source_kind,
-        "out": out.map(|p| p.to_string_lossy().into_owned()),
-        "detail_out": detail_out.filter(|_| rendered.detail_crop_jpeg.is_some()).map(|p| p.to_string_lossy().into_owned()),
+        "compare_before": options.compare_before,
+        "out": args.out.as_deref().map(Path::to_string_lossy),
+        "detail_out": args.detail_out.as_deref().map(Path::to_string_lossy),
+        "mime": "image/jpeg",
         "width": rendered.width,
         "height": rendered.height,
         "bytes": rendered.jpeg.len(),
         "analysis": rendered.analysis,
-    })))
+    });
+    if args.base64 {
+        payload["base64"] = Value::String(encode_base64(&rendered.jpeg));
+        if let (Some(bytes), Some((width, height))) =
+            (&rendered.detail_crop_jpeg, rendered.detail_crop_size)
+        {
+            payload["detail_crop"] = json!({
+                "mime": "image/jpeg",
+                "width": width,
+                "height": height,
+                "bytes": bytes.len(),
+                "base64": encode_base64(bytes),
+            });
+        }
+    }
+    Ok(Some(payload))
 }
 
-pub fn run_contact_sheet(
+pub(crate) fn contact_sheet(
     service: &Service,
     ids_csv: &str,
     tile: u32,
     out: &Path,
-) -> Result<Value, CommandError> {
-    let ids: Vec<String> = ids_csv
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+) -> CliResult<Value> {
+    let ids: Vec<_> = ids_csv.split(',').map(|id| id.trim().to_owned()).collect();
+    if ids.iter().any(String::is_empty) || ids.len() > 16 {
+        return Err(error(
+            "E_INVALID",
+            "Expected 1 to 16 non-empty comma-separated asset IDs",
+        ));
+    }
+    let outputs = Outputs::new(Some(out), None)?;
     let (jpeg, width, height, manifest) = service.render_contact_sheet(&ids, tile)?;
-    fs::write(out, &jpeg).map_err(|err| CommandError {
-        code: "E_OPERATION",
-        message: format!("Cannot write {}: {err}", out.display()),
-    })?;
+    outputs.publish(&jpeg, None)?;
     Ok(json!({
         "out": out.to_string_lossy(),
         "width": width,
@@ -186,71 +202,43 @@ pub fn run_contact_sheet(
     }))
 }
 
-pub fn run_ai_context(
-    service: &Service,
-    id: &str,
-    profile_raw: &str,
-    source_raw: &str,
-    recipe_raw: Option<&str>,
-    compare_before: bool,
-    out_dir: &Path,
-) -> Result<Value, CommandError> {
-    let profile = AiProxyProfile::parse(profile_raw).ok_or_else(|| CommandError {
-        code: "E_INVALID",
-        message: format!(
-            "E_INVALID: Unknown --profile {profile_raw} (expected ai-triage, ai-edit, or ai-detail)"
-        ),
-    })?;
-    let source_mode = AiProxySource::parse(source_raw).ok_or_else(|| CommandError {
-        code: "E_INVALID",
-        message: format!(
-            "E_INVALID: Unknown --source {source_raw} (expected auto, raw, or embedded)"
-        ),
-    })?;
-    let sandbox_recipe = match recipe_raw {
-        Some(raw) => Some(parse_recipe_arg(raw)?),
-        None => None,
-    };
-    fs::create_dir_all(out_dir).map_err(|err| CommandError {
-        code: "E_OPERATION",
-        message: format!("Cannot create {}: {err}", out_dir.display()),
-    })?;
-
+pub(crate) fn context(service: &Service, options: &ProxyArgs, out_dir: &Path) -> CliResult<Value> {
+    let request = Request::parse(options)?;
+    let id = &options.id;
+    // Catalog IDs become filenames here. Do not allow a legacy/custom ID to
+    // introduce path separators, drive prefixes or alternate data streams.
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(error("E_INVALID", "Asset ID cannot be used as a filename"));
+    }
     let asset = service.execute("asset.get", json!({"id": id}))?;
-    let focus = service.execute("asset.focus", json!({"id": id})).ok();
-    let optical = service
-        .execute("edit.analyze", json!({"id": id}))
-        .ok()
-        .and_then(|v| v.get("optical").cloned());
-    let rendered = service.render_ai_proxy(
-        id,
-        profile,
-        source_mode,
-        sandbox_recipe.as_ref(),
-        compare_before,
-    )?;
-
-    let main_name = if compare_before {
-        format!("{id}_{}_compare.jpg", profile.as_str())
+    fs::create_dir_all(out_dir)
+        .map_err(|e| error("E_IO", format!("Cannot create {}: {e}", out_dir.display())))?;
+    let suffix = if options.compare_before {
+        "_compare"
     } else {
-        format!("{id}_{}.jpg", profile.as_str())
+        ""
     };
-    let main_path: PathBuf = out_dir.join(main_name);
-    fs::write(&main_path, &rendered.jpeg).map_err(|err| CommandError {
-        code: "E_OPERATION",
-        message: format!("Cannot write {}: {err}", main_path.display()),
-    })?;
-
-    let detail_path = if let Some(detail_bytes) = &rendered.detail_crop_jpeg {
-        let p = out_dir.join(format!("{id}_detail_1to1.jpg"));
-        fs::write(&p, detail_bytes).map_err(|err| CommandError {
-            code: "E_OPERATION",
-            message: format!("Cannot write {}: {err}", p.display()),
-        })?;
-        Some(p)
-    } else {
-        None
+    let main_path = out_dir.join(format!("{id}_{}{suffix}.jpg", request.profile.as_str()));
+    let detail_path = (request.profile == AiProxyProfile::AiDetail)
+        .then(|| out_dir.join(format!("{id}_detail_1to1{suffix}.jpg")));
+    let outputs = Outputs::new(Some(&main_path), detail_path.as_deref())?;
+    let mut warnings = Vec::new();
+    let mut optional = |command: &str| {
+        service
+            .execute(command, json!({"id": id}))
+            .unwrap_or_else(|e| {
+                warnings.push(json!({"command": command, "code": e.code}));
+                Value::Null
+            })
     };
+    let focus = optional("asset.focus");
+    let optical = optional("edit.analyze")["optical"].take();
+    let rendered = request.render(service, options)?;
+    outputs.publish(&rendered.jpeg, rendered.detail_crop_jpeg.as_deref())?;
 
     Ok(json!({
         "asset": {
@@ -269,15 +257,16 @@ pub fn run_ai_context(
         "focus": focus,
         "analysis": rendered.analysis,
         "optical": optical,
+        "warnings": warnings,
         "proxy": {
-            "profile": profile.as_str(),
+            "profile": request.profile.as_str(),
             "source_kind": rendered.source_kind,
-            "compare_before": compare_before,
+            "compare_before": options.compare_before,
             "path": main_path.to_string_lossy(),
             "width": rendered.width,
             "height": rendered.height,
             "bytes": rendered.jpeg.len(),
-            "detail_path": detail_path.map(|p| p.to_string_lossy().into_owned()),
+            "detail_path": detail_path.as_deref().map(Path::to_string_lossy),
             "detail_size": rendered.detail_crop_size,
         }
     }))

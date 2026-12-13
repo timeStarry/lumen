@@ -1,3 +1,4 @@
+import { browserCullMarks } from './library/cull-snapshot';
 import {
   formatDurationSeconds,
   histogramFromPixels,
@@ -15,6 +16,7 @@ import {
   type Flag,
   type SmartCollectionRules,
 } from './model';
+import { applyBrowserMarks } from './library/marks';
 import { browserAssetFacets, browserAssetList } from './workspace';
 import type { AiPacksSnapshot, AiPackView } from './api';
 import {
@@ -37,6 +39,16 @@ const demoCollections = new Map<string, Collection>();
 const demoCollectionItems = new Map<string, Set<string>>();
 const demoSnapshots = new Map<string, EditSnapshot>();
 const demoPresets = new Map<string, EditPreset>();
+interface BatchItem {
+  id: string;
+  beforeEdit: EditRecipe | null;
+  beforeCrop: Crop | null;
+  after: string;
+}
+function editFingerprint(asset: Asset) {
+  return JSON.stringify([asset.edit ?? null, asset.crop ?? null]);
+}
+
 const demoBatches = new Map<
   string,
   {
@@ -45,7 +57,7 @@ const demoBatches = new Map<
     source: 'user' | 'auto' | 'ai';
     undone: boolean;
     created_at: string;
-    items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }>;
+    items: BatchItem[];
   }
 >();
 
@@ -443,6 +455,7 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       );
       result = {
         ids: listed.items.map((item) => item.id),
+        ...(params.include_companions === true ? { companions: {} } : {}),
         total: listed.total,
         file_total: listed.file_total ?? listed.total,
       };
@@ -491,17 +504,15 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       autoSyncDemoSidecar(asset);
       result = { ...asset };
       break;
+    case 'asset.cull_marks':
+      result = browserCullMarks(assets, params);
+      break;
     case 'asset.mark_batch': {
       const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
       const targets = ids.map((id) => assets.get(id));
       if (!ids.length || targets.some((target) => !target)) throw new Error('图片不存在。');
-      for (const target of targets) {
-        if (params.rating !== undefined) target!.rating = Number(params.rating);
-        if (params.flag !== undefined) target!.flag = params.flag as Flag;
-        if (params.color_label !== undefined) target!.color_label = params.color_label as ColorLabel;
-        autoSyncDemoSidecar(target!);
-      }
-      result = { updated: ids.length };
+      result = applyBrowserMarks(targets as Asset[], params);
+      for (const target of targets) autoSyncDemoSidecar(target!);
       break;
     }
     case 'collection.list': {
@@ -643,29 +654,50 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
     }
     case 'asset.trash': {
       // Browser files cannot be deleted; the demo only takes them out of its catalog.
+      if ('expected_flag' in params && params.expected_flag !== 'reject')
+        throw new Error('E_INVALID: 淘汰标记条件无效。');
       const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
+      const reviewed = params.expected_members as Record<string, unknown> | undefined;
+      if ('expected_members' in params && (!reviewed || ids.some((id) => {
+        const group = reviewed[id];
+        // The browser catalog has no filesystem pairs.
+        return !Array.isArray(group) || group.length !== 1 || group[0] !== id;
+      }))) throw new Error('E_CONFLICT: 照片清单已变化，请重新核对。');
       const trashed: string[] = [];
+      const failed = [];
+      const tokens: Record<string, string> = {};
       for (const id of ids) {
         const target = assets.get(id);
         if (!target) continue;
-        browserTrash.set(id, target);
+        if (params.expected_flag === 'reject' && target.flag !== 'reject') {
+          failed.push({ id, message: 'E_CONFLICT: 淘汰标记已更改，已保留该文件。' });
+          continue;
+        }
+        const token = String(++trashSequence);
+        tokens[id] = token;
+        browserTrash.set(id, { asset: target, token });
         assets.delete(id);
         trashed.push(id);
       }
-      result = { trashed, failed: [] };
+      result = { trashed, tokens, failed };
       break;
     }
     case 'asset.restore': {
       const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
       const restored: string[] = [];
+      const expected = params.expected as Record<string, string> | undefined;
+      const failed = [];
       for (const id of ids) {
         const target = browserTrash.get(id);
-        if (!target) continue;
-        assets.set(id, target);
+        if (!target || (expected && expected[id] !== target.token)) {
+          failed.push({ id, message: 'E_CONFLICT: 移除记录已改变。' });
+          continue;
+        }
+        assets.set(id, target.asset);
         browserTrash.delete(id);
         restored.push(id);
       }
-      result = { restored, failed: [] };
+      result = { restored, failed };
       break;
     }
     case 'asset.crop': {
@@ -892,20 +924,18 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
     case 'edit.batch_auto': {
       const ids = Array.isArray(params.ids) ? (params.ids as string[]) : [];
       const batchId = crypto.randomUUID();
-      const items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }> = [];
+      const items: BatchItem[] = [];
       const skipped: string[] = [];
-      for (const targetId of [...new Set(ids)]) {
+      if (ids.some((id) => !assets.has(id))) throw new Error('E_NOT_FOUND: 图片不存在。');
+      for (const targetId of new Set(ids)) {
         const target = assets.get(targetId);
         if (!target) throw new Error(`图片 ${targetId} 不存在。`);
         if (target.kind === 'video') {
           skipped.push(targetId);
           continue;
         }
-        items.push({
-          id: targetId,
-          beforeEdit: target.edit ? normalizeRecipe(target.edit) : null,
-          beforeCrop: target.crop ? { ...target.crop } : null,
-        });
+        const beforeEdit = target.edit ? normalizeRecipe(target.edit) : null;
+        const beforeCrop = target.crop ? { ...target.crop } : null;
         const next = normalizeRecipe(target.edit, target.crop);
         next.tone.exposure = 0.25;
         next.tone.contrast = 12;
@@ -913,6 +943,7 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         target.edit = serializeRecipeForApi(next);
         target.crop = target.edit?.geometry.crop ?? null;
         target.has_edits = Boolean(target.edit || target.crop);
+        items.push({id: targetId, beforeEdit, beforeCrop, after: editFingerprint(target)});
         autoSyncDemoSidecar(target);
       }
       if (items.length) {
@@ -935,18 +966,17 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         ? normalizeRecipe(params.recipe as Partial<EditRecipe>)
         : null;
       const batchId = crypto.randomUUID();
-      const items: Array<{ id: string; beforeEdit: EditRecipe | null; beforeCrop: Crop | null }> = [];
+      const items: BatchItem[] = [];
       const skipped: string[] = [];
-      for (const id of ids) {
-        const target = assets.get(id);
-        if (!target) continue;
+      if (ids.some((id) => !assets.has(id))) throw new Error('E_NOT_FOUND: 图片不存在。');
+      for (const id of new Set(ids)) {
+        const target = assets.get(id)!;
         if (target.kind === 'video') {
           skipped.push(id);
           continue;
         }
         const beforeEdit = target.edit ? normalizeRecipe(target.edit) : null;
         const beforeCrop = target.crop ? { ...target.crop } : null;
-        items.push({ id, beforeEdit, beforeCrop });
         let next: EditRecipe | null = null;
         if (params.recipe === null) {
           next = secs.length
@@ -974,6 +1004,7 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         target.edit = next;
         target.crop = next?.geometry.crop ?? null;
         target.has_edits = Boolean(next || target.crop);
+        items.push({id, beforeEdit, beforeCrop, after: editFingerprint(target)});
         autoSyncDemoSidecar(target);
       }
       if (items.length) {
@@ -1145,10 +1176,15 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
       const entry = demoBatches.get(batchId);
       if (!entry) throw new Error('E_NOT_FOUND: Edit batch does not exist');
       if (entry.undone) throw new Error('E_CONFLICT: Edit batch has already been undone');
-      let restored = 0;
       for (const item of entry.items) {
         const target = assets.get(item.id);
-        if (!target) continue;
+        if (!target) throw new Error('E_NOT_FOUND: 批次中的照片已移除。');
+        if (editFingerprint(target) !== item.after)
+          throw new Error('E_CONFLICT: 批次中的照片有更新的编辑，已保留这些修改。');
+      }
+      let restored = 0;
+      for (const item of entry.items) {
+        const target = assets.get(item.id)!;
         target.edit = item.beforeEdit;
         target.crop = item.beforeCrop;
         target.has_edits = Boolean(item.beforeEdit || item.beforeCrop);
@@ -1570,7 +1606,8 @@ function browserStats(items: Asset[]) {
   };
 }
 
-const browserTrash = new Map<string, Asset>();
+const browserTrash = new Map<string, { asset: Asset; token: string }>();
+let trashSequence = 0;
 let demoXmpAutoWrite = true;
 const demoSidecars = new Map<
   string,

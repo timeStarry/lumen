@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_PACKAGES = {
     "neb-app", "neb-cli", "neb-core", "neb-ingest", "neb-service", "neb-storage"
 }
-MINIMUM_COUNTS = {"rust_passed": 380, "ui_unit": 230, "edge_workflows": 175}
+MINIMUM_COUNTS = {"rust_passed": 734, "ui_unit": 395, "edge_workflows": 343}
 PASSING_CHECKS = (
     "clippy", "fmt", "tsc", "production_build", "windows_release_and_nsis"
 )

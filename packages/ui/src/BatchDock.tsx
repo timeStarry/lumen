@@ -176,6 +176,7 @@ export default function BatchDock(props: {
                     type="button"
                     role="menuitem"
                     class="batch-popover-item"
+                    disabled={props.autoBusy}
                     onClick={() => {
                       setOpenMenu(null);
                       props.onPasteEdits!();
@@ -190,6 +191,7 @@ export default function BatchDock(props: {
                     type="button"
                     role="menuitem"
                     class="batch-popover-item"
+                    disabled={props.autoBusy}
                     onClick={() => {
                       setOpenMenu(null);
                       props.onResetEdits!();

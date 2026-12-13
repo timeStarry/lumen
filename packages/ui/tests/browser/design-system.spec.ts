@@ -41,6 +41,8 @@ test('the rail lists library, import and locations in that order, settings at th
 }) => {
   await page.goto('/');
   const rail = page.getByRole('navigation', { name: '主导航' });
+  // The manager loads on demand. evaluateAll resolves to [] before it mounts.
+  await expect(rail.getByRole('button', { name: '设置', exact: true })).toBeVisible();
   const names = await rail
     .getByRole('button')
     .evaluateAll((buttons) =>

@@ -1,9 +1,13 @@
 import type { AssetListOptions, FlagFilter, Library, LibraryStats, StatsBin } from './model';
-import { availabilityPresentation, isRemoteLibrary } from './workspace';
+import { availabilityPresentation } from './workspace';
+import { addOverviewFilter, afterManualFilter, conflictsWithReview } from './overview-selection';
+
+import { isSharePath, networkLibrary } from './network-path';
 
 export type OverviewPick = {
   label: string;
   options: Partial<AssetListOptions>;
+  parts?: OverviewPick[];
 };
 
 export interface OverviewFilterPatch {
@@ -41,7 +45,7 @@ export interface FunnelSegment {
 }
 
 export interface LibrarySourceBadge {
-  label: '外接盘' | 'WebDAV' | 'S3' | '本机目录';
+  label: '外接盘' | 'WebDAV' | 'S3' | '本机目录' | '网络文件夹';
   tone: 'neutral' | 'info' | 'warn';
   icon: 'usb' | 'cloud' | 'folder';
 }
@@ -49,6 +53,7 @@ export interface LibrarySourceBadge {
 export interface LibrariesSummary {
   total: number;
   online: number;
+  unchecked: number;
   offline: number;
   removable: number;
   remote: number;
@@ -256,11 +261,15 @@ function buildMonthBuckets(
 
   const buckets: TimelineBucket[] = [];
   const meta: { index: number; year: number; month: number }[] = [];
+  // An outlier EXIF year must not produce tens of thousands of empty months.
+  const sparse = (endY - startY) * 12 + endM - startM > 240
+    ? [...monthCounts.keys()].sort() : undefined;
 
   let y = startY;
   let m = startM;
   let index = 0;
-  while (y < endY || (y === endY && m <= endM)) {
+  while (sparse ? index < sparse.length : y < endY || (y === endY && m <= endM)) {
+    if (sparse) [y, m] = sparse[index].split('-').map(Number);
     const ym = `${y}-${String(m).padStart(2, '0')}`;
     const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
     buckets.push({
@@ -321,9 +330,12 @@ function buildMonthBuckets(
  * Adaptive capture timeline bucketing:
  * - <= 60 calendar days: daily buckets
  * - 61..=540 calendar days: ISO Monday–Sunday weekly buckets
- * - > 540 calendar days: continuous monthly buckets
+ * - > 540 calendar days: monthly buckets (occupied months only for spans over 20 years)
  */
-export function buildTimelineBuckets(days: { day: string; count: number }[]): {
+export function buildTimelineBuckets(
+  days: LibraryStats['days'],
+  overlaps?: LibraryStats['timeline_overlaps'],
+): {
   granularity: TimelineGranularity;
   buckets: TimelineBucket[];
 } {
@@ -338,10 +350,18 @@ export function buildTimelineBuckets(days: { day: string; count: number }[]): {
   if (spanDays <= 60) {
     return { granularity: 'day', buckets: buildDayBuckets(byUtc, firstUtc, lastUtc) };
   }
-  if (spanDays <= 540) {
-    return { granularity: 'week', buckets: buildWeekBuckets(byUtc, firstUtc, lastUtc) };
+  const granularity = spanDays <= 540 ? 'week' : 'month';
+  const buckets = (granularity === 'week' ? buildWeekBuckets : buildMonthBuckets)(
+    byUtc,
+    firstUtc,
+    lastUtc,
+  );
+  const duplicates = overlaps?.[granularity];
+  if (duplicates) {
+    for (const bucket of buckets)
+      bucket.count = Math.max(0, bucket.count - (duplicates[bucket.key] ?? 0));
   }
-  return { granularity: 'month', buckets: buildMonthBuckets(byUtc, firstUtc, lastUtc) };
+  return { granularity, buckets };
 }
 
 export function granularityLabel(granularity: TimelineGranularity): string {
@@ -370,10 +390,10 @@ export function formatStorageBytes(bytes: number): string {
 export function formatSharePercent(count: number, total: number): string {
   if (!Number.isFinite(count) || !Number.isFinite(total) || total <= 0 || count <= 0) return '0%';
   if (count >= total) return '100%';
-  const raw = (count / total) * 100;
-  if (raw < 1) return '<1%';
-  if (raw > 99) return '99%';
-  return `${Math.round(raw)}%`;
+  const tenths = Math.round((count * 1000) / total);
+  if (tenths === 0) return '<0.1%';
+  if (tenths === 1000) return '>99.9%';
+  return `${tenths / 10}%`;
 }
 
 export function pickRatePercent(stats: Pick<LibraryStats, 'photos' | 'picks'>): number {
@@ -398,25 +418,25 @@ export function cullFunnelSegments(stats: LibraryStats): FunnelSegment[] {
       count: stats.picks,
       widthPercent: width(stats.picks),
       shareLabel: formatSharePercent(stats.picks, stats.photos),
-      pick: { label: '留用', options: { flag: 'pick' } },
+      pick: { label: '留用', options: { review_state: 'pick' } },
     },
     {
       key: 'rated',
       tone: 'rated',
-      label: '已评星',
+      label: '已评星，未打旗',
       count: stats.rated,
       widthPercent: width(stats.rated),
       shareLabel: formatSharePercent(stats.rated, stats.photos),
-      pick: { label: '已评星，未打旗', options: { flag: 'none', rating: 1 } },
+      pick: { label: '已评星，未打旗', options: { review_state: 'rated' } },
     },
     {
       key: 'unprocessed',
       tone: 'unseen',
-      label: '未处理',
+      label: '未标记',
       count: stats.unprocessed,
       widthPercent: width(stats.unprocessed),
       shareLabel: formatSharePercent(stats.unprocessed, stats.photos),
-      pick: { label: '未处理', options: { flag: 'none', rating_max: 0 } },
+      pick: { label: '未标记', options: { review_state: 'unmarked' } },
     },
     {
       key: 'reject',
@@ -425,7 +445,7 @@ export function cullFunnelSegments(stats: LibraryStats): FunnelSegment[] {
       count: stats.rejects,
       widthPercent: width(stats.rejects),
       shareLabel: formatSharePercent(stats.rejects, stats.photos),
-      pick: { label: '淘汰', options: { flag: 'reject' } },
+      pick: { label: '淘汰', options: { review_state: 'reject' } },
     },
   ];
 }
@@ -451,30 +471,34 @@ export function statsBinItems(
 }
 
 export function librarySourceBadge(
-  library: Pick<Library, 'source_kind' | 'removable'>,
+  library: Pick<Library, 'source_kind' | 'removable'> & Partial<Pick<Library, 'root' | 'network_path'>>,
 ): LibrarySourceBadge {
   if (library.source_kind === 'webdav') return { label: 'WebDAV', tone: 'info', icon: 'cloud' };
   if (library.source_kind === 's3') return { label: 'S3', tone: 'info', icon: 'cloud' };
+  if (library.network_path || isSharePath(library.root)) return { label: '网络文件夹', tone: 'info', icon: 'folder' };
   if (library.removable) return { label: '外接盘', tone: 'warn', icon: 'usb' };
   return { label: '本机目录', tone: 'neutral', icon: 'folder' };
 }
 
 export function summarizeLibraries(libraries: Library[]): LibrariesSummary {
   let online = 0;
+  let unchecked = 0;
   let offline = 0;
   let removable = 0;
   let remote = 0;
   let totalPhotos = 0;
   for (const library of libraries) {
-    if (availabilityPresentation(library).usable) online++;
-    else offline++;
+    if (!availabilityPresentation(library).usable) offline++;
+    else if ((library.availability ?? (library.connected ? 'online' : 'unchecked')) === 'online') online++;
+    else unchecked++;
     if (library.removable) removable++;
-    if (isRemoteLibrary(library)) remote++;
+    if (networkLibrary(library)) remote++;
     totalPhotos += library.asset_count ?? 0;
   }
   return {
     total: libraries.length,
     online,
+    unchecked,
     offline,
     removable,
     remote,
@@ -490,6 +514,7 @@ export function summarizeLibraries(libraries: Library[]): LibrariesSummary {
 export function resolveOverviewPick(
   pick: OverviewPick,
   currentExtra?: OverviewPick,
+  scope?: AssetListOptions,
 ): OverviewFilterPatch {
   const opts = pick.options;
   const keys = (Object.keys(opts) as (keyof AssetListOptions)[]).filter(
@@ -499,7 +524,10 @@ export function resolveOverviewPick(
   if (keys.length === 1 && keys[0] === 'flag' && opts.flag) {
     return {
       flag: opts.flag,
-      extra: currentExtra?.options.flag !== undefined ? null : undefined,
+      extra:
+        currentExtra?.options.flag !== undefined
+          ? (afterManualFilter(currentExtra, 'flag') ?? null)
+          : undefined,
     };
   }
   if (keys.length === 1 && keys[0] === 'camera' && opts.camera !== undefined) {
@@ -508,20 +536,23 @@ export function resolveOverviewPick(
   if (keys.length === 1 && keys[0] === 'lens' && opts.lens !== undefined) {
     return { lens: opts.lens };
   }
-  if (
-    keys.length > 0 &&
-    keys.every((key) => key === 'captured_from' || key === 'captured_to')
-  ) {
+  if (keys.length > 0 && keys.every((key) => key === 'captured_from' || key === 'captured_to')) {
     return {
-      capturedFrom: opts.captured_from ?? '',
-      capturedTo: opts.captured_to ?? '',
+      capturedFrom:
+        scope?.captured_from && scope.captured_from > (opts.captured_from ?? '')
+          ? scope.captured_from
+          : (opts.captured_from ?? ''),
+      capturedTo:
+        scope?.captured_to && (!opts.captured_to || scope.captured_to < opts.captured_to)
+          ? scope.captured_to
+          : (opts.captured_to ?? ''),
     };
   }
 
   return {
     ...(opts.flag !== undefined ? { flag: 'any' as const } : {}),
     ...(opts.rating !== undefined || opts.rating_max !== undefined ? { rating: 0 } : {}),
-    extra: pick,
+    extra: addOverviewFilter(currentExtra, pick, scope),
   };
 }
 
@@ -534,6 +565,7 @@ export function shouldClearExtraOnManualFilter(
   changed: 'flag' | 'rating',
 ): boolean {
   if (!extra) return false;
+  if (conflictsWithReview(extra.options.review_state, changed)) return true;
   if (changed === 'flag') return extra.options.flag !== undefined;
   return extra.options.rating !== undefined || extra.options.rating_max !== undefined;
 }

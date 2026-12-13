@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { emit, listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { demoCommand } from './demo';
-import type { AssetListOptions, Volume } from './model';
+import type { Volume } from './model';
 import { createPreviewScheduler, type PreviewRequestOptions } from './concurrency';
 
 export const desktop = isTauri();
@@ -14,7 +14,9 @@ export function execute<T>(
   options: PreviewRequestOptions = {},
 ): Promise<T> {
   const run = () =>
-    desktop ? invoke<T>('execute', { command, params }) : demoCommand<T>(command, params);
+    desktop
+      ? invoke<T>('execute', { command, params })
+      : import('./demo').then(({ demoCommand }) => demoCommand<T>(command, params));
   return command === 'asset.preview' ? schedulePreview(run, options) : run();
 }
 export async function chooseDirectory(title: string, defaultPath?: string): Promise<string | null> {
@@ -67,10 +69,7 @@ export async function chooseImage(): Promise<string | null> {
   });
   return typeof selected === 'string' ? selected : null;
 }
-export interface ViewerQueueContext {
-  library_id: string;
-  options: AssetListOptions;
-}
+export type ViewerQueueContext = import('./library/viewer-opening').ViewerQueue;
 export function openViewerWindow(
   assetId: string,
   assetIds: string[],
@@ -155,10 +154,32 @@ export function writePregenerate(value: boolean) {
     /* The preference remains effective for this session. */
   }
 }
-/** Starts (or restarts) background rendering of one grid tier for a library's local photos. */
-export function pregeneratePreviews(libraryId: string, tier: string): Promise<void> {
-  if (!desktop || !readPregenerate()) return Promise.resolve();
-  return invoke('pregenerate_previews', { libraryId, tier });
+export interface PregenerateProgress {
+  job_id: string;
+  library_id: string;
+  status: 'running' | 'completed' | 'cancelled' | 'skipped' | 'failed';
+  processed: number;
+  total: number;
+  rendered: number;
+  cached: number;
+  failed: number;
+  skipped: number;
+  cancelled: boolean;
+  skip_reason: 'memory_only' | 'no_local_assets' | null;
+  error: string | null;
+}
+/** Resolves with the terminal report. The caller applies the automatic-scan preference. */
+export function pregeneratePreviews(
+  libraryId: string,
+  tier: string,
+  jobId: string,
+): Promise<PregenerateProgress> {
+  if (!desktop) return Promise.reject(new Error('此功能需要 Lumen 桌面版。'));
+  return invoke('pregenerate_previews', { libraryId, tier, jobId });
+}
+export function cancelPregeneration(jobId: string): Promise<boolean> {
+  if (!desktop) return Promise.resolve(false);
+  return invoke('cancel_pregeneration', { jobId });
 }
 const WATCH_KEY = 'nebulume.watch-libraries';
 /** Automatic re-indexing when local library folders change; on unless turned off. */
@@ -187,6 +208,9 @@ export interface CliStatus {
   binary_path: string | null;
   bin_dir: string | null;
   on_path: boolean;
+  path_registered?: boolean;
+  review_identifier?: string;
+  command_prefix?: string | null;
   version: string | null;
   command_name: string;
   data_dir: string;
@@ -223,8 +247,7 @@ export async function takePendingImport(): Promise<ImportSourceRequest | null> {
 export function broadcastAiPacksChanged(snapshot: AiPacksSnapshot): void {
   window.dispatchEvent(new CustomEvent(AI_PACKS_CHANGED_EVENT, { detail: snapshot }));
   if (desktop) {
-    void import('@tauri-apps/api/event')
-      .then(({ emit }) => emit(AI_PACKS_CHANGED_EVENT, snapshot))
+    void emit(AI_PACKS_CHANGED_EVENT, snapshot)
       .catch(() => undefined);
   }
 }
@@ -245,12 +268,9 @@ export function subscribeAiPacksChanged(handler: (snapshot: AiPacksSnapshot) => 
   let unlistenTauri: (() => void) | null = null;
   let active = true;
   if (desktop) {
-    void import('@tauri-apps/api/event')
-      .then(({ listen }) =>
-        listen<AiPacksSnapshot>(AI_PACKS_CHANGED_EVENT, (event) => {
-          if (active && event.payload) handler(event.payload);
-        }),
-      )
+    void listen<AiPacksSnapshot>(AI_PACKS_CHANGED_EVENT, (event) => {
+      if (active && event.payload) handler(event.payload);
+    })
       .then((unlisten) => {
         if (!active) safeUnlisten(unlisten);
         else unlistenTauri = unlisten;
@@ -267,8 +287,6 @@ export function subscribeAiPacksChanged(handler: (snapshot: AiPacksSnapshot) => 
 export async function requestOpenAiSettingsInManager(): Promise<void> {
   if (!desktop) return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const { emit } = await import('@tauri-apps/api/event');
     await invoke('show_manager');
     await emit(AI_OPEN_SETTINGS_EVENT, { hash: '#settings-ai' });
   } catch {
@@ -341,71 +359,26 @@ export interface PrepareSuperResBaseResult {
   fallback_reason?: string | null;
 }
 
-const DEMO_SKILL_MD = `# Lumen AI Editing & Culling CLI Guide (\`lumen-cli\`)
-
-> Self-Bootstrap: Run \`lumen-cli skill\` anytime to print the full embedded workflow guide.
-
-- \`lumen-cli info\` — Inspect runtime capabilities
-- \`lumen-cli ai-context --id <id> --profile ai-edit --out-dir ./tmp-ai\` — Metadata + optical diagnostics + ~80KB sRGB proxy
-- \`lumen-cli auto --id <id> --actions all --style natural --strength 80 --dry-run\` — Built-in intelligent auto-edit baseline
-- \`lumen-cli contact-sheet --ids <id1,id2,...> --tile 384 --out ./tmp-ai/sheet.jpg\` — Up to 16 numbered sRGB tiles
-- \`lumen-cli preview --id <id> --profile ai-edit --recipe '<json>' --compare-before --out ./tmp-ai/verify.jpg\` — Zero-side-effect sandbox preview
-- \`lumen-cli run edit.batch_apply --json '{"ids":[...],"patch":{...},"source":"ai"}'\` — Atomic batch edit (undoable via \`edit.batch_undo\`)
-`;
-
-let demoCliOnPath = false;
-
-function buildDemoCliStatus(): CliStatus {
-  const cmd = demoCliOnPath ? 'lumen-cli' : '"C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe"';
-  return {
-    bundled: true,
-    binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
-    bin_dir: 'C:\\Users\\demo\\AppData\\Local\\Lumen',
-    on_path: demoCliOnPath,
-    version: 'lumen-cli 0.3.1',
-    command_name: 'lumen-cli',
-    data_dir: 'C:\\Users\\demo\\AppData\\Local\\app.nebulume.desktop',
-    skill_markdown: DEMO_SKILL_MD,
-    agent_prompt: `请使用 Lumen 内置的无损修图 CLI（\`${cmd}\`）协助我管理、选片或无损调色。开始前请先运行 \`${cmd} skill\` 读取完整命令规范。`,
-  };
+function cliCommand<T>(command: string, params?: Record<string, unknown>): Promise<T> {
+  if (!desktop) return Promise.reject(new Error('命令行工具需要 Lumen 桌面版。'));
+  return invoke<T>(command, params);
 }
 
 export function getCliStatus(): Promise<CliStatus> {
-  if (!desktop) return Promise.resolve(buildDemoCliStatus());
-  return invoke<CliStatus>('cli_status');
+  return cliCommand('cli_status');
 }
-
 export function installCliToPath(): Promise<CliStatus> {
-  if (!desktop) {
-    demoCliOnPath = true;
-    return Promise.resolve(buildDemoCliStatus());
-  }
-  return invoke<CliStatus>('cli_install_path');
+  return cliCommand('cli_install_path');
 }
-
 export function uninstallCliFromPath(): Promise<CliStatus> {
-  if (!desktop) {
-    demoCliOnPath = false;
-    return Promise.resolve(buildDemoCliStatus());
-  }
-  return invoke<CliStatus>('cli_uninstall_path');
+  return cliCommand('cli_uninstall_path');
 }
-
 export function probeCli(): Promise<CliProbeResult> {
-  if (!desktop) {
-    return Promise.resolve({
-      ok: true,
-      binary_path: 'C:\\Users\\demo\\AppData\\Local\\Lumen\\lumen-cli.exe',
-      latency_ms: 14,
-      version: 'lumen-cli 0.3.1',
-      summary: 'CLI 通道正常（响应 14 ms）',
-    });
-  }
-  return invoke<CliProbeResult>('cli_probe');
+  return cliCommand('cli_probe');
 }
 
 export async function chooseSkillExportPath(): Promise<string | null> {
-  if (!desktop) return 'LUMEN-SKILL.md';
+  if (!desktop) return null;
   return save({
     title: '导出 Lumen Agent Skill 指南',
     defaultPath: 'LUMEN-SKILL.md',
@@ -414,8 +387,7 @@ export async function chooseSkillExportPath(): Promise<string | null> {
 }
 
 export function exportCliSkill(path: string): Promise<string> {
-  if (!desktop) return Promise.resolve(path);
-  return invoke<string>('cli_export_skill', { path });
+  return cliCommand('cli_export_skill', { path });
 }
 
 export async function chooseModelFile(packName: string): Promise<string | null> {
@@ -503,7 +475,6 @@ export async function prepareSuperResBase(
     }
     return res;
   }
-  const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen<SuperResProgressEvent>('super-res-progress', (event) => {
     if (event.payload?.job_id === request.job_id) {
       onProgress?.(event.payload);

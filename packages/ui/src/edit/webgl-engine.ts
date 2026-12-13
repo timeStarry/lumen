@@ -32,6 +32,14 @@ export interface RenderParams {
   maskOverlayId?: string | null;
 }
 
+/** Borrowed until the next render. Both displays share one GPU readback. */
+export interface DevelopedSurface {
+  width: number;
+  height: number;
+  data: Uint8Array | Uint8ClampedArray;
+  bottomUp: boolean;
+}
+
 export interface LiveHistogram {
   red: number[];
   green: number[];
@@ -1424,7 +1432,10 @@ export class EditWebglEngine {
    * full-frame (cropped) image. Completely decoupled from display zoom, split compare, showBefore,
    * clipping zebra overlay, threshold masks, and crop preview mode.
    */
-  public computeLiveHistogram(recipeOverride?: EditRecipe): LiveHistogram | null {
+  public computeLiveHistogram(
+    recipeOverride?: EditRecipe,
+    onSurface?: (surface: DevelopedSurface) => void,
+  ): LiveHistogram | null {
     const recipe = recipeOverride ?? this.lastRenderArgs?.params.recipe;
     if (!this.sourceImage || !recipe) {
       return null;
@@ -1447,6 +1458,7 @@ export class EditWebglEngine {
           } finally {
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           }
+          onSurface?.({ width: hw, height: hh, data: this.histPixels, bottomUp: true });
           return computeHistogramFromRgba(this.histPixels);
         }
       } catch {
@@ -1463,6 +1475,7 @@ export class EditWebglEngine {
       }
       this.renderCanvas2dToContext(this.histCtx, hw, hh, histParams);
       const data = this.histCtx.getImageData(0, 0, hw, hh).data;
+      onSurface?.({ width: hw, height: hh, data, bottomUp: false });
       return computeHistogramFromRgba(data);
     } catch {
       return null;

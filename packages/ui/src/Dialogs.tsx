@@ -1,8 +1,7 @@
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Show, createSignal, createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
 import { chooseDirectory, desktop, execute } from './api';
 import {
   errorMessage,
-  type FingerprintStatus,
   type Library,
   type StorageCheck,
   type StorageConfig,
@@ -18,8 +17,11 @@ import {
 import Icon from './Icon';
 import TlsCertificatePanel from './TlsCertificatePanel';
 import StorageError from './StorageError';
+import { safeStorageMessage } from './storage-error';
+import { sameStorageLocation } from './storage-location';
 import FingerprintControl from './FingerprintControl';
-import { Banner, FieldHint, Select } from './ui';
+import type { FingerprintJob } from './library/index-job';
+import { Banner, Button, Dialog, FieldHint, Select } from './ui';
 
 export function Modal(props: {
   title: string;
@@ -109,7 +111,7 @@ export function LibraryDialog(props: {
   existing?: Library;
   onClose: () => void;
   onAdded: (library: Library, bindingChanged?: boolean) => void;
-  onFingerprintStatus?: (status: FingerprintStatus) => void;
+  fingerprint: FingerprintJob;
 }) {
   const [name, setName] = createSignal(
     props.existing?.name ||
@@ -152,9 +154,13 @@ export function LibraryDialog(props: {
   const [pair, setPair] = createSignal(
     props.existing ? !!props.existing.pair_raw_jpeg : readLastPairRawJpeg(),
   );
-  const [syncPolicy, setSyncPolicy] = createSignal<LibrarySyncPolicy>(
-    props.existing ? readLibrarySyncPolicy(props.existing.id) : 'auto',
-  );
+  const policyByType: Record<'local' | 'remote', LibrarySyncPolicy> = {
+    local: 'auto', remote: 'manual',
+  };
+  if (props.existing) {
+    policyByType[sourceType()] = readLibrarySyncPolicy(props.existing.id, undefined, initialIsRemote);
+  }
+  const [syncPolicy, setSyncPolicy] = createSignal<LibrarySyncPolicy>(policyByType[sourceType()]);
   const [confirmBinding, setConfirmBinding] = createSignal(false);
   const bindingChanged = () =>
     !!props.existing &&
@@ -251,6 +257,7 @@ export function LibraryDialog(props: {
               ]}
               onChange={(value) => {
                 setSourceType(value as 'local' | 'remote');
+                setSyncPolicy(policyByType[sourceType()]);
                 setConfirmBinding(false);
                 setError('');
               }}
@@ -344,7 +351,7 @@ export function LibraryDialog(props: {
           合并显示 RAW + JPEG
         </label>
         <p class="field-help">
-          同目录内各有一份的同名 RAW 与 JPEG 合并为一项，评级与裁剪分别保存。
+          同目录、同名且来自同次导入的 RAW 与 JPEG 合为一张。直接扫描的文件也可互相配对。配对后同步标记和移到废纸篓，编辑分别保存。
         </p>
         <Show when={desktop}>
           <label>
@@ -354,22 +361,26 @@ export function LibraryDialog(props: {
               value={syncPolicy()}
               disabled={busy()}
               options={[
-                { value: 'auto', label: '自动检测新文件（默认）' },
+                { value: 'auto', label: sourceType() === 'remote' ? '自动检测新文件' : '自动检测新文件（默认）' },
                 { value: 'on_open', label: '仅在打开或切换图库时检查' },
                 { value: 'manual', label: '仅手动点击扫描更新' },
               ]}
-              onChange={(value) => setSyncPolicy(value as LibrarySyncPolicy)}
+              onChange={(value) => {
+                policyByType[sourceType()] = value as LibrarySyncPolicy;
+                setSyncPolicy(policyByType[sourceType()]);
+              }}
             />
           </label>
           <p class="field-help">
-            基于目录修改时间戳快速识别新增或外部改动的照片，无改动时几乎不产生额外磁盘或网络开销。
+            {sourceType() === 'remote'
+              ? syncPolicy() === 'manual'
+                ? '远端图库默认手动更新。建立时会扫描一次，之后由你选择何时再次扫描。'
+                : '启用后，Lumen 会按所选方式访问远端目录，检查新增或变动的文件。'
+              : '通过目录修改时间检测新增或外部改动的照片。'}
           </p>
         </Show>
         <Show when={desktop && props.existing && !bindingChanged()}>
-          <FingerprintControl
-            libraryId={props.existing!.id}
-            onStatus={props.onFingerprintStatus}
-          />
+          <FingerprintControl library={props.existing!} job={props.fingerprint} />
         </Show>
         <Show when={bindingChanged()}>
           <Banner
@@ -465,11 +476,32 @@ export function ConfirmDialog(props: {
   );
 }
 
-export function StorageDialog(props: {
+interface StorageDialogProps {
   onClose: () => void;
   onAdded: (storage: StorageConfig, verified?: boolean) => void;
   existing?: StorageConfig;
+  sources?: StorageConfig[];
+}
+
+export function StorageDialog(props: StorageDialogProps) {
+  const [profile, setProfile] = createSignal({ existing: props.existing });
+  return (
+    <Show when={profile()} keyed>
+      {(current) => (
+        <StorageConnectionForm
+          {...props}
+          existing={current.existing}
+          onEditExisting={(source) => setProfile({ existing: source })}
+        />
+      )}
+    </Show>
+  );
+}
+
+function StorageConnectionForm(props: StorageDialogProps & {
+  onEditExisting: (source: StorageConfig) => void;
 }) {
+  const formId = createUniqueId();
   const [kind, setKind] = createSignal<'local' | 'webdav' | 's3'>(props.existing?.kind || 'webdav');
   const [name, setName] = createSignal(props.existing?.name || '');
   const [endpoint, setEndpoint] = createSignal(props.existing?.endpoint || '');
@@ -484,101 +516,190 @@ export function StorageDialog(props: {
   const [busy, setBusy] = createSignal(false);
   const [probing, setProbing] = createSignal(false);
   const [probeSuccess, setProbeSuccess] = createSignal('');
+  const [accountCheck, setAccountCheck] = createSignal<'none' | 'required' | 'confirmed'>('none');
   const [error, setError] = createSignal('');
   const [trustPin, setTrustPin] = createSignal<string | null | undefined>(
     props.existing?.tls_certificate_sha256 ? undefined : null,
   );
   const working = () => busy() || probing();
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    clearCredentials();
+  });
   function clearProbe() {
+    setAccountCheck('none');
     setProbeSuccess('');
+    setError('');
   }
-  const locationChanged = () =>
-    !!props.existing &&
-    (kind() !== props.existing.kind ||
-      endpoint().trim() !== props.existing.endpoint ||
-      root().trim() !== (props.existing.root || '') ||
-      bucket().trim() !== (props.existing.bucket || ''));
+  function clearCredentials() {
+    setUsername('');
+    setPassword('');
+    setAccessKey('');
+    setSecretKey('');
+  }
+  function changeKind(next: 'webdav' | 's3') {
+    if (next === kind()) return;
+    clearCredentials();
+    setKind(next);
+    clearProbe();
+  }
+  function diagnostic(error: unknown) {
+    return safeStorageMessage(error, [password(), secretKey(), accessKey(), username()]);
+  }
+  function validateLocation() {
+    if (!endpoint().trim()) return kind() === 'local' ? '请选择文件夹路径。' : '请输入服务端地址。';
+    if (kind() === 'local') return;
+    try {
+      const url = new URL(endpoint().trim());
+      if (!['https:', 'http:'].includes(url.protocol)) return '请选择 HTTP 或 HTTPS 地址。';
+      if (url.username || url.password || url.search || url.hash)
+        return '地址中不能包含用户名、密码、查询参数或片段。请在凭据字段填写登录信息。';
+    } catch {
+      return '请输入完整的 HTTP 或 HTTPS 服务端地址。';
+    }
+    if (kind() === 's3' && !bucket().trim()) return '请输入存储桶名称。';
+    if (duplicate()) return '该位置已存在。请打开已有连接的设置。';
+    if (trustPin() === undefined) return '请先读取当前地址的设备证书，核对指纹并确认信任。';
+  }
+  const location = () => ({ kind: kind(), endpoint: endpoint(), root: root(), bucket: bucket() });
+  const locationChanged = () => !!props.existing && !sameStorageLocation(location(), props.existing);
+  const duplicate = () => props.sources?.find(
+    (source) => source.id !== props.existing?.id && sameStorageLocation(location(), source),
+  );
 
   function buildPayload(fallbackName?: string) {
     return {
+      ...(props.existing && !locationChanged()
+        ? {
+            expected_id: props.existing.id,
+            expected_revision: props.existing.revision,
+            confirm_same_account: accountCheck() === 'confirmed' || undefined,
+          }
+        : { create_only: true }),
       name: name().trim() || fallbackName || '',
       kind: kind(),
       endpoint: endpoint().trim(),
       root: root().trim(),
-      bucket: bucket().trim(),
-      region: region().trim(),
-      username: username() || undefined,
-      password: password() || undefined,
-      access_key: accessKey() || undefined,
-      secret_key: secretKey() || undefined,
-      remember_credentials: remember(),
+      ...(kind() === 's3' ? {
+        bucket: bucket().trim(), region: region().trim(),
+        access_key: accessKey() || undefined, secret_key: secretKey() || undefined,
+      } : kind() === 'webdav' ? {
+        // Older WebDAV profiles may have stored a blank bucket as part of their identity.
+        bucket: props.existing?.kind === 'webdav' ? props.existing.bucket : undefined,
+        username: username() || undefined, password: password() || undefined,
+      } : {}),
+      remember_credentials: kind() !== 'local' && remember(),
       tls_certificate_sha256: kind() === 'local' ? null : trustPin(),
     };
   }
 
   async function testConnection() {
+    if (working()) return;
     if (!desktop) {
       setError('连接远程存储与读取设备证书需要 Lumen 桌面版。');
       return;
     }
-    if (!endpoint().trim()) {
-      setError(kind() === 'local' ? '请选择文件夹路径。' : '请输入服务端地址。');
-      return;
-    }
-    if (kind() === 's3' && !bucket().trim()) {
-      setError('请输入存储桶名称。');
-      return;
-    }
-    if (kind() !== 'local' && trustPin() === undefined) {
-      setError('请先读取当前地址的设备证书，核对指纹并确认信任。');
-      return;
-    }
+    const issue = validateLocation();
+    if (issue) return setError(issue);
     setProbing(true);
     setError('');
     setProbeSuccess('');
     try {
-      const check = await execute<StorageCheck>('storage.probe', buildPayload('连接测试'));
+      const check = await execute<StorageCheck>('storage.probe', {
+        ...buildPayload('连接测试'), remember_credentials: false,
+      });
+      if (disposed) return;
       const status = checkedConnection(check);
       if (status.ok) setProbeSuccess(status.message);
-      else setError(status.message);
+      else setError(diagnostic(status.message));
     } catch (e) {
-      setError(errorMessage(e));
+      if (!disposed) setError(diagnostic(e));
     } finally {
-      setProbing(false);
+      if (!disposed) setProbing(false);
     }
   }
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (working()) return;
     if (!desktop) {
       setError('连接远程存储与读取设备证书需要 Lumen 桌面版。');
       return;
     }
-    if (kind() !== 'local' && trustPin() === undefined) {
-      setError('请先读取当前地址的设备证书，核对指纹并确认信任。');
-      return;
-    }
+    const issue = validateLocation();
+    if (issue) return setError(issue);
+    if (accountCheck() === 'required') return;
     const wasVerified = !!probeSuccess();
     setBusy(true);
     setError('');
     try {
       const storage = await execute<StorageConfig>('storage.add', buildPayload());
-      setPassword('');
-      setSecretKey('');
+      if (disposed) return;
+      clearCredentials();
       props.onAdded(storage, wasVerified);
     } catch (e) {
-      setError(errorMessage(e));
+      if (!disposed) {
+        if (errorMessage(e).includes('E_CONFIRM_ACCOUNT')) setAccountCheck('required');
+        setError(diagnostic(e));
+      }
     } finally {
-      setBusy(false);
+      if (!disposed) setBusy(false);
     }
   }
   return (
-    <Modal
-      title={props.existing ? '连接设置 / 重连' : '添加网络位置'}
+    <Dialog
+      title={props.existing ? '连接设置' : '添加网络位置'}
+      class="storage-settings"
+      width={560}
+      subtitle={
+        desktop && kind() !== 'local'
+          ? '测试连接只读取目录，不保存凭据。保存设置不会验证写入权限。'
+          : undefined
+      }
       onClose={props.onClose}
-      busy={working()}
+      busy={busy()}
+      footer={
+        <>
+          <Show when={kind() !== 'local'}>
+            <Button
+              class="modal-footer-leading"
+              busy={probing()}
+              onClick={() => void testConnection()}
+              disabled={
+                working() ||
+                !desktop ||
+                !!duplicate() ||
+                !endpoint().trim() ||
+                (kind() === 's3' && !bucket().trim()) ||
+                trustPin() === undefined
+              }
+            >
+              {probing() ? '正在测试…' : '测试连接'}
+            </Button>
+          </Show>
+          <Button onClick={props.onClose} disabled={busy()}>
+            取消
+          </Button>
+          <Button
+            type="submit"
+            form={formId}
+            variant="primary"
+            busy={busy()}
+            disabled={working() || !desktop || !!duplicate() || accountCheck() === 'required' || (kind() !== 'local' && trustPin() === undefined)}
+          >
+            {busy()
+              ? '正在保存…'
+              : locationChanged()
+                ? '保存为新连接'
+                : props.existing
+                  ? '保存设置'
+                  : '添加连接'}
+          </Button>
+        </>
+      }
     >
-      <form class="dialog-form storage-connection-form" onSubmit={submit} autocomplete="off">
+      <form id={formId} class="dialog-form storage-connection-form" onSubmit={submit} autocomplete="off">
         <Show when={!desktop}>
           <Banner
             tone="info"
@@ -591,10 +712,7 @@ export function StorageDialog(props: {
           <button
             classList={{ active: kind() === 'webdav' }}
             aria-pressed={kind() === 'webdav'}
-            onClick={() => {
-              setKind('webdav');
-              clearProbe();
-            }}
+            onClick={() => changeKind('webdav')}
             type="button"
             disabled={working()}
           >
@@ -603,10 +721,7 @@ export function StorageDialog(props: {
           <button
             classList={{ active: kind() === 's3' }}
             aria-pressed={kind() === 's3'}
-            onClick={() => {
-              setKind('s3');
-              clearProbe();
-            }}
+            onClick={() => changeKind('s3')}
             type="button"
             disabled={working()}
           >
@@ -629,6 +744,7 @@ export function StorageDialog(props: {
             type={kind() === 'local' ? 'text' : 'url'}
             value={endpoint()}
             onInput={(e) => {
+              if (endpoint().trim() !== e.currentTarget.value.trim()) clearCredentials();
               setEndpoint(e.currentTarget.value);
               clearProbe();
             }}
@@ -643,6 +759,16 @@ export function StorageDialog(props: {
             disabled={working()}
           />
         </label>
+        <Show when={duplicate()}>
+          {(other) => (
+            <div class="storage-duplicate" role="alert">
+              <p>此位置已保存为「{other().name}」。打开已有连接后会清除本次输入的内容。</p>
+              <Button size="sm" onClick={() => props.onEditExisting(other())} disabled={working()}>
+                打开已有连接设置
+              </Button>
+            </div>
+          )}
+        </Show>
         <Show when={kind() === 'local'}>
           <button
             class="button local-source-picker"
@@ -707,6 +833,8 @@ export function StorageDialog(props: {
                 <label>
                   Access key
                   <input
+                    type="password"
+                    autocomplete="new-password"
                     value={accessKey()}
                     onInput={(e) => {
                       setAccessKey(e.currentTarget.value);
@@ -763,7 +891,10 @@ export function StorageDialog(props: {
             <input
               type="checkbox"
               checked={remember()}
-              onChange={(e) => setRemember(e.currentTarget.checked)}
+              onChange={(e) => {
+                setRemember(e.currentTarget.checked);
+                setError('');
+              }}
               disabled={working()}
             />
             将凭据保存到系统安全存储
@@ -771,10 +902,10 @@ export function StorageDialog(props: {
           <Show when={!remember() || (props.existing && !locationChanged())}>
             <p class="credential-explanation">
               {!remember() ? '关闭应用后需重新输入凭据。' : ''}
-              {props.existing && !locationChanged() && !remember()
-                ? ' 已保存的系统凭据将被移除。'
+              {props.existing?.remember_credentials && !locationChanged() && !remember()
+                ? ' 保存设置时将移除此位置已有的系统凭据。'
                 : ''}
-              {props.existing && !locationChanged() ? ' 密码或密钥留空将保留已有凭据。' : ''}
+              {props.existing && !locationChanged() ? ' 账号和密码或密钥均留空时沿用现有登录信息。' : ''}
             </p>
           </Show>
         </Show>
@@ -790,51 +921,39 @@ export function StorageDialog(props: {
             disabled={working()}
           />
         </label>
-        <Show when={locationChanged()}>
+        <Show when={locationChanged() && !duplicate()}>
           <FieldHint tone="info">
             地址、类型、根目录或存储桶已改变，将保存为新连接；原连接仍保留。
           </FieldHint>
         </Show>
-        <Show when={probeSuccess()}>
-          <Banner tone="pick" role="status" message={probeSuccess()} />
-        </Show>
-        <Show when={error()}>
-          <StorageError error={error()} />
-        </Show>
-        <footer class="modal-footer">
-          <Show when={kind() !== 'local'}>
-            <button
-              class="button modal-footer-leading"
-              type="button"
-              onClick={() => void testConnection()}
-              disabled={
-                working() ||
-                !desktop ||
-                !endpoint().trim() ||
-                (kind() === 's3' && !bucket().trim()) ||
-                trustPin() === undefined
-              }
-            >
-              {probing() ? '正在测试…' : '测试连接'}
-            </button>
-          </Show>
-          <button class="button" type="button" onClick={props.onClose} disabled={working()}>
-            取消
-          </button>
-          <button
-            class="button primary"
-            disabled={working() || !desktop || (kind() !== 'local' && trustPin() === undefined)}
+        <Show when={probeSuccess() || error() || accountCheck() !== 'none'}>
+          <div
+            ref={(element) =>
+              queueMicrotask(() => {
+                if (element.isConnected) element.scrollIntoView({ block: 'nearest' });
+              })
+            }
           >
-            {busy()
-              ? '正在保存…'
-              : locationChanged()
-                ? '保存为新连接'
-                : props.existing
-                  ? '保存并重连'
-                  : '添加连接'}
-          </button>
-        </footer>
+            <Show when={probeSuccess()}>
+              <Banner tone="pick" role="status" message={probeSuccess()} />
+            </Show>
+            <Show when={error()}>
+              <StorageError error={error()} />
+            </Show>
+            <Show when={accountCheck() !== 'none'}>
+              <label class="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={accountCheck() === 'confirmed'}
+                  onChange={(e) => setAccountCheck(e.currentTarget.checked ? 'confirmed' : 'required')}
+                  disabled={working()}
+                />
+                我确认这是原图片库使用的同一账号。
+              </label>
+            </Show>
+          </div>
+        </Show>
       </form>
-    </Modal>
+    </Dialog>
   );
 }

@@ -5,11 +5,46 @@ export interface StorageErrorPresentation {
   details?: string;
 }
 
+/** Diagnostics can include an echoed request. Never render tokens, URL userinfo
+ * or the credentials currently being edited, even in the collapsed details. */
+export function safeStorageMessage(error: unknown, secrets: string[] = []): string {
+  let text = errorMessage(error)
+    .trim()
+    .replace(/(https?:\/\/)[^/\s?#@]+@/gi, '$1[已隐藏]@')
+    .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, '$1')
+    .replace(/(authorization\s*:\s*)[^\r\n]+/gi, '$1[已隐藏]')
+    .replace(
+      /(["']?(?:password|access[_-]?key|secret[_-]?key|session[_-]?token|username)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1[已隐藏]',
+    );
+  for (const secret of secrets.filter(Boolean).sort((a, b) => b.length - a.length)) {
+    text = text.replaceAll(secret, '[已隐藏]');
+    // A malformed surrogate must not make the error handler throw or expose the
+    // unredacted response. Query encoders may also use "+" instead of "%20".
+    const encoded = new URLSearchParams({ value: secret }).toString().slice('value='.length);
+    text = text
+      .replaceAll(encoded, '[已隐藏]')
+      .replaceAll(encoded.replaceAll('+', '%20'), '[已隐藏]');
+    try {
+      text = text.replaceAll(encodeURIComponent(secret), '[已隐藏]');
+    } catch {
+      return '存储请求未完成。请检查输入的凭据后重试。';
+    }
+  }
+  return text;
+}
+
 /** Keep transport diagnostics available without making a stack trace the primary instruction. */
 export function storageErrorPresentation(error: unknown): StorageErrorPresentation {
-  const raw = errorMessage(error).trim();
+  const raw = safeStorageMessage(error);
   let summary: string;
-  if (
+  if (/E_CONFIRM_ACCOUNT/i.test(raw))
+    summary = '旧连接没有可核对的账号记录。只有确认登录的是原账号，才能继续使用已有图片库。';
+  else if (/Cannot change the account of a linked library|Credentials do not match the linked storage account/i.test(raw))
+    summary = '已有图片库使用此连接。请继续使用原账号或原访问密钥，以免把旧照片和编辑关联到其他账号。';
+  else if (/Storage location (?:already exists|changed)/i.test(raw))
+    summary = '该位置已存在或连接设置已更改。请关闭窗口，刷新“位置”后打开已有连接的设置。';
+  else if (
     /certificate.*(?:fingerprint|pin).*(?:mismatch|changed)|certificate.*differs.*fingerprint|fingerprint.*(?:mismatch|match)|pinned.*(?:mismatch|match)/i.test(
       raw,
     )
@@ -70,13 +105,16 @@ export function storageErrorPresentation(error: unknown): StorageErrorPresentati
   else if (/\b404\b|Not Found/i.test(raw))
     summary = '未找到目标目录（404）。请核对服务端地址、端口与根目录路径是否正确。';
   else if (/\b405\b|Method Not Allowed/i.test(raw))
-    summary = '服务器不支持该目录访问方式（405）。请确认 NAS 已开启 WebDAV 服务并填写了正确的端口与路径。';
-  else if (/HTTP 5\d\d|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout/i.test(raw))
+    summary =
+      '服务器不支持该目录访问方式（405）。请确认 NAS 已开启 WebDAV 服务并填写了正确的端口与路径。';
+  else if (
+    /HTTP 5\d\d|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout/i.test(raw)
+  )
     summary = '存储服务端返回错误。请稍后重试，或检查 NAS 上的 WebDAV / S3 服务状态。';
   else if (/TLS server did not provide a certificate|Invalid TLS certificate/i.test(raw))
     summary = '服务端未返回有效的 HTTPS 证书。请确认该端口提供的是 HTTPS 服务，或改用 HTTP 端口。';
-  else if (/hard.?links?|hard_link/i.test(raw))
-    summary = '目标文件系统不支持安全保存此副本。请换用支持硬链接的本地目录；原始文件保持不变。';
+  else if (/hard.?links?|hard_link|cannot safely publish without replacement/i.test(raw))
+    summary = '目标目录无法安全保存副本。请选择支持无覆盖写入的目录后重试。';
   else if (/[\u3400-\u9fff]/.test(raw) && raw.length <= 220 && !raw.includes('\n'))
     return { summary: raw };
   else summary = '存储操作未完成。请检查连接设置与文件访问权限后重试；具体原因可展开错误详情查看。';

@@ -4,6 +4,7 @@ import {
   chooseModelFile,
   chooseRuntimeFile,
   chooseSkillExportPath,
+  desktop,
   execute,
   exportCliSkill,
   getCliStatus,
@@ -29,27 +30,42 @@ export default function AiWorkspaceSection() {
     null,
   );
 
-  const cmdName = () => cli()?.command_name || 'lumen-cli';
+  const cmdName = () => cli()?.command_prefix || cli()?.command_name || 'lumen-cli';
+  const registered = () => cli()?.path_registered ?? cli()?.on_path ?? false;
+  const reviewBuild = () => Boolean(cli()?.review_identifier);
+  const windows = () => cli()?.binary_path?.includes('\\') ?? false;
+  const cliAvailable = () => !!cli()?.bundled;
+  const pathHint = () => {
+    if (!desktop) return '桌面版可在本机运行命令行工具。浏览器中的模型操作仅供演示。';
+    if (!cli()) return '正在读取本机工具状态…';
+    if (!cliAvailable()) return '缺少随附的 lumen-cli，请检查应用安装目录。';
+    if (reviewBuild()) return '独立预览版不修改用户 PATH。请复制下方完整命令，使用预览图库。';
+    if (registered() && !cli()?.on_path)
+      return windows() ? '已写入用户 PATH。请在新开的终端验证 lumen-cli --version。'
+        : '已创建用户链接。请在终端确认 ~/.local/bin 已加入 PATH。';
+    if (!registered() && cli()?.on_path) return '当前进程的 PATH 包含此目录。尚未由 Lumen 注册到用户环境。';
+    return windows() ? '注册只修改当前账户的 PATH。' : '注册会在 ~/.local/bin 中创建指向随附工具的链接。';
+  };
 
   const quickCommands = () => [
     {
       cmd: `${cmdName()} skill`,
-      desc: '输出完整 Agent 工作流与安全护栏',
+      desc: '查看命令与操作指南',
     },
     {
-      cmd: `${cmdName()} ai-context --id <id> --profile ai-edit --out-dir ./tmp-ai`,
-      desc: '一次获取元数据、光学诊断与 ~80 KB sRGB 代理图',
+      cmd: `${cmdName()} ai-context --id ASSET_ID --profile ai-edit --out-dir ./tmp-ai`,
+      desc: '生成元数据和预览图',
     },
     {
-      cmd: `${cmdName()} auto --id <id> --style natural --strength 80 --dry-run`,
-      desc: '零落盘试算内置一键智能优化',
+      cmd: `${cmdName()} auto --id ASSET_ID --style natural --strength 80 --dry-run`,
+      desc: '预览调整，不保存配方',
     },
   ];
 
   async function refreshAll() {
     try {
       const [cliRes, packsRes] = await Promise.all([
-        getCliStatus(),
+        desktop ? getCliStatus() : Promise.resolve(null),
         execute<AiPacksSnapshot>('ai.packs.list', { verify: false, implemented_only: true }).catch(
           () => null,
         ),
@@ -224,17 +240,18 @@ export default function AiWorkspaceSection() {
 
   async function togglePathInstall() {
     const status = cli();
-    if (!status || busyKey()) return;
+    if (!status || reviewBuild() || busyKey()) return;
     setBusyKey('cli-path');
     setNotice(null);
     try {
-      const updated = status.on_path ? await uninstallCliFromPath() : await installCliToPath();
+      const removing = registered();
+      const updated = removing ? await uninstallCliFromPath() : await installCliToPath();
       setCli(updated);
       setNotice({
         tone: 'ok',
-        text: updated.on_path
-          ? '已将随附的 lumen-cli 命令行工具注册到用户 PATH（新开终端或 Agent 立即生效）'
-          : '已从用户 PATH 中移出 lumen-cli 命令行工具',
+        text: removing
+          ? '已移除用户注册。已打开的终端可能仍保留原来的 PATH。'
+          : '已完成用户注册。请新开终端运行 lumen-cli --version，确认调用的版本。',
       });
     } catch (err) {
       setNotice({ tone: 'err', text: errorMessage(err) || '更新 PATH 失败' });
@@ -304,34 +321,42 @@ export default function AiWorkspaceSection() {
         )}
       </Show>
 
-      <Group title="端内附带 CLI（lumen-cli）与 AI Agent 集成">
+      <Group title="命令行工具与 AI 助手">
+        <Show when={!desktop}>
+          <Banner tone="info" message={pathHint()} />
+        </Show>
         <ListRow
           data-setting-id="ai-cli"
           title="随附命令行工具"
           description={
-            cli()?.binary_path ? (
-              <span class="ai-pack-path">{cli()!.binary_path}</span>
-            ) : (
-              '随 Lumen 桌面版同目录分发，为多模态 AI Agent 提供低体积 sRGB 视觉代理（~80 KB）、联系表与可原子回滚的批量调色能力。'
-            )
+            <>
+              <Show when={cli()?.binary_path}>
+                <span class="ai-pack-path">{cli()!.binary_path}</span>
+              </Show>
+              <Show when={desktop}><span class="cli-hint">{pathHint()}</span></Show>
+            </>
           }
           control={
             <div class="ai-status-cluster">
               <Badge tone={cli()?.bundled ? 'pick' : 'neutral'}>
-                {cli()?.bundled ? cli()?.version || '已随附' : '未检测到'}
+                {desktop ? cli()?.bundled ? cli()?.version || '已随附' : '未检测到' : '仅桌面版'}
               </Badge>
-              <Badge tone={cli()?.on_path ? 'pick' : 'neutral'}>
-                {cli()?.on_path ? '已加入 PATH' : '未加入 PATH'}
-              </Badge>
-              <Button
-                size="sm"
-                variant={cli()?.on_path ? 'secondary' : 'primary'}
-                disabled={!cli()?.bundled || Boolean(busyKey())}
-                busy={busyKey() === 'cli-path'}
-                onClick={() => void togglePathInstall()}
-              >
-                {cli()?.on_path ? '移出 PATH' : '加入系统 PATH'}
-              </Button>
+              <Show when={!reviewBuild()} fallback={<Badge tone="neutral">独立预览</Badge>}>
+                <Show when={cliAvailable()}>
+                  <Badge tone={registered() ? 'pick' : 'neutral'}>
+                    {registered() ? '已注册' : '未注册'}
+                  </Badge>
+                </Show>
+                <Button
+                  size="sm"
+                  variant={registered() ? 'secondary' : 'primary'}
+                  disabled={!cli()?.bundled || Boolean(busyKey())}
+                  busy={busyKey() === 'cli-path'}
+                  onClick={() => void togglePathInstall()}
+                >
+                  {registered() ? '移除用户注册' : windows() ? '加入用户 PATH' : '创建用户链接'}
+                </Button>
+              </Show>
               <Button
                 size="sm"
                 variant="secondary"
@@ -348,13 +373,15 @@ export default function AiWorkspaceSection() {
         <ListRow
           data-setting-id="ai-agent"
           title="AI Agent 快速接入"
-          description="零配置接入 Antigravity、Claude Code、Codex 等支持终端的 Agent：无需常驻 MCP 上下文开销，运行 lumen-cli skill 即可自动掌握全部命令与安全边界。"
+          description={reviewBuild()
+            ? '请保留复制命令中的程序路径和数据目录，避免调用正式版。请将 ASSET_ID 替换为照片 ID。'
+            : '用 lumen-cli skill 查看指南。复制的指令会指定当前数据目录。请将示例中的 ASSET_ID 替换为照片 ID。'}
           control={
             <div class="ai-status-cluster">
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={!cli()}
+                disabled={!cliAvailable()}
                 onClick={() => void copyAgentPrompt()}
               >
                 复制 Agent 引导指令
@@ -362,7 +389,7 @@ export default function AiWorkspaceSection() {
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={Boolean(busyKey())}
+                disabled={!cliAvailable() || !!busyKey()}
                 busy={busyKey() === 'cli-export'}
                 onClick={() => void handleExportSkill()}
               >
@@ -372,16 +399,17 @@ export default function AiWorkspaceSection() {
           }
         />
 
-        <div class="ai-code-card" aria-label="Agent 自举命令速览">
+        <Show when={cliAvailable() && cli()?.command_prefix}>
+        <div class="ai-code-card" aria-label="命令示例">
           <For each={quickCommands()}>
             {(item) => (
               <div class="ai-code-line">
-                <code>{item.cmd}</code>
+                <code title={item.cmd}>{item.cmd}</code>
                 <span class="ai-code-desc">{item.desc}</span>
                 <IconButton
                   size="sm"
                   icon="copy"
-                  label={`复制命令 ${item.cmd}`}
+                  label={`复制命令 · ${item.desc}`}
                   onClick={() => void copyText(item.cmd, `已复制：${item.cmd}`)}
                 />
               </div>
@@ -396,13 +424,14 @@ export default function AiWorkspaceSection() {
             )}
           </Show>
         </div>
+        </Show>
       </Group>
 
       <Group title="内置光学与智能引擎">
         <ListRow
           data-setting-id="ai-builtin-engine"
-          title="纯本地白盒计算引擎"
-          description="所有自动调平（LSD 直线检测）、白平衡（FFCC）、光影色彩（OKLab 感知均衡）、小波降噪、镜头库校正与内置高精度放大均由纯 Rust 引擎在本地离线完成，绝不上传原片或污染照片目录。"
+          title="本地调整"
+          description="自动调平、白平衡、色彩调整、降噪和镜头校正在本机处理。使用下方的可选模型时，还需要安装推理运行时。"
           control={
             <div class="ai-status-cluster">
               <Badge tone="pick">内置纯 Rust 引擎</Badge>

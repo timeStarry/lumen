@@ -73,3 +73,12 @@ describe('burst-stacks', () => {
     expect(ms! - base!).toBe(450);
   });
 });
+
+it('never groups Windows paths from different folders when camera metadata is absent', () => {
+  const frames = [
+    makeAsset({ id: 'a', path: 'D:\\DCIM\\100\\a.jpg', metadata: {} }),
+    makeAsset({ id: 'b', path: 'D:\\DCIM\\101\\b.jpg', metadata: {} }),
+    makeAsset({ id: 'c', path: 'D:\\DCIM\\101\\c.jpg', metadata: {} }),
+  ];
+  expect(buildBurstStacks(frames, new Set(), true).map((entry) => entry.stackCount)).toEqual([1, 2]);
+});

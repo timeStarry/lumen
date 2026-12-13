@@ -1,5 +1,6 @@
 import { splitProps, type JSX } from 'solid-js';
 import Icon, { type IconName } from '../Icon';
+import { ariaShortcut, displayShortcut } from '../keymap';
 import './IconButton.css';
 import './Tooltip';
 
@@ -39,11 +40,11 @@ export default function IconButton(
       {...rest}
       type={own.type ?? 'button'}
       class={`nl-icon-btn nl-icon-btn--${size()}${own.class ? ` ${own.class}` : ''}`}
-      aria-label={own.label}
+      aria-label={displayShortcut(own.label)}
       aria-pressed={own.pressed === undefined ? undefined : own.pressed}
-      aria-keyshortcuts={own.shortcut}
+      aria-keyshortcuts={ariaShortcut(own.shortcut)}
       title={own.title}
-      data-tooltip={own.title ? undefined : own.label}
+      data-tooltip={own.title ? undefined : own.shortcut ? own.label.replace(/（[⌘⇧A-Z0-9+]+）$/, '') : own.label}
       data-kbd={own.title ? undefined : own.shortcut}
       data-tip-side={own.tipSide ?? 'bottom'}
       data-tip-align={own.tipAlign && own.tipAlign !== 'center' ? own.tipAlign : undefined}

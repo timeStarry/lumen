@@ -66,6 +66,7 @@ const executable =
     process.platform === 'win32' ? 'lumen-cli.exe' : 'lumen-cli',
   );
 const child = spawn(executable, ['--data-dir', join(root, 'catalog'), 'stdio'], {
+  windowsHide: true,
   stdio: ['pipe', 'pipe', 'pipe'],
 });
 const pending = new Map();
@@ -180,14 +181,89 @@ try {
       .digest('hex'),
     before,
   );
-  const plan = await rpc('import.plan', { source: card, destination, layout: 'preserve' });
-  const imported = await rpc('import.execute', { plan_id: plan.id });
+  const ids = assets.map((entry) => entry.id);
+  // Browser fixtures used to support initial members while SQLite dropped
+  // them. Exercise the actual desktop payload and read it back via asset.ids.
+  const album = await rpc('collection.create', {
+    library_id: library.id,
+    kind: 'manual',
+    name: '初选',
+    asset_ids: ids.slice(0, 2),
+  });
+  assert.equal(album.item_count, 2);
+  const linked = await rpc('asset.ids', { library_id: library.id, collection_id: album.id });
+  assert.deepEqual([...linked.ids].sort(), ids.slice(0, 2).sort());
+  const added = await rpc('collection.add_assets', { id: album.id, asset_ids: ids.slice(1, 3) });
+  assert.equal(added.added, 1);
+  assert.equal(added.collection.item_count, 3);
+  await rpc('collection.delete', { id: album.id });
+  const keywords = { ids: [asset.id], add: ['旅途 > 日出', '旅途 > 山林'] };
+  assert.equal((await rpc('asset.keywords.set', keywords)).updated, 1);
+  assert.equal((await rpc('asset.keywords.set', keywords)).updated, 0);
+  const tags = await rpc('library.keywords', { library_id: library.id });
+  assert.equal(tags.find((tag) => tag.path === '旅途')?.count, 1);
+  await rpc('asset.keywords.set', { ids: [asset.id], replace: [] });
+  assert.equal((await rpc('asset.ids', { library_id: library.id, query: '📷' })).total, 0);
+
+  const receipt = await rpc('asset.mark_batch', { ids, rating: 3, return_changes: true });
+  assert.equal(receipt.changes.length, ids.length);
+  await rpc('asset.flag', { id: asset.id, flag: 'pick' });
+  await rpc('asset.mark_batch', { ids, restore: receipt.changes });
+  const restored = await rpc('asset.get', { id: asset.id });
+  assert.equal(restored.rating, 4);
+  assert.equal(restored.flag, 'pick');
+  await rpc('asset.flag', { id: asset.id, flag: 'none' });
+
+  const firstName = 'Card-capture.png';
+  const nextName = 'Card-second.png';
+  await writeFile(join(card, nextName), fixture(9, 124, 82));
+  const backup = join(root, 'backup');
+  const replacement = join(root, 'replacement');
+  await Promise.all([backup, replacement].map((folder) => mkdir(folder)));
+  const makePlan = (folder) =>
+    rpc('import.plan', {
+      source: card,
+      destination,
+      layout: 'preserve',
+      backup_destination: folder,
+    });
+  const plan = await makePlan(backup);
+  const original = await readFile(join(card, firstName));
+  const selected = plan.items.find((item) => item.source.endsWith(firstName));
+  assert.ok(selected);
+  const imported = await rpc('import.execute', {
+    plan_id: plan.id,
+    selected_sources: [selected.source],
+  });
   assert.equal(imported.copied, 1);
+  assert.equal(imported.skipped_unselected, 1);
+  assert.equal(imported.backup_copied, 1);
   assert.equal(imported.originals_retained, true);
-  const plan2 = await rpc('import.plan', { source: card, destination, layout: 'preserve' });
-  const repeated = await rpc('import.execute', { plan_id: plan2.id });
-  assert.equal(repeated.duplicates, 1);
-  assert.equal((await rpc('import.history')).length, 2);
+  assert.deepEqual(await readFile(join(backup, firstName)), original);
+  await assert.rejects(readFile(join(destination, nextName)), { code: 'ENOENT' });
+  await assert.rejects(rpc('import.execute', { plan_id: plan.id }));
+  const plan2 = await makePlan(replacement);
+  const repaired = await rpc('import.execute', { plan_id: plan2.id });
+  assert.equal(repaired.copied, 1);
+  assert.equal(repaired.duplicates, 1);
+  assert.equal(repaired.backup_copied, 2);
+  assert.equal(repaired.backup_failed, 0);
+  const plan3 = await makePlan(replacement);
+  const repeated = await rpc('import.execute', { plan_id: plan3.id });
+  assert.equal(repeated.duplicates, 2);
+  assert.equal(repeated.copied, 0);
+  assert.equal(repeated.backup_copied, 0);
+  for (const name of [firstName, nextName]) {
+    const source = await readFile(join(card, name));
+    if (name === firstName) assert.deepEqual(source, original);
+    assert.deepEqual(await readFile(join(destination, name)), source);
+    assert.deepEqual(await readFile(join(replacement, name)), source);
+  }
+  assert.equal((await rpc('import.history')).length, 3);
+  checks.push('seeded collection membership, keyword hierarchy, no-op writes and literal search');
+  checks.push(
+    'batch undo preserves later flags; reviewed subset, backup repair and replay rejection',
+  );
   checks.push(
     'real service: catalog/scan/rating/crop/histogram/export/original immutability/import/verified dedup/history',
   );
@@ -265,9 +341,13 @@ try {
       try {
         const result = await rpc(command, params);
         if (
-          ['asset.rate', 'asset.crop', 'edit.set', 'asset.export', 'asset.export_original'].includes(
-            command,
-          )
+          [
+            'asset.rate',
+            'asset.crop',
+            'edit.set',
+            'asset.export',
+            'asset.export_original',
+          ].includes(command)
         )
           uiWrites.push({ command, params });
         await route.fulfill({ json: { result } });
@@ -362,7 +442,10 @@ try {
     await cropAspectBar.waitFor();
     await cropAspectBar.getByRole('button', { name: '1:1', exact: true }).click();
     await viewer.keyboard.press('Enter');
-    await viewer.getByTestId('edit-panel').getByRole('button', { name: '完成', exact: true }).click();
+    await viewer
+      .getByTestId('edit-panel')
+      .getByRole('button', { name: '完成', exact: true })
+      .click();
     await viewer.waitForFunction(() => !document.querySelector('[data-testid="edit-panel"]'));
     await viewer.getByRole('button', { name: '更多', exact: true }).click();
     await viewer.getByRole('menuitem', { name: '导出原片…', exact: true }).click();

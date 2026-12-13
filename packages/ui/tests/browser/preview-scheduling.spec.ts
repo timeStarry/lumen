@@ -316,3 +316,36 @@ test('while the viewer tier is pending, an already decoded thumbnail fills the s
     fixture.releaseAll();
   }
 });
+
+test('a recycled tile retains its decoded pixels and waits for a new edit before swapping', async ({ page }) => {
+  const held: string[] = [];
+  const fixture = await harness(page, held);
+  const first = asset('reused-tile', false);
+  const show = (photo?: Asset) => page.evaluate((item) => window.previewHarness.tile(item), photo);
+  const tile = page.locator('.thumbnail.tile');
+  try {
+    await show(first);
+    await expect(tile.locator('img')).toBeVisible();
+    const src = await tile.locator('img').getAttribute('src');
+    await show();
+    await expect(tile).toHaveCount(0);
+    await show(first);
+    await expect(tile.locator('img')).toBeVisible();
+    expect(thumbs(fixture.images)).toHaveLength(1);
+    held.push(first.id);
+    await show({ ...first, preview_revision: 42 });
+    await expect.poll(() => thumbs(fixture.images).length).toBe(2);
+    await expect(tile).toHaveAttribute('aria-busy', 'true');
+    await expect(tile.locator('img').first()).toHaveAttribute('src', src!);
+    await expect(tile.locator('img').first()).toBeVisible();
+    await expect(tile.locator('.thumbnail-fallback')).toHaveCount(0);
+    fixture.release(first.id);
+    await expect(tile.locator('img')).toHaveCount(1);
+    await expect(tile.locator('img')).not.toHaveAttribute('src', src!);
+    await expect(tile.locator('img')).toBeVisible();
+    await expect(tile).not.toHaveAttribute('aria-busy', 'true');
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    fixture.releaseAll();
+  }
+});

@@ -4,7 +4,7 @@
   WriteRegStr SHCTX "Software\Classes\Lumen.ImportDrive" "" "${PRODUCTNAME} Photo Import"
   WriteRegStr SHCTX "Software\Classes\Lumen.ImportDrive\DefaultIcon" "" "$INSTDIR\${MAINBINARYNAME}.exe,0"
   WriteRegStr SHCTX "Software\Classes\Lumen.ImportDrive\shell\import" "" "导入照片"
-  WriteRegStr SHCTX "Software\Classes\Lumen.ImportDrive\shell\import\command" "" "$"$INSTDIR\${MAINBINARYNAME}.exe$" --import $"%L$""
+  WriteRegStr SHCTX "Software\Classes\Lumen.ImportDrive\shell\import\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" --import "%L"'
 
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\LumenImportAutoPlayHandler" "Action" "导入照片"
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers\LumenImportAutoPlayHandler" "Provider" "${PRODUCTNAME}"

@@ -1,3 +1,4 @@
+import { networkAsset } from './network-path';
 import {
   batch,
   createEffect,
@@ -10,14 +11,14 @@ import {
   Show,
 } from 'solid-js';
 import { execute, schedulePreview, subscribeAiPacksChanged } from './api';
-import { isQueueAbort, untilAborted } from './concurrency';
+import { decodedThumbnail, decodedThumbnailDims, rememberDecodedPreview } from './decoded-thumbnail';
+import { isQueueAbort } from './concurrency';
 import { loadImage, previewCrossOrigin, previewUrl, type PreviewTier } from './preview-url';
 import ClippingIcon from './ClippingIcon';
 import ClippingOverlay from './ClippingOverlay';
 import { needsFullTier } from './compare-sync';
 import { cropFromPointsWithAspect } from './crop-aspect';
 import {
-  describePairBadge,
   errorMessage,
   imageRequestKey,
   resolveEffectivePreferRaw,
@@ -32,13 +33,13 @@ import MaskCanvas from './edit/MaskCanvas';
 import type { CropOverlayKind } from './edit/crop-geometry';
 import {
   defaultRecipe,
-  hasNonCropEdits,
   wbFromSampledRgb,
   type EditRecipe,
   type MaskLayer,
 } from './edit/recipe';
 import {
   EditWebglEngine,
+  type DevelopedSurface,
   type LiveHistogram,
   type ThresholdMode,
 } from './edit/webgl-engine';
@@ -51,401 +52,8 @@ import {
   viewerFrameKey,
 } from './viewer-frame-cache';
 
-interface DecodedPreviewEntry {
-  url: string;
-  width?: number;
-  height?: number;
-}
-
-/**
- * URLs and intrinsic aspect ratios of previews this window has already decoded (grid thumbnails,
- * prefetched viewer tiers), by asset and revision.
- */
-const decodedThumbnails = new Map<string, DecodedPreviewEntry>();
-const thumbnailKey = (asset: Pick<Asset, 'id' | 'preview_revision'>) =>
-  `${asset.id}:${asset.preview_revision || 0}`;
-export function rememberDecodedPreview(
-  asset: Pick<Asset, 'id' | 'preview_revision'>,
-  url: string,
-  width?: number,
-  height?: number,
-) {
-  const key = thumbnailKey(asset);
-  const previous = decodedThumbnails.get(key);
-  decodedThumbnails.delete(key);
-  decodedThumbnails.set(key, {
-    url,
-    width: width && width > 0 ? width : previous?.width,
-    height: height && height > 0 ? height : previous?.height,
-  });
-  if (decodedThumbnails.size > 1000)
-    decodedThumbnails.delete(decodedThumbnails.keys().next().value!);
-}
-export function decodedThumbnail(
-  asset: Pick<Asset, 'id' | 'preview_revision'>,
-): string | undefined {
-  return decodedThumbnails.get(thumbnailKey(asset))?.url;
-}
-export function decodedThumbnailDims(
-  asset: Pick<Asset, 'id' | 'preview_revision'>,
-): { width: number; height: number } | undefined {
-  const entry = decodedThumbnails.get(thumbnailKey(asset));
-  return entry?.width && entry?.height ? { width: entry.width, height: entry.height } : undefined;
-}
-const visibilityTargets = new Map<Element, (visible: boolean) => void>();
-let visibilityObserver: IntersectionObserver | undefined;
-/**
- * One observer for every grid cell: all entries of a scroll arrive in a single callback, so
- * every cell that left the viewport cancels its queued or in-flight load before a freed lane
- * slot can be handed to another stale cell.
- */
-function observeVisibility(element: Element, onChange: (visible: boolean) => void) {
-  visibilityObserver ??= new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) visibilityTargets.get(entry.target)?.(entry.isIntersecting);
-    },
-    { rootMargin: '200px' },
-  );
-  const observer = visibilityObserver;
-  visibilityTargets.set(element, onChange);
-  observer.observe(element);
-  return () => {
-    visibilityTargets.delete(element);
-    observer.unobserve(element);
-  };
-}
-
-function flagLabel(flag?: Asset['flag']) {
-  return flag === 'pick' ? '，留用' : flag === 'reject' ? '，淘汰' : '';
-}
-function colorLabelText(color?: Asset['color_label']) {
-  if (!color || color === 'none') return '';
-  const map: Record<string, string> = {
-    red: '，红色标',
-    yellow: '，黄色标',
-    green: '，绿色标',
-    blue: '，蓝色标',
-  };
-  return map[color] || '';
-}
-
-export function Thumbnail(props: {
-  asset: Asset;
-  tier: PreviewTier;
-  selected?: boolean;
-  /** The photo that keyboard actions and the detail panel follow. */
-  focused?: boolean;
-  /** Grid roving focus: only one thumbnail is in the Tab order. Omitted means tabbable. */
-  tabbable?: boolean;
-  compact?: boolean;
-  /** Fills a justified-grid tile; name and stars show on hover instead of below. */
-  tile?: boolean;
-  onSelect: (event: MouseEvent) => void;
-  onOpen: () => void;
-  /** Right-click, Shift+F10 or the Menu key; receives the anchor point. */
-  onMenu?: (point: { x: number; y: number }) => void;
-}) {
-  let element!: HTMLButtonElement;
-  const [visible, setVisible] = createSignal(false);
-  /**
-   * Each layer's <img> is its own loader: it joins the DOM hidden (still fetching and decoding)
-   * when the scheduler grants a slot and is revealed in place, so every image is requested once.
-   */
-  type Layer = { key: string; image: HTMLImageElement; request?: Promise<HTMLImageElement> };
-  const [layers, setLayers] = createSignal<Layer[]>([]);
-  const [shown, setShown] = createSignal(false);
-  const [previewLoading, setPreviewLoading] = createSignal(false);
-  // Requests that were detached by an abort but have not settled yet, so re-entering the
-  // viewport adopts them instead of issuing the same URL again.
-  const inflight = new Map<string, Layer>();
-  let loadedKey = '';
-  let displayedKey = '';
-  let disposed = false;
-  let pending: { key: string; controller: AbortController } | undefined;
-  const dropLayer = (layer: Layer) => setLayers((list) => list.filter((item) => item !== layer));
-  function startLayer(
-    key: string,
-    url: string,
-    asset: Pick<Asset, 'id' | 'preview_revision'>,
-  ): Promise<HTMLImageElement> {
-    const image = document.createElement('img');
-    image.alt = '';
-    image.style.visibility = 'hidden';
-    const layer: Layer = { key, image };
-    setLayers((list) => [...list, layer]);
-    const request = loadImage(url, image);
-    request.then(
-      (decoded) => rememberDecodedPreview(asset, url, decoded.naturalWidth, decoded.naturalHeight),
-      () => undefined,
-    );
-    layer.request = request;
-    inflight.set(key, layer);
-    const settled = () => {
-      if (inflight.get(key) === layer) inflight.delete(key);
-      if (loadedKey !== key && pending?.key !== key) dropLayer(layer);
-    };
-    request.then(settled, settled);
-    return request;
-  }
-  function syncPreview() {
-    if (disposed) return;
-    const assetKey = imageRequestKey(props.asset);
-    // A tier change keeps the current image on screen until the sharper one has decoded.
-    const key = `${assetKey}:${props.tier}`;
-    if (displayedKey !== assetKey) {
-      displayedKey = assetKey;
-      loadedKey = '';
-      inflight.clear();
-      setLayers([]);
-      setShown(false);
-    }
-    if (!visible()) {
-      pending?.controller.abort();
-      return;
-    }
-    if (loadedKey === key || pending?.key === key) return;
-    pending?.controller.abort();
-    const current = { key, controller: new AbortController() };
-    pending = current;
-    setPreviewLoading(true);
-    let cancelled = false;
-    const asset = props.asset;
-    const tier = props.tier;
-    const adopted = inflight.get(key);
-    const request = adopted?.request
-      ? untilAborted(adopted.request, current.controller.signal)
-      : schedulePreview(async () => startLayer(key, await previewUrl(asset, tier), asset), {
-          source: props.asset.source_key ? 'remote' : 'local',
-          priority: 'thumbnail',
-          signal: current.controller.signal,
-          rejectInFlightOnAbort: true,
-        });
-    if (adopted && !layers().includes(adopted)) setLayers((list) => [...list, adopted]);
-    void request
-      .then((image) => {
-        if (disposed || `${imageRequestKey(props.asset)}:${props.tier}` !== key) return;
-        const layer = layers().find((item) => item.image === image);
-        if (!layer) return;
-        loadedKey = key;
-        image.style.visibility = '';
-        // First reveal of this photo fades in; a sharper tier replacing it does not.
-        if (!shown()) image.classList.add('nl-reveal');
-        setLayers([layer]);
-        setShown(true);
-      })
-      .catch((error) => {
-        cancelled = isQueueAbort(error);
-      })
-      .finally(() => {
-        if (disposed || pending !== current) return;
-        pending = undefined;
-        setPreviewLoading(false);
-        // Drop a failed or detached-and-settled layer that will not be shown.
-        if (loadedKey !== key)
-          for (const layer of layers())
-            if (layer.key === key && inflight.get(key) !== layer) dropLayer(layer);
-        // An item can re-enter the viewport before cancellation has settled.
-        if (cancelled && visible()) syncPreview();
-      });
-  }
-  createEffect(syncPreview);
-  onCleanup(() => {
-    disposed = true;
-    pending?.controller.abort();
-  });
-  onMount(() => {
-    onCleanup(observeVisibility(element, setVisible));
-  });
-  return (
-    <button
-      ref={element}
-      class={`thumbnail ${props.selected ? 'selected' : ''} ${props.focused ? 'focused' : ''} ${props.compact ? 'compact' : ''} ${props.tile ? 'tile' : ''} flag-${props.asset.flag || 'none'}`}
-      data-asset-id={props.asset.id}
-      tabIndex={props.tabbable === false ? -1 : 0}
-      onClick={(event) => props.onSelect(event)}
-      onDblClick={props.onOpen}
-      onContextMenu={(event) => {
-        if (!props.onMenu) return;
-        event.preventDefault();
-        props.onMenu({ x: event.clientX, y: event.clientY });
-      }}
-      onKeyDown={(event) => {
-        if (
-          props.onMenu &&
-          (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-          const rect = element.getBoundingClientRect();
-          props.onMenu({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
-          return;
-        }
-        if (
-          event.key === 'Enter' ||
-          (event.key === ' ' &&
-            !event.repeat &&
-            !event.shiftKey &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            !event.altKey)
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-          props.onOpen();
-        }
-      }}
-      aria-label={`${props.asset.filename}，${props.asset.rating} 星${flagLabel(props.asset.flag)}${colorLabelText(props.asset.color_label)}`}
-      aria-pressed={!!props.selected}
-      title={
-        describePairBadge(props.asset).isPair
-          ? `${props.asset.filename} · ${describePairBadge(props.asset).tooltip}`
-          : props.asset.filename
-      }
-    >
-      <div class="thumbnail-image">
-        <Show when={!shown()}>
-          <div class="thumbnail-fallback">
-            <Icon name={props.asset.kind === 'video' ? 'player-play' : 'photo'} size={26} />
-            <span>
-              {previewLoading()
-                ? '载入中'
-                : props.asset.kind === 'video'
-                  ? '视频'
-                  : props.asset.kind === 'raw'
-                    ? 'RAW'
-                    : '无预览'}
-            </span>
-          </div>
-        </Show>
-        <For each={layers()}>{(layer) => layer.image}</For>
-        <Show when={!props.tile}>
-          {(() => {
-            const pair = () => describePairBadge(props.asset);
-            return (
-              <Show
-                when={pair().isPair}
-                fallback={
-                  <span
-                    class="filetype"
-                    classList={{ 'filetype--raw': props.asset.kind === 'raw' }}
-                  >
-                    {props.asset.extension.toUpperCase()}
-                  </span>
-                }
-              >
-                <span
-                  class="filetype filetype--pair"
-                  classList={{ 'has-pair-edits': pair().anyEdited }}
-                  title={pair().tooltip}
-                >
-                  <span
-                    class="filetype-side"
-                    classList={{
-                      'is-edited': pair().rawEdited,
-                      'is-muted': pair().anyEdited && !pair().rawEdited,
-                    }}
-                  >
-                    {props.compact ? 'R' : pair().rawExt}
-                  </span>
-                  <span class="filetype-sep">+</span>
-                  <span
-                    class="filetype-side"
-                    classList={{
-                      'is-edited': pair().jpgEdited,
-                      'is-muted': !pair().jpgEdited,
-                    }}
-                  >
-                    J
-                  </span>
-                </span>
-              </Show>
-            );
-          })()}
-        </Show>
-        <Show when={props.asset.kind === 'video'}>
-          <span class="video-badge" aria-label="视频片段">
-            <Icon name="player-play" size={11} />
-            <span>{props.asset.metadata?.Duration || props.asset.extension.toUpperCase()}</span>
-          </span>
-        </Show>
-        <Show when={props.asset.color_label && props.asset.color_label !== 'none'}>
-          <span class="tile-color-dot" data-color={props.asset.color_label} aria-hidden="true" />
-        </Show>
-        <Show when={props.tile}>
-          <Show when={props.asset.flag === 'pick' || props.asset.flag === 'reject'}>
-            <span class={`tile-flag ${props.asset.flag}`} aria-hidden="true">
-              <Icon name={props.asset.flag === 'pick' ? 'flag-check' : 'flag-x'} size={13} />
-            </span>
-          </Show>
-          <span class="tile-meta" aria-hidden="true">
-            <span>{props.asset.filename}</span>
-            <Show when={describePairBadge(props.asset).isPair}>
-              {(() => {
-                const pair = () => describePairBadge(props.asset);
-                return (
-                  <span class="tile-pair-tag">
-                    <span
-                      class="filetype-side"
-                      classList={{
-                        'is-edited': pair().rawEdited,
-                        'is-muted': pair().anyEdited && !pair().rawEdited,
-                      }}
-                    >
-                      {pair().rawExt}
-                    </span>
-                    <span class="filetype-sep">+</span>
-                    <span
-                      class="filetype-side"
-                      classList={{
-                        'is-edited': pair().jpgEdited,
-                        'is-muted': !pair().jpgEdited,
-                      }}
-                    >
-                      J
-                    </span>
-                  </span>
-                );
-              })()}
-            </Show>
-            <span class="tile-stars">{'★'.repeat(props.asset.rating)}</span>
-          </span>
-        </Show>
-        <Show when={props.asset.has_edits || props.asset.crop || describePairBadge(props.asset).anyEdited}>
-          <span
-            class="crop-badge is-recipe"
-            title={hasNonCropEdits(props.asset.edit) ? '已编辑调色/裁剪' : '含无损编辑/裁剪配方'}
-            data-testid="edited-badge"
-          >
-            <Icon
-              name={hasNonCropEdits(props.asset.edit) || describePairBadge(props.asset).anyEdited ? 'adjustments-horizontal' : 'crop'}
-              size={props.compact ? 11 : 13}
-            />
-          </span>
-        </Show>
-      </div>
-      <Show when={!props.compact && !props.tile}>
-        <div class="thumbnail-caption">
-          <span>{props.asset.filename}</span>
-          <small>
-            <Show when={props.asset.flag === 'pick'}>
-              <span class="thumbnail-flag pick" aria-hidden="true">
-                <Icon name="flag-check" size={11} />
-                留用
-              </span>
-            </Show>
-            <Show when={props.asset.flag === 'reject'}>
-              <span class="thumbnail-flag reject" aria-hidden="true">
-                <Icon name="flag-x" size={11} />
-                淘汰
-              </span>
-            </Show>
-            {props.asset.rating ? '★'.repeat(props.asset.rating) : '·'}
-          </small>
-        </div>
-      </Show>
-    </button>
-  );
-}
+export { Thumbnail } from './Thumbnail';
+export { decodedThumbnail, decodedThumbnailDims, rememberDecodedPreview } from './decoded-thumbnail';
 
 export interface PhotoViewportState {
   zoom: number;
@@ -505,6 +113,7 @@ export default function PhotoView(props: {
   onFinishStraighten?: () => void;
   onSampleWb?: (temp: number, tint: number) => void;
   onLiveHistogram?: (hist: LiveHistogram | null) => void;
+  onNavigatorFrame?: (key: string, surface: DevelopedSurface) => void;
   onViewportChange?: (state: PhotoViewportState) => void;
   onRegisterViewportController?: (ctrl: PhotoViewportController) => void;
   onPreviewStateChange?: (state: {
@@ -535,7 +144,9 @@ export default function PhotoView(props: {
   const [splitAxis, setSplitAxis] = createSignal<'vertical' | 'horizontal'>('vertical');
   const [splitSwap, setSplitSwap] = createSignal(false);
   const [size, setSize] = createSignal({ width: 1, height: 1 });
-  const [zoom, setZoom] = createSignal(1);
+  // Fit follows the window. Once the user zooms, preserve their chosen
+  // pixel scale across the first ResizeObserver delivery, panels and resizes.
+  const [pixelScale, setPixelScale] = createSignal<number | null>(null);
   const [pan, setPan] = createSignal({ x: 0, y: 0 });
   const [dragging, setDragging] = createSignal(false);
   const [fetching, setFetching] = createSignal(false);
@@ -546,7 +157,7 @@ export default function PhotoView(props: {
   const [pastSpinnerDelay, setPastSpinnerDelay] = createSignal(false);
   const [previewError, setPreviewError] = createSignal('');
   const [reloadTick, setReloadTick] = createSignal(0);
-  const [fullLayer, setFullLayer] = createSignal<{ key: string; image: HTMLImageElement } | null>(
+  const [fullLayer, setFullLayer] = createSignal<{ key: string; image: HTMLImageElement; source?: string } | null>(
     null,
   );
   const [fullLoading, setFullLoading] = createSignal(false);
@@ -682,7 +293,7 @@ export default function PhotoView(props: {
       const srScale: 1 | 2 | 4 = sr === 2 || sr === 4 ? sr : 1;
       const controller = (previewController = new AbortController());
       const lane = {
-        source: assetSnap.source_key ? ('remote' as const) : ('local' as const),
+        source: networkAsset(assetSnap) ? ('remote' as const) : ('local' as const),
         priority: 'viewer' as const,
         signal: controller.signal,
       };
@@ -907,9 +518,14 @@ export default function PhotoView(props: {
       ),
     );
   });
+  const actualScale = createMemo(() => {
+    const scale = pixelScale();
+    return scale === null ? fitScale() : Math.max(0.2 * fitScale(), scale);
+  });
+  const zoom = createMemo(() => actualScale() / fitScale());
   const imageSize = createMemo(() => ({
-    width: sourceDims().width * fitScale() * zoom(),
-    height: sourceDims().height * fitScale() * zoom(),
+    width: sourceDims().width * actualScale(),
+    height: sourceDims().height * actualScale(),
   }));
   // Seamless background upgrade to `full` native pixel tier when zoomed past p2560,
   // including inside Darkroom Edit mode (clamped safely to GPU MAX_TEXTURE_SIZE).
@@ -952,14 +568,14 @@ export default function PhotoView(props: {
       uncropped && srScale > 1 ? (engine ? engine.getMaxTextureSize() : 8192) : undefined;
     const revision = props.asset.preview_revision || 0;
     const lane = {
-      source: props.asset.source_key ? ('remote' as const) : ('local' as const),
+      source: networkAsset(props.asset) ? ('remote' as const) : ('local' as const),
       priority: 'viewer' as const,
       signal: controller.signal,
     };
     setFullLoading(true);
     void (async () => {
       try {
-        await execute<Preview>(
+        const full = await execute<Preview>(
           'asset.preview',
           {
             id: props.asset.id,
@@ -992,7 +608,7 @@ export default function PhotoView(props: {
           rejectInFlightOnAbort: true,
         });
         if (!disposed && !controller.signal.aborted && requestKey() === key) {
-          setFullLayer({ key, image });
+          setFullLayer({ key, image, source: full?.source });
         }
       } catch (err) {
         if (
@@ -1099,7 +715,7 @@ export default function PhotoView(props: {
     const id = assetSnap.id;
     const revision = assetSnap.preview_revision || 0;
     const lane = {
-      source: assetSnap.source_key ? ('remote' as const) : ('local' as const),
+      source: networkAsset(assetSnap) ? ('remote' as const) : ('local' as const),
       priority: 'viewer' as const,
       signal: controller.signal,
     };
@@ -1191,11 +807,13 @@ export default function PhotoView(props: {
     const active = useWebglCanvas();
     const recipe = props.editRecipe ?? defaultRecipe();
     const onHist = props.onLiveHistogram;
+    const onFrame = props.onNavigatorFrame;
+    const key = requestKey();
     clearTimeout(histTimer);
     if (!active || !engine || !onHist) return;
     histTimer = setTimeout(() => {
-      if (!disposed && engine) {
-        onHist(engine.computeLiveHistogram(recipe));
+      if (!disposed && engine && key === lastUploadedKey && key === requestKey() && showingCurrentFrame()) {
+        onHist(engine.computeLiveHistogram(recipe, onFrame && ((surface) => onFrame(key, surface))));
       }
     }, 60);
   });
@@ -1214,8 +832,10 @@ export default function PhotoView(props: {
     };
   }
   function fit() {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    batch(() => {
+      setPixelScale(null);
+      setPan({ x: 0, y: 0 });
+    });
   }
   /** Zooms so the image point under the cursor stays under it. */
   function zoomAt(next: number, clientX?: number, clientY?: number) {
@@ -1229,12 +849,14 @@ export default function PhotoView(props: {
     const cx = clientX === undefined ? 0 : clientX - (rect.left + rect.width / 2);
     const cy = clientY === undefined ? 0 : clientY - (rect.top + rect.height / 2);
     const current = pan();
-    setZoom(target);
     const nextPan = {
       x: cx - (cx - current.x) * factor,
       y: cy - (cy - current.y) * factor,
     };
-    setPan(clampPan(nextPan, target));
+    batch(() => {
+      setPixelScale(Math.abs(target - 1) < 1e-6 ? null : target * fitScale());
+      setPan(clampPan(nextPan, target));
+    });
   }
   /** Idempotent snap to 100 % native pixels (used by the 1:1 segmented button). */
   function setActual(clientX?: number, clientY?: number) {
@@ -1244,16 +866,30 @@ export default function PhotoView(props: {
   /** Fit ⇄ 100 %, centred on the cursor when there is one (Z shortcut & double-click). */
   function toggleActual(clientX?: number, clientY?: number) {
     if (props.cropMode) return;
-    if (Math.abs(zoom() - 1) < 0.001) zoomAt(1 / fitScale(), clientX, clientY);
+    if (isFitZoom()) setActual(clientX, clientY);
     else fit();
   }
-  const isFitZoom = createMemo(() => Math.abs(zoom() - 1) < 0.02);
-  const isActualZoom = createMemo(
-    () => !isFitZoom() && Math.abs(fitScale() * zoom() - 1) < 0.02,
-  );
+  const isFitZoom = createMemo(() => pixelScale() === null);
+  const isActualZoom = createMemo(() => !isFitZoom() && Math.abs(actualScale() - 1) < 0.005);
   const isSmallImage = createMemo(() => fitScale() >= 0.995);
-  const displayZoomPercent = createMemo(() => Math.round(fitScale() * zoom() * 100));
+  const displayZoomPercent = createMemo(() => Math.round(actualScale() * 100));
   const isFullLayerReady = createMemo(() => fullLayer()?.key === requestKey());
+  // A saved edit or a small embedded JPEG may select the sensor even in auto mode.
+  const activeSource = () => {
+    if (!showingCurrentFrame()) return undefined;
+    return (isFullLayerReady() && fullLayer()?.source) || displayed()?.data.source;
+  };
+  const rawSource = () => {
+    switch (activeSource()) {
+      case 'raw_demosaic': return 'RAW 显影';
+      case 'remote_embedded_jpeg':
+      case 'embedded_jpeg': return '机内快览';
+      default: return 'RAW 预览';
+    }
+  };
+  const rawModeLabel = () => props.preferRaw
+    ? `${rawSource()}，已优先使用 RAW，点击改为自动选择`
+    : `${rawSource()}，自动选择，点击优先使用 RAW`;
   const isRemoteUnpinnedRaw = createMemo(
     () => props.asset.kind === 'raw' && Boolean(props.asset.source_key && !props.asset.cache_pinned),
   );
@@ -1285,7 +921,7 @@ export default function PhotoView(props: {
       props.onViewportChange({
         zoom: zoom(),
         fitScale: fitScale(),
-        actualScale: fitScale() * zoom(),
+        actualScale: actualScale(),
         rect: { x: rx, y: ry, width: visW, height: visH },
         pannable: imgW > stageW + 1 || imgH > stageH + 1,
       });
@@ -1815,12 +1451,12 @@ export default function PhotoView(props: {
                       data-testid="zoom-raw-status"
                       aria-label={
                         isRemoteUnpinnedRaw()
-                          ? '远端机内快览，未下载本地原片'
+                          ? `${rawSource()}，远端原片未开启离线保留`
                           : '机内快览，当前解码器暂不支持此 RAW 格式'
                       }
                       data-tooltip={
                         isRemoteUnpinnedRaw()
-                          ? '远端机内快览 · 只读\n未下载本地原片，下载缓存后可切换 RAW 原片'
+                          ? `${rawSource()} · 按需缓存\n在信息面板开启离线保留后可选择 RAW 显影`
                           : '机内快览 · RAW 解码暂不可用\n当前解码器暂不支持此格式原始显影'
                       }
                       data-tip-side="top"
@@ -1844,17 +1480,9 @@ export default function PhotoView(props: {
                   class="zoom-icon-toggle zoom-raw-toggle"
                   aria-pressed={!!props.preferRaw}
                   aria-keyshortcuts="Shift+R"
-                  aria-label={
-                    props.preferRaw
-                      ? '当前为 RAW 原片，点击切回机内快览'
-                      : '当前为机内快览，点击切换至 RAW 原片'
-                  }
+                  aria-label={rawModeLabel()}
                   data-testid="zoom-raw-toggle"
-                  data-tooltip={
-                    props.preferRaw
-                      ? 'RAW 原片 · 点击切回机内快览\n传感器原始显影，还原完整宽容度'
-                      : '机内快览 · 点击切换 RAW 原片\n使用相机内嵌预览，切图零等待'
-                  }
+                  data-tooltip={rawModeLabel() + '\n自动模式会根据已保存的编辑和可用分辨率选择预览。'}
                   data-kbd="Shift+R"
                   data-tip-side="top"
                   data-tip-align="end"
@@ -1864,7 +1492,7 @@ export default function PhotoView(props: {
                     when={!fullLoading()}
                     fallback={<span class="spinner small" aria-hidden="true" />}
                   >
-                    <Icon name={props.preferRaw ? 'aperture' : 'camera'} size={14} />
+                    <Icon name={activeSource() === 'raw_demosaic' ? 'aperture' : 'camera'} size={14} />
                   </Show>
                 </button>
               </Show>
@@ -1880,9 +1508,10 @@ export default function PhotoView(props: {
                 const frame = displayed();
                 const baseDims = baseSourceDims();
                 const src = sourceDims();
-                const decodedSrc = frame?.data.source;
-                const isFallbackEmbedded =
-                  isRaw && (props.rawFallback || decodedSrc === 'embedded_jpeg' || !effectivePreferRaw());
+                const decodedSrc = activeSource();
+                const isFallbackEmbedded = isRaw && (decodedSrc === 'embedded_jpeg' ||
+                  decodedSrc === 'remote_embedded_jpeg' ||
+                  (!decodedSrc && (props.rawFallback || !effectivePreferRaw())));
                 const isFullLoaded =
                   fullLayer()?.key === requestKey() ||
                   (!!frame &&
@@ -1908,11 +1537,17 @@ export default function PhotoView(props: {
                     if (isRemoteUnpinned) {
                       return {
                         icon: 'cloud' as const,
-                        tooltip: `远端机内快览 · ${baseDims.width} × ${baseDims.height}\n未下载本地原片，调色即时响应；导出时按需读取原片`,
+                        tooltip: `远端机内快览 · ${baseDims.width} × ${baseDims.height}\n如需优先使用 RAW，请先在信息面板开启离线保留`,
                         tone: 'neutral' as const,
                         loading: fullLoading(),
                       };
                     }
+                    if (!isRawUnavailableOrFallback()) return {
+                      icon: 'camera' as const,
+                      tooltip: `机内快览 · ${frame?.data.width} × ${frame?.data.height}\n当前调色基于相机内嵌预览`,
+                      tone: 'neutral' as const,
+                      loading: fullLoading(),
+                    };
                     return {
                       icon: 'alert-circle' as const,
                       tooltip: `机内快览 · RAW 解码暂不可用（${baseDims.width} × ${baseDims.height}）\n当前解码器暂不支持此格式显影，仅基于内嵌预览调色`,
@@ -1931,8 +1566,8 @@ export default function PhotoView(props: {
                   return {
                     icon: 'aperture' as const,
                     tooltip: isFullLoaded
-                      ? `RAW 原片 · ${src.width} × ${src.height}（全尺寸）\n暗房预览与导出画质一致`
-                      : `RAW 原片 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸，导出始终使用原片`,
+                      ? `RAW 原片 · ${src.width} × ${src.height}（全尺寸）\n基于传感器数据显影`
+                      : `RAW 显影 · ${frame?.data.width} × ${frame?.data.height} 预览\n放大至 1:1 时加载全尺寸`,
                     tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                     loading: false,
                   };
@@ -1948,8 +1583,8 @@ export default function PhotoView(props: {
                 return {
                   icon: 'photo' as const,
                   tooltip: isFullLoaded
-                    ? `原图全尺寸 · ${src.width} × ${src.height}\n暗房预览与导出画质一致`
-                    : `原图底图 · 2560px 预览（原图 ${src.width} × ${src.height}）\n放大至 1:1 自动加载全尺寸`,
+                    ? `原图全尺寸 · ${src.width} × ${src.height}\n正在使用全尺寸底图`
+                    : `原图底图 · ${frame?.data.width} × ${frame?.data.height} 预览\n放大至 1:1 自动加载全尺寸`,
                   tone: isFullLoaded ? ('full' as const) : ('proxy' as const),
                   loading: false,
                 };

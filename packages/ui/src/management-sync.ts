@@ -49,23 +49,30 @@ export function needsCatalogReconcile(
   next: Asset,
 ): boolean {
   if (!change || (options.library_id && next.library_id !== options.library_id)) return false;
-  if (change === 'edit' || change === 'crop') {
-    if (!previous) return true;
-    const isPaired = Boolean(previous.variants?.length || next.variants?.length);
-    if (!isPaired) return false;
-    const prevEdited = Boolean(previous.has_edits || previous.edit || previous.crop);
-    const nextEdited = Boolean(next.has_edits || next.edit || next.crop);
-    return prevEdited !== nextEdited;
+  // Several notifications for one asset may collapse to a single full row.
+  // A later flag change must not hide an earlier sort or filter change.
+  const rating = change === 'rating' || (previous && previous.rating !== next.rating);
+  const flag = change === 'flag' || (previous && (previous.flag ?? 'none') !== (next.flag ?? 'none'));
+  const label = change === 'color_label' ||
+    (previous && (previous.color_label ?? 'none') !== (next.color_label ?? 'none'));
+  const keywords = change === 'keywords' ||
+    (previous && JSON.stringify(previous.keywords || []) !== JSON.stringify(next.keywords || []));
+  if (options.review_state && (rating || flag)) return true;
+  if (options.collection_id && (rating || flag || label || keywords)) return true;
+  if (rating && (options.rating || options.rating_max !== undefined || options.sort_by === 'rating')) return true;
+  if (flag && options.flag && options.flag !== 'any') return true;
+  if (label && options.color_label && options.color_label !== 'any') return true;
+  if (keywords && (options.keyword || options.query)) return true;
+  if (!previous) return !['rating', 'flag', 'color_label', 'keywords'].includes(change);
+  if (previous.variants?.length || next.variants?.length) {
+    const before = Boolean(previous.has_edits || previous.edit || previous.crop);
+    const after = Boolean(next.has_edits || next.edit || next.crop);
+    if (before !== after) return true;
   }
-  if (options.collection_id) {
-    if (change === 'rating' || change === 'flag' || change === 'color_label' || change === 'keywords')
-      return true;
-  }
-  if (change === 'rating') return !!options.rating || options.sort_by === 'rating';
-  if (change === 'flag') return !!options.flag && options.flag !== 'any';
-  if (change === 'color_label') return !!options.color_label && options.color_label !== 'any';
-  if (change === 'keywords') return !!options.keyword || !!options.query;
-  if (!previous) return true;
+  if ((options.captured_from || options.captured_to) && previous.captured_at !== next.captured_at)
+    return true;
+  if ((options.camera || options.lens) && JSON.stringify(previous.metadata) !== JSON.stringify(next.metadata))
+    return true;
   if (options.query && JSON.stringify(previous.metadata) !== JSON.stringify(next.metadata))
     return true;
   if (
@@ -75,7 +82,7 @@ export function needsCatalogReconcile(
   )
     return true;
   const field = options.sort_by || 'captured_at';
-  return previous[field] !== next[field] || (!!options.rating && previous.rating !== next.rating);
+  return previous[field] !== next[field];
 }
 
 /** Coalesce bursts while retaining a pixel change followed by a rating change. */

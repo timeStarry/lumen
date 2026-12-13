@@ -13,7 +13,9 @@ const POPOVER_WIDTH = 272;
 
 export const SORT_OPTIONS = SORT_FIELD_OPTIONS;
 
-export function sortSelectTitle(sort: NonNullable<AssetListOptions['sort_by']>): string | undefined {
+export function sortSelectTitle(
+  sort: NonNullable<AssetListOptions['sort_by']>,
+): string | undefined {
   if (sort === 'captured_at') {
     return '按相机当地记录的拍摄时间排序；待索引或无有效时间的照片置后。';
   }
@@ -39,6 +41,7 @@ export default function LibraryViewOptions(props: {
   onBurstStacks: (value: boolean) => void;
   hideRejected: boolean;
   hideRejectedLocked: boolean;
+  hideRejectedHint: string;
   onHideRejected: (value: boolean) => void;
   thumbSize: number;
   onThumbSize: (value: number) => void;
@@ -225,11 +228,7 @@ export default function LibraryViewOptions(props: {
               <div class="library-view-row">
                 <div class="library-view-row-copy">
                   <span>隐藏淘汰</span>
-                  <small>
-                    {props.hideRejectedLocked
-                      ? '当前旗标筛选已排除淘汰照片'
-                      : '网格中不显示已标记淘汰的照片'}
-                  </small>
+                  <small>{props.hideRejectedHint}</small>
                 </div>
                 <Switch
                   label="隐藏淘汰"

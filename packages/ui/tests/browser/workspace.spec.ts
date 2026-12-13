@@ -100,13 +100,15 @@ test('keyboard modal focus is trapped and narrow desktop view remains accessible
     .click();
   await page.getByRole('button', { name: '添加网络位置', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await expect(page.getByRole('button', { name: '关闭对话框' })).toBeFocused();
+  await expect(page.getByRole('textbox', { name: '显示名称' })).toBeFocused();
+  await page.getByRole('button', { name: '关闭对话框' }).focus();
   await page.keyboard.press('Shift+Tab');
   await expect(page.getByRole('button', { name: '取消', exact: true })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: '关闭对话框' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).not.toBeVisible();
+  await expect(page.getByRole('button', { name: '添加网络位置', exact: true })).toBeFocused();
   await page
     .getByRole('navigation', { name: '主导航' })
     .getByRole('button', { name: '设置', exact: true })

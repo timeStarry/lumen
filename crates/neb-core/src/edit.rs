@@ -9,6 +9,18 @@ use sha2::{Digest, Sha256};
 use crate::Crop;
 
 pub const EDIT_RECIPE_VERSION: u32 = 1;
+pub(crate) const EDIT_SECTIONS: &[&str] = &[
+    "geometry",
+    "optics",
+    "wb",
+    "tone",
+    "curve",
+    "color",
+    "hsl",
+    "masks",
+    "detail",
+    "super_res",
+];
 
 fn recipe_v1() -> u32 {
     EDIT_RECIPE_VERSION
@@ -1235,6 +1247,37 @@ impl Default for EditRecipe {
 }
 
 impl EditRecipe {
+    /// Decode an explicit command input, not a persisted catalog or XMP row.
+    /// An accidentally wrapped response such as {"recipe":{...}} must not
+    /// deserialize to an identity recipe and reset the user's existing edits.
+    pub fn from_input(value: Value) -> Result<Self> {
+        Self::check_input_keys(&value)?;
+        let mut recipe: Self =
+            serde_json::from_value(value).context("E_INVALID: Invalid EditRecipe payload")?;
+        recipe.canonicalize();
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    fn check_input_keys(value: &Value) -> Result<()> {
+        let fields = value
+            .as_object()
+            .context("E_INVALID: Expected an EditRecipe object")?;
+        if let Some(version) = fields.get("version") {
+            ensure!(
+                version.as_u64() == Some(u64::from(EDIT_RECIPE_VERSION)),
+                "E_INVALID: Unsupported EditRecipe version"
+            );
+        }
+        for key in fields.keys() {
+            ensure!(
+                key == "version" || EDIT_SECTIONS.contains(&key.as_str()),
+                "E_INVALID: Unknown EditRecipe field {key}"
+            );
+        }
+        Ok(())
+    }
+
     pub fn from_crop(crop: Crop) -> Self {
         Self {
             geometry: GeometryEdit {
@@ -1289,7 +1332,8 @@ impl EditRecipe {
     }
 
     pub fn canonicalize(&mut self) {
-        self.version = EDIT_RECIPE_VERSION;
+        // Serde supplies v1 only when omitted. Preserve explicit versions so
+        // validation can reject newer recipes before dropping unknown fields.
         self.geometry.canonicalize();
         self.optics.canonicalize();
         self.wb.canonicalize();
@@ -1358,6 +1402,7 @@ impl EditRecipe {
             patch.is_object(),
             "E_INVALID: Edit recipe patch must be a JSON object"
         );
+        Self::check_input_keys(patch)?;
         let mut current = serde_json::to_value(&*self)?;
         json_merge_patch(&mut current, patch);
         let mut updated: EditRecipe =

@@ -88,6 +88,18 @@
   background: var(--nl-star);
   pointer-events: none;
 }
+.nl-rail-progress {
+  position: absolute;
+  inset-inline: var(--nl-s-2);
+  bottom: var(--nl-s-1);
+  pointer-events: none;
+}
+.nl-rail-badge[data-import='finished'] {
+  background: var(--nl-pick);
+}
+.nl-rail-badge[data-import='attention'] {
+  background: var(--nl-warn);
+}
 .nl-shell > .manager-workspace,
 .nl-shell > main {
   min-width: 0;
@@ -125,12 +137,14 @@
     padding: var(--nl-s-3) var(--nl-s-2);
     border-right: 1px solid var(--nl-line);
     visibility: hidden;
+    pointer-events: none;
     transform: translateX(-100%);
     transition:
       transform var(--nl-d-base) var(--nl-ease),
       visibility 0s linear var(--nl-d-base);
   }
   .nav-open .nl-rail {
+    pointer-events: auto;
     visibility: visible;
     transform: none;
     transition: transform var(--nl-d-base) var(--nl-ease);
@@ -156,9 +170,6 @@
     width: auto;
     height: auto;
     clip-path: none;
-  }
-  .rail-open {
-    display: none;
   }
   .nl-drawer-scrim-button {
     position: fixed;
