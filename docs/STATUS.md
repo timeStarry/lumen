@@ -1,8 +1,8 @@
 # 实施状态
 
-本页对应 0.4.0。已发布版本以 [GitHub Releases](https://github.com/timeStarry/lumen/releases) 为准。参阅[产品评审与验证记录](PRODUCT-REVIEW-20261212.md)、[图库与回收](CATALOG-REVIEW.md)、[导入恢复](IMPORT-REVIEW.md)和 [CLI 使用说明](CLI.md)。
+本页对应 0.4.1。已发布版本以 [GitHub Releases](https://github.com/timeStarry/lumen/releases) 为准。参阅[产品评审与验证记录](PRODUCT-REVIEW-20261212.md)、[图库与回收](CATALOG-REVIEW.md)、[导入恢复](IMPORT-REVIEW.md)和 [CLI 使用说明](CLI.md)。
 
-0.4.0 沿用 schema 15，包括编辑配方、快照、预设与批量编辑记录。未知结构会拒绝迁移。使用 0.2.7 或更早版本回退前需恢复对应备份。本轮双向读写检查使用 0.3.1 与候选版，详见[测试策略](TESTING.md)。
+0.4.1 沿用 schema 15，包括编辑配方、快照、预设与批量编辑记录。未知结构会拒绝迁移。使用 0.2.7 或更早版本回退前需恢复对应备份。本轮双向读写检查使用 0.3.1 与候选版，详见[测试策略](TESTING.md)。
 
 当前同步发布 **Windows x64**（NSIS 安装器与独立程序 ZIP，均随包同目录附带 `lumen-cli.exe`）和 **macOS Universal**（Apple Silicon 与 Intel 通用 DMG 安装镜像、应用内更新包与 `Lumen.app/Contents/MacOS/lumen-cli`）。Rust 核心、CLI 与 Tauri 桌面界面共用命令服务；Linux 尚未完成本版本发布包验收。
 
