@@ -1,4 +1,24 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
+
+const viewerCapPath = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../../crates/neb-app/capabilities/viewer.json',
+);
+const viewerPermissions = new Set<string>(
+  (JSON.parse(fs.readFileSync(viewerCapPath, 'utf8')) as { permissions?: string[] }).permissions ??
+    [],
+);
+const windowCommandPermission: Record<string, string> = {
+  '$native/plugin:window|set_theme': 'core:window:allow-set-theme',
+  '$native/plugin:window|set_title': 'core:window:allow-set-title',
+  '$native/plugin:window|is_fullscreen': 'core:window:allow-is-fullscreen',
+  '$native/plugin:window|set_fullscreen': 'core:window:allow-set-fullscreen',
+  '$native/plugin:window|close': 'core:window:allow-close',
+  '$native/plugin:window|destroy': 'core:window:allow-destroy',
+};
 import type { Asset, Library } from '../../src/model';
 import { browserCullMarks } from '../../src/library/cull-snapshot';
 import { applyBrowserMarks } from '../../src/library/marks';
@@ -212,12 +232,18 @@ export async function fixture(
         case '$native/plugin:window|set_theme':
         case '$native/plugin:window|set_title':
         case '$native/plugin:window|is_fullscreen':
+        case '$native/plugin:window|set_fullscreen':
+        case '$native/plugin:window|close':
+        case '$native/plugin:window|destroy': {
+          const required = windowCommandPermission[call.command];
+          if (required && !viewerPermissions.has(required)) {
+            throw new Error(
+              `${call.command} not allowed by viewer.json (missing permission: ${required})`,
+            );
+          }
           result = call.command.endsWith('is_fullscreen') ? false : null;
           break;
-        case '$native/plugin:window|close':
-        case '$native/plugin:window|destroy':
-          result = null;
-          break;
+        }
         default:
           throw new Error(`Unexpected culling fixture: ${call.command}`);
       }
