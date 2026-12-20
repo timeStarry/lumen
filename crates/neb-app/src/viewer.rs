@@ -334,4 +334,39 @@ mod tests {
             culling_context("a".into(), vec![], None, Some(queue(serde_json::json!([]))));
         assert_eq!(not_object.err().unwrap().code, "E_INVALID");
     }
+
+    #[test]
+    fn viewer_capability_allows_closing_and_destroying_viewer_windows() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/viewer.json")).unwrap();
+        let windows: Vec<&str> = cap["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            windows.contains(&"viewer-*"),
+            "viewer capability must cover viewer-* windows"
+        );
+        let perms: Vec<&str> = cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for required in [
+            "core:window:allow-close",
+            "core:window:allow-destroy",
+            "core:window:allow-is-fullscreen",
+            "core:window:allow-set-fullscreen",
+            "core:window:allow-set-title",
+            "core:window:allow-set-theme",
+        ] {
+            assert!(
+                perms.contains(&required),
+                "viewer capability is missing required permission {required} (needed by Tauri v2 onCloseRequested -> destroy)"
+            );
+        }
+    }
 }

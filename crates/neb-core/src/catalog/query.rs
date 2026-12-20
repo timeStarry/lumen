@@ -18,6 +18,10 @@ use review::ReviewState;
 
 const LIST_MEMO_ENTRIES: usize = 8;
 
+// Retain local absences for recovery by ID, outside of browsing and selection.
+// A remote row may still have an offline snapshot, even after a remote scan.
+pub(super) const BROWSABLE_SOURCE: &str = "(availability<>'missing' OR source_key IS NOT NULL)";
+
 #[derive(Deserialize)]
 pub(super) struct AssetQuery {
     /// Only `asset.ids` needs a compact snapshot of the selectable file pairs.
@@ -215,7 +219,7 @@ impl Core {
         let query = query.trim();
 
         let (scope_sql, mut where_params) = visible_scope(args.library_id.as_deref());
-        let mut clauses: Vec<String> = vec![scope_sql.to_owned()];
+        let mut clauses = vec![scope_sql.to_owned(), BROWSABLE_SOURCE.to_owned()];
         let mut smart_uses_full_rev = false;
 
         if let Some(rating) = args.rating {

@@ -7,6 +7,7 @@ use rusqlite::TransactionBehavior;
 use serde_json::{json, Value};
 
 use super::{load_keywords_for_asset, parse, replace_asset_keywords_tx, xmp, Core, KeywordSetArgs};
+use crate::catalog::query::BROWSABLE_SOURCE;
 
 fn normalize(items: &[String]) -> Result<BTreeSet<String>> {
     items
@@ -23,12 +24,12 @@ impl Core {
         self.library(library_id)?;
         let db = self.db()?;
         let tx = db.unchecked_transaction()?;
-        let mut query = tx.prepare(
+        let mut query = tx.prepare(&format!(
             "SELECT a.rowid, a.id, k.path FROM keywords k
              JOIN asset_keywords ak ON ak.keyword_id=k.id
              JOIN assets a ON a.id=ak.asset_id AND a.library_id=k.library_id
-             WHERE k.library_id=?1 AND a.trashed_at IS NULL",
-        )?;
+             WHERE k.library_id=?1 AND a.trashed_at IS NULL AND {BROWSABLE_SOURCE}",
+        ))?;
         let mut rows = query.query([library_id])?;
         // Most libraries start with no tags. Don't build a pair index just to
         // populate an empty suggestion list on cold start.

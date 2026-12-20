@@ -12,10 +12,12 @@
 - 同一物理目录的直连图库与本地存储源可以双向转换。用 `library.add` 指定本地存储源，若存储位置、存储根目录及 `prefix` 合成的目录与原直连库一致，复用原图库。`library.update` 在两种引用方式间切换时也会核对目录。转换在同一事务内更新位置、文件键及工作绑定，保留资产 ID、标记、编辑和任务进度。若已有扫描等操作占用该库，`library.add` 返回 `E_IN_USE`，可在操作结束后重试。
 - `library.relocate {id,root}` → `Library`；外接移动硬盘挂载路径变化后无损重新定位本地图片库根目录，保留全部资产 ID、星级、旗标、色标、裁剪配方、精选集成员与层级关键词，重写库内资产绝对路径而无需清空重建索引，不修改原文件。
 - `library.remove {id}` → `{id,removed_assets}`；移除库登记和索引/配方，不删除原文件、来源目录或存储源。
-- `library.scan {library_id}` → `{indexed,skipped,moved?,errors:[{path,message}],partial?,cancelled?}`。本地扫描跳过 `.photoslibrary`、`.aplibrary`、`.lrdata`、`.lrcat-data`、`.app`、`.bundle`、`.framework` 等子包目录。远端递归索引目录属性，不下载原图。
+- `library.scan {library_id}` → `{indexed,skipped,moved?,missing?,errors:[{path,message}],partial?,cancelled?}`。本地扫描跳过 `.photoslibrary`、`.aplibrary`、`.lrdata`、`.lrcat-data`、`.app`、`.bundle`、`.framework` 等子包目录。远端递归索引目录属性，不下载原图。
+- 本地完整扫描与快速扫描的 `missing` 表示本次新标记为缺失的文件数。只在目录枚举完整、根目录仍可访问时核对缺失。已识别的移动、已进废纸篓和此前已标缺失的文件不重复计数。即使 `indexed` 和 `moved` 均为零，`missing > 0` 也需要刷新图库。
 - `moved` 仅在本地扫描中返回。只有一份缺失记录与一份新增文件的大小和快速指纹匹配时，扫描才认定为移动或改名。新路径和原资产 ID 在同一事务中更新，保留标记、配方和精选集。候选有歧义时保留原记录，不推断归属。快速指纹不是完整文件的内容校验，详见 `library.fingerprint.start`。
 - `library.scan_quick {library_id}` 对本地库比较目录修改时间。目录未变时跳过索引，检查原地改写的内容请使用 `library.scan`。取消后保留已提交的批次，未完成扫描不发布新的目录时间记录，下次快速扫描会重新检查。扫描中断开根目录返回 `E_OFFLINE`，不会把整库误判为已删除。
 - `asset.list {library_id?,collection_id?,folder?,query?,rating?,rating_max?,focal_min?,focal_max?,iso_min?,iso_max?,flag?:'any'|'pick'|'none'|'reject'|'not_reject',review_state?:'pick'|'reject'|'rated'|'unmarked',color_label?:'any'|'none'|'red'|'yellow'|'green'|'blue',keyword?,format?:'all'|'photo'|'raw'|'jpeg'|'video',sort_by?:'captured_at'|'created_at'|'modified_at'|'filename'|'rating',sort_direction?:'asc'|'desc',import_batch_id?,camera?,lens?,captured_from?,captured_to?,limit?,offset?}` → `{items:Asset[],total,file_total}`；`format='photo'` 限定静态图像（排除 `kind='video'`），`format='video'` 限定常见视频格式（`mp4`/`mov`/`m4v`/`webm`/`avi`/`mkv`/`mts`/`m2ts`/`3gp`）；`collection_id` 限定手动精选集成员或动态套用智能精选集规则；`keyword` 按层级关键词前缀匹配（筛选父词如 `人像` 自动包含 `人像 > 客片`）；`camera` / `lens` 精确匹配 EXIF 或 QuickTime 元数据的 `Camera` / `Lens`，`captured_from` / `captured_to` 为含端点的 `YYYY-MM-DD`，按相机当地日期比较，没有拍摄时间的影像不落入任何日期范围，格式不对返回 `E_INVALID`；格式/评级/旗标/色标/关键词/搜索与排序字段/方向可任意组合，后端缺省为 all / any / captured_at / desc（桌面与前端可在“设置 → 外观与浏览 → 图片库默认排序”配置进入图库与重置视图时默认应用的排序字段与方向，初始默认为 `captured_at` / `desc`）；`not_reject` 隐藏淘汰。筛选、配对、排序均先于分页，`total` 为显示项数，`file_total` 为筛选命中的实体文件数。captured_at与created_at升降序的未知值均置后，再以path/id升序稳定排序。选择拍摄时间只查索引，不隐式读取整库原件或连接远端。
+  - 已确认缺失的本地原片（`source_key IS NULL` 且 `availability='missing'`）从列表、全选 ID、概览、文件夹和精选集计数中排除。仍可按 ID 读取索引记录。文件放回原路径并重新扫描后，原 ID、标记、编辑配方和精选集归属重新可见。外接卷离线不会自动隐藏照片，远端条目的离线浏览规则不变。
   - `query` 最多 256 个字符。含字母或数字时按全文词前缀检索，并检索关键词路径。纯符号查询在文件名和关键词路径中按原文查找，`%`、`_` 与表情不会变成通配符。`keyword` 匹配完整路径或以该路径为父项的子级，区分大小写。`folder` 按库内相对目录分段精确匹配并含子目录。
   - `rating` 为最低星级，`rating_max` 为最高星级，均为 0 至 5。焦段（毫米）和 ISO 上下限也包含端点。概览图表的分组区间已与现有筛选求交。
 - `asset.cull_marks {ids:string[],include_items?:boolean}` → `{checked:number,marks:{id,flag:'pick'|'reject'}[],missing:string[],items?:Asset[]}`。桌面与 CLI 共用只读查询。每次 1 至 1,000 个互不重复的 ID，每个为 1 至 64 个 ASCII 字母、数字或连字符。非法输入返回 `E_INVALID`。按传入顺序核对，既不重新匹配筛选，也不折叠显式指定的 ID。`checked` 包括未打旗及缺失项，`marks` 仅返回留用和淘汰，`missing` 列出已删除、已进入废纸篓或不存在的 ID。原片离线但记录仍在的照片可以核对。
@@ -41,7 +43,7 @@
 - `collection.list {library_id}` → `Collection[]`。`collection.get {id}`、`collection.create {library_id,name,kind?,rules?,asset_ids?}`、`collection.update {id,name?,rules?}` → `Collection`。返回字段为 `{id,library_id,name,kind:'manual'|'smart',rules?,rule_error?,item_count,created_at}`。`collection.delete {id}` → `{id}`，只移除虚拟精选集。
   - 默认为手动精选集。创建和可选的初始 `asset_ids` 同事务提交，最多 100,000 个输入 ID。安装版 0.3.1 曾忽略初始列表，混用旧服务时须复核 `item_count`。`collection.add_assets {id,asset_ids}` → `{added,collection}`，`collection.remove_assets {id,asset_ids}` → `{removed,collection}`。每次 1 至 100,000 个 ID，按当前配对规则展开并去重。找不到、已回收、跨库或写入失败会回滚整批。`added` 和 `removed` 计实际变化的文件数，`item_count` 计当前可见照片数。
   - 智能精选集用 `rules` 保存列表筛选条件，拒绝手动成员、未知字段、跨库、引用其他精选集及分页条件。旧规则损坏时返回 `rule_error`，不影响其他精选集。查询该集会返回 `E_INVALID`，须先重新编辑规则。
-- `library.keywords {library_id}` → `[{path,count}]`。每条路径包含所有子级命中，配对后每张只计一次。保留已标记丢失的照片，排除废纸篓。先按命中数降序，再按路径升序，最多 500 项。
+- `library.keywords {library_id}` → `[{path,count}]`。每条路径包含所有子级命中，配对后每张只计一次。与图库列表一致，排除废纸篓和已确认缺失的本地原片。先按命中数降序，再按路径升序，最多 500 项。
 - `asset.keywords.set {ids,replace?:string[],add?:string[],remove?:string[]}` → `{updated,keywords:string[]}`。同库每次 1 至 1,000 个 ID，扩展配对。先以 `replace` 替换，再移除、添加。`replace:[]` 表示清空。支持 `>` 或 `|` 分隔，最多 8 层、160 字符。无有效操作、同时添加和移除同一路径、非法路径或失效 ID 会拒绝整批。`keywords` 是首个 ID 最终的路径列表。`updated` 统计改变的实体文件，仅对这些文件按策略同步 XMP。重复提交相同内容返回 0，不触发写入。
 - `asset.refresh {id}` → `Asset`；显式更新原图，包含固定离线版本。远端新文件完整接收、核对长度、计算 SHA-256 并校验发布后才切换引用。即使旧版本没有指纹，刷新也会记录新摘要；网络、预约或发布失败保留旧缓存。评级与裁剪保留。
 - `asset.fetch_original {id}` → `Asset`；显式获取缺失原图，已有当前缓存时复用；允许手动预览策略下下载。
@@ -74,6 +76,8 @@
 `Library={id,name,root,created_at,storage_id,source_prefix,hidden,pair_raw_jpeg,source_kind,source_name,source_endpoint,source_revision?,connected,network_path?,asset_count,latest_capture,cover_asset_ids}`。`library.list` 的汇总取自同一个索引快照，`asset_count` 统计未移入废纸篓、未标记丢失的文件数（RAW 与 JPEG 各计一份），`latest_capture` 为其中最新的拍摄日或 `null`，`cover_asset_ids` 最多 4 个可用或远端文件。`source_prefix` 相对于存储源的 root；远端库的 `root` / `Asset.path` 是历史稳定逻辑路径，不保证指向现用物理缓存。实际I/O按缓存对象的root/relative_path解析，迁移不改库绑定或资产身份；原始位置用来源字段表示。独立打开文件的隐藏库不出现在 `library.list` 和默认 `asset.list` 中。
 
 `pair_raw_jpeg=true` 时，同库、同目录、同文件名主体且恰好一份 RAW 和一份 JPG/JPEG，二者的导入批次相同（或都未登记批次）才配对，文件名主体区分大小写，扩展名忽略大小写。配对在筛选前确定。按批次登记变化会使旧的配对和分页缓存失效，避免自动切换编辑源、同步标记或回收时涉及其他导入。只有一份命中时显示命中的文件。两份都命中时优先显示未丢失的文件，再优先显示有编辑的 RAW，其他情况显示 JPEG。按代表文件的字段排序。配对项附 `variants:[{id,filename,extension,kind,has_edits,size,missing}]`，按 RAW、JPEG 顺序排列。两份文件可以分别打开、编辑和导出，打标与关键词操作作用于整组。读取 XMP 后，如果 RAW 的编辑状态发生变化，下次列表查询会重新选择代表文件。
+
+本地配对中有一份已标记缺失时，剩余文件单独显示，缺失项不能作为编辑源或跟随批量操作。同名文件的歧义检查仍包含缺失记录，以免误配。
 
 `Asset={id,library_id,path,filename,extension,kind:'raster'|'raw'|'video',size,modified_at,created_at,captured_at,capture_status:'available'|'missing'|'pending',width?:number,height?:number,rating:number,metadata:Record<string,string>,crop?:{x,y,width,height},availability:string,source_key:string|null}`。视频资产（`kind='video'`）索引容器宽高、旋转方向、`Duration`、`Duration Seconds`、`Video Codec`、`Frame Rate` 及 QuickTime `Camera`/`Lens`/拍摄时间；macOS 通过硬件加速 `AVAssetImageGenerator` 提取关键帧海报缩略图，无关键帧解码器或不支持 Range 的远端存储自动回退至等比视频暗色封面卡，绝不为生成缩略图下载整部远端大视频。视频完整支持星级、旗标、色标、关键词、精选集、`.xmp` 伴随文件与 `asset.export_original` 原片导出；静态图像专属能力（`asset.crop`、`asset.histogram`、`asset.export` JPEG 重编码）对视频明确返回 `E_UNSUPPORTED`。远端 `path` 为缓存位置，`source_key` 为存储源内原始键；`asset.get`不下载正文，preview/histogram/export可按需获取并解析，文件名始终保留原名。未获得远端修改时间时 `modified_at` 为空，不把缓存写入时间伪装成拍摄或原始修改时间。
 
@@ -147,7 +151,7 @@ Nikon Z 5 II（`NIKON Z5_2`）和 Z 30（`NIKON Z 30`）使用 rawler 0.8.0 的�
 
 `Workflow` 包含 `{id, name, library_id, library_name, source_unavailable, folder?, import_batch_id?, batch?: ImportBatch, stages: string[], completed, archived, revision, created_at, updated_at}`。时间为 UTC RFC 3339 字符串。无值的 `folder`、`import_batch_id`、`batch` 省略。批次通过实际 ID 关联，与 `import.history` 使用同一份目录记录，超过 `import.batches` 最近 200 条的范围仍可用。
 
-创建时仅检查本机索引中的可见图库及未移入废纸篓的文件。传 `folder` 使用 `library.folders` 的相对路径，区分大小写，含子目录。省略或传空字符串代表整库。传 `import_batch_id` 限定到本库对应批次，不能同时指定非空目录。客户端可将选择来源时 `library.list` 返回的原始字段作为 `expected_binding: {root: string, storage_id?: string | null, source_prefix?: string}` 传入。创建事务内按原值比对，省略的存储 ID 和前缀分别视为 `null` 和空串。绑定已变更时返回 `E_CONFLICT`。传入的路径只用于比对，不会打开或写入该路径。
+创建时仅检查本机索引中的可见图库和可浏览文件。所选范围只有已确认缺失的本地原片或废纸篓记录时，返回 `E_NOT_FOUND`。传 `folder` 使用 `library.folders` 的相对路径，区分大小写，含子目录。省略或传空字符串代表整库。传 `import_batch_id` 限定到本库对应批次，不能同时指定非空目录。客户端可将选择来源时 `library.list` 返回的原始字段作为 `expected_binding: {root: string, storage_id?: string | null, source_prefix?: string}` 传入。创建事务内按原值比对，省略的存储 ID 和前缀分别视为 `null` 和空串。绑定已变更时返回 `E_CONFLICT`。传入的路径只用于比对，不会打开或写入该路径。
 
 工作范围随索引变化。列表不读取原图，也不逐项请求照片统计。查看工作时向 `asset.stats`、`asset.list`、`asset.ids` 传入可选的 `workflow_id` 和工作对应的 `library_id`、`folder`、`import_batch_id`。查询会在读取照片的同一事务内校验来源，包括缓存命中时。工作不存在、来源失效或范围不一致时返回 `E_CONFLICT`。可叠加星级、旗标等普通筛选。`workflow_id` 只随当前查询传递，不能写入智能精选集规则。`asset.cull_marks` 仍按冻结的文件 ID 读取。
 

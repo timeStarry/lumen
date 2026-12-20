@@ -165,3 +165,21 @@ test('standalone toolbar close also stays open after an edit failure', async ({ 
   await expect(panel).toBeVisible();
   expect(calls.some((call) => call.command === '$native/plugin:window|close')).toBe(false);
 });
+
+test('non-library standalone viewer closes cleanly via toolbar and native close under viewer capability ACL', async ({
+  page,
+}) => {
+  const { calls } = await fixture(page, { fromFile: true });
+  const closed = () => calls.filter((call) => call.command === '$native/plugin:window|close');
+  const destroyed = () => calls.filter((call) => call.command === '$native/plugin:window|destroy');
+
+  await page.goto('/?viewer=1');
+  await expect(page.locator('.viewer-banner')).toContainText('不在图片库中');
+
+  // Toolbar × invokes plugin:window|close, then OS delivers close-requested which calls plugin:window|destroy.
+  await page.getByRole('button', { name: '关闭查看器（Esc）' }).click();
+  await expect.poll(() => closed().length).toBe(1);
+  await startClose(page);
+  await finishClose(page);
+  expect(destroyed()).toHaveLength(1);
+});

@@ -6,6 +6,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
 use super::{stored_collection, Collection, CollectionAssetsArgs, Core};
+use crate::catalog::query::BROWSABLE_SOURCE;
 
 const MAX_SELECTION: usize = 100_000;
 
@@ -71,10 +72,10 @@ impl Core {
         tx: &Transaction<'_>,
         mut item: Collection,
     ) -> Result<Collection> {
-        let mut select = tx.prepare_cached(
+        let mut select = tx.prepare_cached(&format!(
             "SELECT ci.asset_id FROM collection_items ci JOIN assets a ON a.id=ci.asset_id
-             WHERE ci.collection_id=?1 AND a.library_id=?2 AND a.trashed_at IS NULL",
-        )?;
+             WHERE ci.collection_id=?1 AND a.library_id=?2 AND a.trashed_at IS NULL AND {BROWSABLE_SOURCE}",
+        ))?;
         let ids = select
             .query_map(params![item.id, item.library_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;

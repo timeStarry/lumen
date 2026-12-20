@@ -102,18 +102,19 @@ impl<'a> Absences<'a> {
         Some(absent)
     }
 
-    pub(super) fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+    pub(super) fn apply(&self, tx: &Transaction<'_>) -> Result<usize> {
         // Compare the path key again. Successfully moved IDs now point to
         // their new paths, and another writer may already have trashed a row.
         let mut hide = tx.prepare_cached(
             "UPDATE assets SET availability='missing' WHERE id=?1 AND path_key=?2
              AND trashed_at IS NULL AND availability<>'missing'",
         )?;
+        let mut missing = 0;
         for (key, old) in &self.missing {
-            hide.execute(params![old.id, key])?;
+            missing += hide.execute(params![old.id, key])?;
         }
         if self.packages.is_empty() {
-            return Ok(());
+            return Ok(missing);
         }
         // A batch reset can leave both recipe columns empty even though an
         // undoable before-image is the user's only remaining copy of the work.
@@ -134,9 +135,9 @@ impl<'a> Absences<'a> {
         )?;
         for (key, old) in &self.packages {
             if protected.contains(&old.id) || delete_untouched.execute(params![old.id, key])? == 0 {
-                hide.execute(params![old.id, key])?;
+                missing += hide.execute(params![old.id, key])?;
             }
         }
-        Ok(())
+        Ok(missing)
     }
 }

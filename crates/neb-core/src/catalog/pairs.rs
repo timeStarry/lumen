@@ -11,7 +11,10 @@ use rusqlite::{params_from_iter, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{query::visible_scope, Core};
+use super::{
+    query::{visible_scope, BROWSABLE_SOURCE},
+    Core,
+};
 use crate::Asset;
 
 #[derive(Serialize)]
@@ -25,6 +28,8 @@ pub(super) struct PairVariant {
     size: u64,
     #[serde(skip)]
     import_batch: Option<String>,
+    #[serde(skip)]
+    browsable: bool,
 }
 
 pub(super) struct PairIndex {
@@ -54,7 +59,8 @@ impl PairIndex {
         let (scope, params) = visible_scope(library_id);
         let mut stmt = db.prepare(&format!(
             "SELECT id,library_id,COALESCE(source_key,path),filename,extension,kind,
-                    (edit_json IS NOT NULL OR crop_json IS NOT NULL),availability='missing',size,import_batch_id
+                    (edit_json IS NOT NULL OR crop_json IS NOT NULL),availability='missing',size,import_batch_id,
+                    {BROWSABLE_SOURCE}
              FROM assets WHERE {scope} AND library_id IN (SELECT id FROM libraries WHERE pair_raw_jpeg=1)
              AND (kind='raw' OR lower(extension) IN ('jpg','jpeg'))"
         ))?;
@@ -77,6 +83,7 @@ impl PairIndex {
                     missing: row.get(7)?,
                     size: row.get(8)?,
                     import_batch: row.get(9)?,
+                    browsable: row.get(10)?,
                 });
             }
         }
@@ -84,6 +91,11 @@ impl PairIndex {
             let Ok(mut pair) = <[PairVariant; 2]>::try_from(group) else {
                 continue;
             };
+            // Keep missing paths in the ambiguity check above. Losing a third
+            // file must never silently pair two previously independent photos.
+            if pair.iter().any(|member| !member.browsable) {
+                continue;
+            }
             if pair[0].kind != "raw" {
                 pair.swap(0, 1);
             }

@@ -110,6 +110,12 @@ fn remote_missing_pass_rolls_back_on_error_and_repeated_passes_are_idempotent() 
     core.finish_remote_scan(&lib, &[]).unwrap();
     assert_eq!(core.asset(&first.id).unwrap().availability, "missing");
     assert_eq!(core.asset(&second.id).unwrap().availability, "missing");
+    // Remote records can still refer to offline snapshots.
+    assert_eq!(
+        core.dispatch("asset.ids", json!({"library_id":lib}))
+            .unwrap()["total"],
+        2
+    );
     let revision = || {
         db.query_row("SELECT value FROM catalog_revision WHERE id=1", [], |r| {
             r.get::<_, i64>(0)
