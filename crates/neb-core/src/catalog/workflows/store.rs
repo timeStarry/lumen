@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::{Binding, Core, Create, Update, Workflow};
 use crate::catalog::{
     path_key,
-    query::{folder_key_range, AssetQuery},
+    query::{folder_key_range, AssetQuery, BROWSABLE_SOURCE},
     Library,
 };
 
@@ -124,7 +124,9 @@ fn has_photos(db: &Connection, args: &Create, prefix: &str) -> Result<bool> {
     // Use the same key bounds as asset.list. Never resolve a path on disk
     // or call Core::library() while already holding the catalog mutex.
     let library = &args.library_id;
-    let base = "SELECT 1 FROM assets WHERE library_id=?1 AND trashed_at IS NULL";
+    let base = format!(
+        "SELECT 1 FROM assets WHERE library_id=?1 AND trashed_at IS NULL AND {BROWSABLE_SOURCE}"
+    );
     Ok(if let Some(folder) = &args.folder {
         let (start, end) = folder_key_range(prefix, folder);
         db.query_row(

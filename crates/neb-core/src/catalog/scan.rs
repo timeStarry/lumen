@@ -702,7 +702,7 @@ impl Core {
         if complete {
             let mut db = self.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            absent.apply(&tx)?;
+            report.missing = absent.apply(&tx)?;
             {
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO library_dir_watermarks(library_id,dir_key,mtime_nanos) VALUES(?1,?2,?3)",

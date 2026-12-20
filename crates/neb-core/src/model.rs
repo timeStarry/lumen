@@ -216,6 +216,8 @@ pub struct ScanReport {
     pub indexed: usize,
     pub skipped: usize,
     pub moved: usize,
+    /// Local originals newly marked missing after a complete scan.
+    pub missing: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
     pub errors: Vec<ScanError>,

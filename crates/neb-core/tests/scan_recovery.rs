@@ -174,6 +174,7 @@ fn finalization_checks_for_cancel_and_volume_removal_before_marking_missing() {
         })
         .unwrap();
     assert!(cancelled.cancelled);
+    assert_eq!(cancelled.missing, 0);
     assert_eq!(core.asset(&ids[0]).unwrap().availability, "available");
     let offline = core
         .scan_with_progress(&lib, None, |progress| {
@@ -184,9 +185,78 @@ fn finalization_checks_for_cancel_and_volume_removal_before_marking_missing() {
         .unwrap_err();
     assert!(offline.to_string().starts_with("E_OFFLINE"));
     assert_eq!(core.asset(&ids[0]).unwrap().availability, "available");
+    assert_eq!(
+        core.dispatch("asset.ids", json!({"library_id":lib}))
+            .unwrap()["ids"],
+        json!(ids)
+    );
     fs::rename(temp.path().join("disconnected"), &root).unwrap();
     core.scan_changed_dirs(&lib, None, |_| {}).unwrap();
     assert_eq!(core.asset(&ids[0]).unwrap().availability, "missing");
+}
+
+#[test]
+fn quick_scan_removes_only_absent_files_from_views_and_restores_their_membership() {
+    let (temp, core, lib, ids) = fixture(&["a.ppm", "b.ppm"]);
+    let root = temp.path().join("photos");
+    let folder = root.join("day");
+    fs::create_dir(&folder).unwrap();
+    fs::rename(root.join("a.ppm"), folder.join("a.ppm")).unwrap();
+    assert_eq!(core.scan(&lib).unwrap().moved, 1);
+    let scope = json!({"library_id":lib});
+    let read = |command| core.dispatch(command, scope.clone()).unwrap();
+    core.dispatch(
+        "collection.create",
+        json!({
+            "library_id":lib, "name":"Favorites", "kind":"manual", "asset_ids":[ids[0]]
+        }),
+    )
+    .unwrap();
+    core.dispatch("asset.keywords.set", json!({"ids":[ids[0]],"add":["Day"]}))
+        .unwrap();
+    assert_eq!(read("asset.list")["total"], 2);
+    assert_eq!(read("library.folders")["folders"][0]["count"], 1);
+
+    // Removing the empty directory too makes this independent of mtime precision.
+    fs::remove_file(folder.join("a.ppm")).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    let report = core.scan_changed_dirs(&lib, None, |_| {}).unwrap();
+    assert_eq!((report.indexed, report.moved, report.missing), (0, 0, 1));
+    let page = core
+        .dispatch(
+            "asset.list",
+            json!({
+                "library_id":lib, "limit":1, "sort_by":"filename", "sort_direction":"asc"
+            }),
+        )
+        .unwrap();
+    assert_eq!(page["items"][0]["id"], ids[1]);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["file_total"], 1);
+    assert_eq!(read("asset.ids")["ids"], json!([ids[1]]));
+    assert_eq!(read("asset.stats")["files"], 1);
+    assert_eq!(read("library.folders")["folders"], json!([]));
+    assert_eq!(read("collection.list")[0]["item_count"], 0);
+    assert_eq!(read("library.keywords"), json!([]));
+    let workflow = json!({"library_id":lib, "name":"Review", "folder":"day", "stages":["Pick"]});
+    assert!(core
+        .dispatch("workflow.create", workflow.clone())
+        .unwrap_err()
+        .to_string()
+        .starts_with("E_NOT_FOUND"));
+    assert_eq!(
+        core.scan_changed_dirs(&lib, None, |_| {}).unwrap().missing,
+        0
+    );
+
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.ppm"), PHOTO).unwrap();
+    core.scan_changed_dirs(&lib, None, |_| {}).unwrap();
+    assert_eq!(read("asset.list")["total"], 2);
+    assert_eq!(read("collection.list")[0]["item_count"], 1);
+    assert_eq!(read("library.keywords")[0]["count"], 1);
+    core.dispatch("workflow.create", workflow).unwrap();
+    assert_eq!(core.asset(&ids[0]).unwrap().availability, "available");
 }
 
 #[test]

@@ -412,6 +412,8 @@ export interface ScanResult {
   skipped: number;
   /** Missing photos matched to a moved or renamed file; their marks were kept. Local scans only. */
   moved?: number;
+  /** Local originals newly confirmed missing by a completed scan. */
+  missing?: number;
   cancelled?: boolean;
   errors: { path: string; message: string }[];
 }

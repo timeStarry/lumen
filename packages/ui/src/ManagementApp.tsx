@@ -56,6 +56,7 @@ import { createTrashActions } from './library/trash-actions';
 import { createSelectionReader } from './library/selection-files';
 import { createBatchEdits } from './library/batch-edits';
 import { createPregeneration } from './library/pregenerate';
+import { createScanCompletion, scanDetail } from './library/scan-result';
 import { createCatalogUpdates, createMarkPatcher } from './library/catalog-updates';
 import { isOpenShortcut, KEYS } from './keymap';
 import { createCatalogReader } from './library/catalog-reader';
@@ -1113,6 +1114,16 @@ export default function ManagementApp() {
   }
 
   const pregeneration = createPregeneration(tasks, () => gridTier(thumbSize(), devicePixelRatio()));
+  const finishScan = createScanCompletion({
+    current: libraryId,
+    invalidate: work.invalidate,
+    refreshLibraries,
+    membershipChanged: collectionActions.membershipChanged,
+    loadFacets,
+    reload: (preserve) => loadAssets(false, preserve),
+    pregenerate: pregeneration.start,
+    notice: setNotice,
+  });
   const quickSyncTimestamps = new Map<string, number>();
   const quickSyncInFlight = new Set<string>();
   const LOCAL_QUICK_SYNC_COOLDOWN_MS = 60_000;
@@ -1133,18 +1144,8 @@ export default function ManagementApp() {
     quickSyncTimestamps.set(target.id, now);
     quickSyncInFlight.add(target.id);
     void execute<ScanResult>('library.scan_quick', { library_id: target.id })
-      .then(async (res) => {
-        if (disposed) return;
-        const changes = (res?.indexed ?? 0) + (res?.moved ?? 0);
-        if (changes <= 0) return;
-        await refreshLibraries();
-        if (target.id === libraryId()) {
-          await loadAssets(false, true);
-        }
-        pregeneration.start(target);
-        setNotice(
-          `自动同步：${target.name} 发现 ${res.indexed} 项更新${res.moved ? `、${res.moved} 项移动` : ''}。`,
-        );
+      .then((res) => {
+        if (!disposed && res) return finishScan(target, res, 'auto');
       })
       .catch(() => {
         /* Silent: manual scan remains available if quick sync is unsupported or offline. */
@@ -1225,25 +1226,9 @@ export default function ManagementApp() {
             void refreshLibraries();
           }
         },
-        (res) =>
-          res.cancelled
-            ? `已取消，保留已索引 ${res.indexed} 项`
-            : `索引 ${res.indexed} 项，跳过 ${res.skipped} 项`,
+        scanDetail,
       );
-      if (library.id === libraryId()) {
-        collectionActions.membershipChanged();
-        await loadAssets();
-      }
-      await refreshLibraries();
-      if (!result.cancelled) {
-        // Render the grid's tier for new photos in the background; on-demand loading covers failures.
-        pregeneration.start(library);
-      }
-      setNotice(
-        result.cancelled
-          ? `扫描已停止：已保留本次索引的 ${result.indexed} 项，可随时重新扫描继续。`
-          : `扫描完成：索引 ${result.indexed} 项，跳过 ${result.skipped} 项${result.moved ? `，识别 ${result.moved} 张移动或改名的照片并保留标记` : ''}${result.errors.length ? `，${result.errors.length} 项异常` : ''}。`,
-      );
+      await finishScan(library, result, 'manual');
       if (result.errors.length)
         setError(
           result.errors

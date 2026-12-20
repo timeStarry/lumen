@@ -325,8 +325,14 @@ fn missing_and_corrupt_files_remain_in_catalog_with_edits() {
     core.dispatch("asset.rate", json!({"id":asset["id"],"rating":5}))
         .unwrap();
     fs::remove_file(&original).unwrap();
-    scan(&core, &library);
-    assert_eq!(only_asset(&core)["availability"], "missing");
+    assert_eq!(scan(&core, &library)["missing"], 1);
+    assert_eq!(core.dispatch("asset.list", json!({})).unwrap()["total"], 0);
+    let retained = core
+        .dispatch("asset.get", json!({"id":asset["id"]}))
+        .unwrap();
+    assert_eq!(retained["availability"], "missing");
+    assert_eq!(retained["rating"], 5);
+    assert_eq!(scan(&core, &library)["missing"], 0);
     assert!(core
         .dispatch("asset.preview", json!({"id":asset["id"]}))
         .is_err());
@@ -748,6 +754,7 @@ fn moved_and_renamed_photos_keep_identity_rating_flag_and_crop() {
     fs::rename(photos.join("b.png"), photos.join("b-renamed.png")).unwrap();
     let report = scan(&core, &library);
     assert_eq!(report["moved"], 2, "{report:#}");
+    assert_eq!(report["missing"], 0);
     let after = assets_by_name(&core);
     assert_eq!(after.len(), 2, "no orphaned missing rows remain");
     let moved = core.asset(a["id"].as_str().unwrap()).unwrap();

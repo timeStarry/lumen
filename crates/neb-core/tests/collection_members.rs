@@ -62,6 +62,38 @@ impl Catalog {
 }
 
 #[test]
+fn missing_local_variant_is_not_selectable_and_cannot_resolve_an_ambiguous_group() {
+    let c = Catalog::new(3);
+    c.pair();
+    let read = || {
+        c.core
+            .dispatch("asset.list", json!({"library_id":c.library, "query":"1"}))
+            .unwrap()
+    };
+    assert_eq!(read()["items"][0]["variants"].as_array().unwrap().len(), 2);
+    c.db.execute(
+        "UPDATE assets SET availability='missing' WHERE id='id-2'",
+        [],
+    )
+    .unwrap();
+    let single = read();
+    assert_eq!(single["file_total"], 1);
+    assert_eq!(single["items"][0]["id"], "id-1");
+    assert!(single["items"][0].get("variants").is_none());
+    c.db.execute(
+        "UPDATE assets SET path='1.cr3',path_key='1.cr3',filename='1.cr3',
+         kind='raw',extension='cr3' WHERE id='id-3'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(read()["total"], 2);
+    assert_eq!(
+        c.core.expand_pair_members(&["id-1".into()]).unwrap(),
+        ["id-1"]
+    );
+}
+
+#[test]
 fn create_with_the_full_selection_is_atomic_and_not_limited_to_the_first_page() {
     let c = Catalog::new(10_000);
     let ids = c
