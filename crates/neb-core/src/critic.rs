@@ -487,6 +487,18 @@ pub fn evaluate_critic(
     recipe: &EditRecipe,
     metadata: &BTreeMap<String, String>,
 ) -> CriticReport {
+    evaluate_critic_with_person_mask(before_rgb, after_rgb, recipe, metadata, None)
+}
+
+/// Evaluates the Physical Critic with an optional ONNX `person` semantic mask so `skin_locus`
+/// accurately checks real portrait skin (even distant small subjects) while ignoring warm walls.
+pub fn evaluate_critic_with_person_mask(
+    before_rgb: &RgbImage,
+    after_rgb: &RgbImage,
+    recipe: &EditRecipe,
+    metadata: &BTreeMap<String, String>,
+    person_mask: Option<&crate::semantic_mask::SemanticMaskMap>,
+) -> CriticReport {
     let w = after_rgb.width().min(before_rgb.width()) as usize;
     let h = after_rgb.height().min(before_rgb.height()) as usize;
     let (before_p05, before_p50, before_p95) = rgb_luma_percentiles(before_rgb);
@@ -594,8 +606,14 @@ pub fn evaluate_critic(
                 neon_glare_px += 1;
             }
 
-            // Heuristic multicultural skin locus measured on Before pixels
-            if (0.34..=0.84).contains(&bl)
+            // Multicultural skin locus measured on Before pixels; gated by ONNX person mask when available
+            let in_person = person_mask.is_none_or(|pm| {
+                let u = (x as f32 + 0.5) / (w.max(1) as f32);
+                let v = (y as f32 + 0.5) / (h.max(1) as f32);
+                pm.sample_bilinear(u, v) >= 0.35
+            });
+            if in_person
+                && (0.34..=0.84).contains(&bl)
                 && (0.025..=0.145).contains(&ba)
                 && (0.020..=0.135).contains(&bb)
                 && (0.035..=0.185).contains(&b_ch)
@@ -687,11 +705,17 @@ pub fn evaluate_critic(
         suggestion: sh_sugg.map(str::to_owned),
     });
 
-    // 3. skin_locus (only active when heuristic skin area is plausible [1.5%, 35%] and not monochrome;
-    //    >35% without a person mask almost always indicates warm wood/brick/tungsten ambient cast)
+    // 3. skin_locus (with ONNX person mask: active for >= 0.2% frame with no upper cap;
+    //    without person mask: heuristic skin area must be in [1.5%, 35%] to exclude warm wood/tungsten walls)
     let is_mono = recipe.color.saturation <= -90.0;
     let skin_ratio = skin_w_sum / total_f;
-    if (0.015..=0.35).contains(&skin_ratio) && !is_mono {
+    let has_person_mask = person_mask.is_some();
+    let skin_active = if has_person_mask {
+        skin_ratio >= 0.002 && !is_mono
+    } else {
+        (0.015..=0.35).contains(&skin_ratio) && !is_mono
+    };
+    if skin_active {
         let b_hue = (skin_bb / skin_w_sum)
             .atan2(skin_ba / skin_w_sum)
             .to_degrees()
@@ -720,6 +744,11 @@ pub fn evaluate_critic(
         } else {
             ("PASS", None)
         };
+        let mode_note = if has_person_mask {
+            "ONNX person mask"
+        } else {
+            "heuristic"
+        };
         checks.push(CriticCheck {
             id: "skin_locus".into(),
             status: sk_status.into(),
@@ -728,7 +757,7 @@ pub fn evaluate_critic(
             delta: round2(chroma_ratio - 1.0),
             threshold: "WARN hue shift > 10° or chroma > 1.32x, FAIL > 18° or green cast".into(),
             message: format!(
-                "Skin region ({:.1}% frame): hue shift {:.1}°, chroma {:.2}x",
+                "Skin region ({:.2}% frame, {mode_note}): hue shift {:.1}°, chroma {:.2}x",
                 skin_ratio * 100.0,
                 hue_shift,
                 chroma_ratio
@@ -736,9 +765,9 @@ pub fn evaluate_critic(
             suggestion: sk_sugg.map(str::to_owned),
         });
     } else {
-        let msg = if skin_ratio > 0.35 && !is_mono {
+        let msg = if !has_person_mask && skin_ratio > 0.35 && !is_mono {
             format!(
-                "Heuristic skin-hue area is {:.1}% (>35%, likely warm tungsten/wood/brick ambient rather than portrait skin); verify real subject skin via `inspect`",
+                "Heuristic skin-hue area is {:.1}% (>35%, likely warm tungsten/wood/brick ambient rather than portrait skin); verify real subject skin via `inspect` or install `mask-scene` ONNX pack",
                 skin_ratio * 100.0
             )
         } else {

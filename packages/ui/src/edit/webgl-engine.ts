@@ -1730,6 +1730,7 @@ export class EditWebglEngine {
         for (let j = 0; j < Math.min(layer.shapes.length, MAX_SHAPES_PER_MASK); j++) {
           if (sCount >= maxTotalShapes) break;
           const sh = layer.shapes[j];
+          if (sh.kind === 'semantic') continue;
           const kindCode =
             sh.kind === 'linear' ? 0 : sh.kind === 'radial' ? 1 : sh.kind === 'luma_range' ? 2 : 3;
           const opCode = sh.op === 'subtract' ? 1 : sh.op === 'intersect' ? 2 : 0;
@@ -1754,7 +1755,7 @@ export class EditWebglEngine {
             shapeA[sCount * 4] = sh.min;
             shapeA[sCount * 4 + 1] = sh.max;
             shapeA[sCount * 4 + 2] = sh.feather;
-          } else {
+          } else if (sh.kind === 'color_range') {
             shapeA[sCount * 4] = sh.hue;
             shapeA[sCount * 4 + 1] = sh.hue_width;
             shapeA[sCount * 4 + 2] = sh.min_sat;

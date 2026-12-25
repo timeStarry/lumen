@@ -394,6 +394,14 @@ struct SessionLruEntry {
 static SESSION_CACHE: OnceLock<Mutex<VecDeque<SessionLruEntry>>> = OnceLock::new();
 const SESSION_CACHE_CAP: usize = 2;
 
+struct MaskSessionLruEntry {
+    key: (FileCacheKey, FileCacheKey),
+    session: Arc<OrtMaskSession>,
+}
+
+static MASK_SESSION_CACHE: OnceLock<Mutex<VecDeque<MaskSessionLruEntry>>> = OnceLock::new();
+const MASK_SESSION_CACHE_CAP: usize = 2;
+
 fn get_or_load_runtime(path: &Path, mode: RuntimeLoadMode) -> Result<Arc<OrtRuntime>> {
     let key = file_cache_key(path)?;
     let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -448,9 +456,14 @@ pub fn clear_runtime_caches() {
     clear_session_cache();
 }
 
-/// Clears cached compiled ONNX image sessions (call after model pack install/remove).
+/// Clears cached compiled ONNX image and semantic-mask sessions (call after model pack install/remove).
 pub fn clear_session_cache() {
     if let Some(cache) = SESSION_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+    if let Some(cache) = MASK_SESSION_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.clear();
         }
@@ -1202,6 +1215,554 @@ pub fn validate_image_model(
         ensure!(
             oh == ih * scale && ow == iw * scale,
             "E_INVALID: 模型输出尺寸 ({ow}×{oh}) 与当前槽位倍率 {scale}× 不匹配（输入 {iw}×{ih}）"
+        );
+    }
+    Ok(info)
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskModelSignatureInfo {
+    pub is_fp16: bool,
+    pub fixed_in_hw: Option<(u32, u32)>,
+    pub out_channels: Option<usize>,
+    pub provider: String,
+    pub runtime_version: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskTensorOutput {
+    pub channels: usize,
+    pub height: usize,
+    pub width: usize,
+    /// Planar CHW `f32` buffer of length `channels * height * width`.
+    pub data: Vec<f32>,
+}
+
+/// Generic 4D NCHW `[1, 3, H, W] -> [1, C, OH, OW]` semantic/saliency segmentation ONNX session.
+pub struct OrtMaskSession {
+    api: OrtApiTable,
+    session: *mut OrtSession,
+    mem_info: *mut OrtMemoryInfo,
+    run_lock: Mutex<()>,
+    input_name: CString,
+    output_name: CString,
+    is_fp16: bool,
+    fixed_hw: Option<(u32, u32)>,
+    out_channels: Option<usize>,
+    provider: String,
+    runtime_version: String,
+    _runtime: Arc<OrtRuntime>,
+}
+
+unsafe impl Send for OrtMaskSession {}
+unsafe impl Sync for OrtMaskSession {}
+
+impl Drop for OrtMaskSession {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
+                        api_slot::RELEASE_SESSION,
+                    )
+                {
+                    rel(self.session);
+                }
+            }
+            if !self.mem_info.is_null() {
+                if let Some(rel) = self
+                    .api
+                    .slot_unchecked::<unsafe extern "system" fn(*mut OrtMemoryInfo)>(
+                        api_slot::RELEASE_MEMORY_INFO,
+                    )
+                {
+                    rel(self.mem_info);
+                }
+            }
+        }
+    }
+}
+
+impl OrtMaskSession {
+    /// Returns a cached `Arc<OrtMaskSession>` (LRU cap 2) for `(runtime_path, model_path)`.
+    pub fn open_cached(
+        runtime_path: &Path,
+        mode: RuntimeLoadMode,
+        model_path: &Path,
+    ) -> Result<Arc<Self>> {
+        let rt_key = file_cache_key(runtime_path)?;
+        let model_key = file_cache_key(model_path)?;
+        let cache_key = (rt_key, model_key);
+        let cache = MASK_SESSION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
+                let entry = guard.remove(pos).unwrap();
+                let sess = Arc::clone(&entry.session);
+                guard.push_back(entry);
+                return Ok(sess);
+            }
+        }
+        let opened = Arc::new(Self::open(runtime_path, mode, model_path)?);
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
+                guard.remove(pos);
+            }
+            while guard.len() >= MASK_SESSION_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back(MaskSessionLruEntry {
+                key: cache_key,
+                session: Arc::clone(&opened),
+            });
+        }
+        Ok(opened)
+    }
+
+    pub fn open(runtime_path: &Path, mode: RuntimeLoadMode, model_path: &Path) -> Result<Self> {
+        let runtime = get_or_load_runtime(runtime_path, mode)?;
+        let api = runtime.api;
+        let runtime_version = runtime.version.clone();
+
+        unsafe {
+            let (session, provider) = create_session_with_ep_fallback(&runtime, model_path)?;
+
+            let create_mem_info: unsafe extern "system" fn(
+                c_int,
+                c_int,
+                *mut *mut OrtMemoryInfo,
+            ) -> *mut OrtStatus = api.slot(api_slot::CREATE_CPU_MEMORY_INFO)?;
+            let mut mem_info: *mut OrtMemoryInfo = ptr::null_mut();
+            let mem_res = api.check(create_mem_info(
+                ORT_ARENA_ALLOCATOR,
+                ORT_MEM_TYPE_DEFAULT,
+                &mut mem_info,
+            ));
+            if mem_res.is_err() || mem_info.is_null() {
+                if let Some(rel) = api.slot_unchecked::<unsafe extern "system" fn(*mut OrtSession)>(
+                    api_slot::RELEASE_SESSION,
+                ) {
+                    rel(session);
+                }
+                mem_res?;
+                bail!("E_ONNX: CreateCpuMemoryInfo returned null");
+            }
+
+            let mut this = Self {
+                api,
+                session,
+                mem_info,
+                run_lock: Mutex::new(()),
+                input_name: CString::new("input")?,
+                output_name: CString::new("output")?,
+                is_fp16: false,
+                fixed_hw: None,
+                out_channels: None,
+                provider,
+                runtime_version,
+                _runtime: runtime,
+            };
+            this.inspect_and_validate_io()?;
+            Ok(this)
+        }
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn fixed_in_hw(&self) -> Option<(u32, u32)> {
+        self.fixed_hw
+    }
+
+    pub fn signature_info(&self) -> MaskModelSignatureInfo {
+        MaskModelSignatureInfo {
+            is_fp16: self.is_fp16,
+            fixed_in_hw: self.fixed_hw,
+            out_channels: self.out_channels,
+            provider: self.provider.clone(),
+            runtime_version: self.runtime_version.clone(),
+        }
+    }
+
+    unsafe fn inspect_and_validate_io(&mut self) -> Result<()> {
+        let get_in_count: unsafe extern "system" fn(
+            *const OrtSession,
+            *mut usize,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_COUNT)?;
+        let get_out_count: unsafe extern "system" fn(
+            *const OrtSession,
+            *mut usize,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_OUTPUT_COUNT)?;
+        let mut in_count = 0usize;
+        let mut out_count = 0usize;
+        self.api.check(get_in_count(self.session, &mut in_count))?;
+        self.api
+            .check(get_out_count(self.session, &mut out_count))?;
+        ensure!(
+            in_count >= 1 && out_count >= 1,
+            "E_INVALID: ONNX 分割模型至少需要 1 个输入和 1 个输出张量"
+        );
+
+        let get_alloc: unsafe extern "system" fn(*mut *mut OrtAllocator) -> *mut OrtStatus = self
+            .api
+            .slot(api_slot::GET_ALLOCATOR_WITH_DEFAULT_OPTIONS)?;
+        let mut alloc: *mut OrtAllocator = ptr::null_mut();
+        self.api.check(get_alloc(&mut alloc))?;
+        ensure!(!alloc.is_null(), "E_ONNX: Default allocator is null");
+        let alloc_free: unsafe extern "system" fn(
+            *mut OrtAllocator,
+            *mut c_void,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::ALLOCATOR_FREE)?;
+
+        let get_in_name: unsafe extern "system" fn(
+            *const OrtSession,
+            usize,
+            *mut OrtAllocator,
+            *mut *mut c_char,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_INPUT_NAME)?;
+        let mut raw_in_name: *mut c_char = ptr::null_mut();
+        self.api
+            .check(get_in_name(self.session, 0, alloc, &mut raw_in_name))?;
+        ensure!(!raw_in_name.is_null(), "E_ONNX: Input tensor name is null");
+        let in_str = CStr::from_ptr(raw_in_name).to_string_lossy().into_owned();
+        let _ = self
+            .api
+            .check(alloc_free(alloc, raw_in_name as *mut c_void));
+        self.input_name = CString::new(in_str)?;
+
+        let get_out_name: unsafe extern "system" fn(
+            *const OrtSession,
+            usize,
+            *mut OrtAllocator,
+            *mut *mut c_char,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::SESSION_GET_OUTPUT_NAME)?;
+        let mut raw_out_name: *mut c_char = ptr::null_mut();
+        self.api
+            .check(get_out_name(self.session, 0, alloc, &mut raw_out_name))?;
+        ensure!(
+            !raw_out_name.is_null(),
+            "E_ONNX: Output tensor name is null"
+        );
+        let out_str = CStr::from_ptr(raw_out_name).to_string_lossy().into_owned();
+        let _ = self
+            .api
+            .check(alloc_free(alloc, raw_out_name as *mut c_void));
+        self.output_name = CString::new(out_str)?;
+
+        let (in_elem, in_dims) =
+            self.inspect_tensor_slot(api_slot::SESSION_GET_INPUT_TYPE_INFO, "输入", true)?;
+        self.is_fp16 = match in_elem {
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => false,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => true,
+            other => bail!("E_INVALID: 不支持的 ONNX 输入数据类型 ({other})，仅支持 FP32 / FP16"),
+        };
+        if in_dims[2] > 0 && in_dims[3] > 0 {
+            ensure!(
+                (32..=1536).contains(&in_dims[2]) && (32..=1536).contains(&in_dims[3]),
+                "E_INVALID: 静态分割模型输入边长需在 32..=1536 px 之间（实际 {}×{}）",
+                in_dims[3],
+                in_dims[2]
+            );
+            self.fixed_hw = Some((in_dims[2] as u32, in_dims[3] as u32));
+        }
+
+        let (out_elem, out_dims) =
+            self.inspect_tensor_slot(api_slot::SESSION_GET_OUTPUT_TYPE_INFO, "输出", false)?;
+        ensure!(
+            out_elem == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                || out_elem == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            "E_INVALID: 不支持的 ONNX 输出数据类型 ({out_elem})，仅支持 FP32 / FP16"
+        );
+        if out_dims[1] > 0 {
+            self.out_channels = Some(out_dims[1] as usize);
+        }
+        Ok(())
+    }
+
+    unsafe fn inspect_tensor_slot(
+        &self,
+        slot_idx: usize,
+        label: &str,
+        require_rgb: bool,
+    ) -> Result<(i32, [i64; 4])> {
+        let get_type: unsafe extern "system" fn(
+            *const OrtSession,
+            usize,
+            *mut *mut OrtTypeInfo,
+        ) -> *mut OrtStatus = self.api.slot(slot_idx)?;
+        let mut type_info_ptr: *mut OrtTypeInfo = ptr::null_mut();
+        self.api
+            .check(get_type(self.session, 0, &mut type_info_ptr))?;
+        ensure!(
+            !type_info_ptr.is_null(),
+            "E_ONNX: {label} type info is null"
+        );
+        let type_info = TypeInfoGuard {
+            api: self.api,
+            ptr: type_info_ptr,
+        };
+
+        let cast_tensor: unsafe extern "system" fn(
+            *const OrtTypeInfo,
+            *mut *const OrtTensorTypeAndShapeInfo,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::CAST_TYPE_INFO_TO_TENSOR_INFO)?;
+        let mut tensor_info: *const OrtTensorTypeAndShapeInfo = ptr::null();
+        self.api
+            .check(cast_tensor(type_info.ptr, &mut tensor_info))?;
+        ensure!(
+            !tensor_info.is_null(),
+            "E_INVALID: ONNX 分割模型{label}不是张量类型"
+        );
+
+        let get_elem_type: unsafe extern "system" fn(
+            *const OrtTensorTypeAndShapeInfo,
+            *mut i32,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE)?;
+        let mut elem_type: i32 = 0;
+        self.api.check(get_elem_type(tensor_info, &mut elem_type))?;
+
+        let get_dim_count: unsafe extern "system" fn(
+            *const OrtTensorTypeAndShapeInfo,
+            *mut usize,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS_COUNT)?;
+        let mut rank = 0usize;
+        self.api.check(get_dim_count(tensor_info, &mut rank))?;
+        ensure!(
+            rank == 4,
+            "E_INVALID: ONNX 分割模型{label}维度应为 4D NCHW（实际为 {rank}D）"
+        );
+
+        let get_dims: unsafe extern "system" fn(
+            *const OrtTensorTypeAndShapeInfo,
+            *mut i64,
+            usize,
+        ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS)?;
+        let mut dims = [0i64; 4];
+        self.api
+            .check(get_dims(tensor_info, dims.as_mut_ptr(), 4))?;
+        ensure!(
+            dims[0] == -1 || dims[0] == 1,
+            "E_INVALID: ONNX 分割模型{label} batch 维度必须为 1 或动态（实际为 {}）",
+            dims[0]
+        );
+        if require_rgb {
+            ensure!(
+                dims[1] == 3 || dims[1] == -1,
+                "E_INVALID: ONNX 分割模型输入通道数必须为 3 RGB NCHW（实际为 {}）",
+                dims[1]
+            );
+        } else {
+            ensure!(
+                dims[1] == -1 || dims[1] >= 1,
+                "E_INVALID: ONNX 分割模型输出通道数无效（{}）",
+                dims[1]
+            );
+        }
+        Ok((elem_type, dims))
+    }
+
+    /// Executes `[1, 3, in_h, in_w]` normalized NCHW `f32` input and returns `[C, OH, OW]` `f32` output.
+    pub fn infer_nchw_f32(
+        &self,
+        input_nchw: &[f32],
+        in_h: usize,
+        in_w: usize,
+    ) -> Result<MaskTensorOutput> {
+        ensure!(
+            in_h > 0 && in_w > 0 && input_nchw.len() == 3 * in_h * in_w,
+            "E_INVALID: 分割输入张量尺寸不匹配（期望 3×{in_h}×{in_w}）"
+        );
+        let shape = [1i64, 3i64, in_h as i64, in_w as i64];
+        let mut f32_buf: Vec<f32> = Vec::new();
+        let mut f16_buf: Vec<u16> = Vec::new();
+        if self.is_fp16 {
+            f16_buf = input_nchw.iter().map(|&v| f32_to_f16(v)).collect();
+        } else {
+            f32_buf = input_nchw.to_vec();
+        }
+
+        let _guard = self
+            .run_lock
+            .lock()
+            .map_err(|_| anyhow!("E_ONNX: 分割会话推理锁已中毒"))?;
+
+        unsafe {
+            let create_tensor: unsafe extern "system" fn(
+                *const OrtMemoryInfo,
+                *mut c_void,
+                usize,
+                *const i64,
+                usize,
+                i32,
+                *mut *mut OrtValue,
+            ) -> *mut OrtStatus = self
+                .api
+                .slot(api_slot::CREATE_TENSOR_WITH_DATA_AS_ORT_VALUE)?;
+            let (data_ptr, byte_len, elem_type) = if self.is_fp16 {
+                (
+                    f16_buf.as_mut_ptr() as *mut c_void,
+                    f16_buf.len() * std::mem::size_of::<u16>(),
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )
+            } else {
+                (
+                    f32_buf.as_mut_ptr() as *mut c_void,
+                    f32_buf.len() * std::mem::size_of::<f32>(),
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                )
+            };
+
+            let mut input_val_ptr: *mut OrtValue = ptr::null_mut();
+            self.api.check(create_tensor(
+                self.mem_info,
+                data_ptr,
+                byte_len,
+                shape.as_ptr(),
+                shape.len(),
+                elem_type,
+                &mut input_val_ptr,
+            ))?;
+            ensure!(!input_val_ptr.is_null(), "E_ONNX: Input OrtValue is null");
+            let _input_val = ValueGuard {
+                api: self.api,
+                ptr: input_val_ptr,
+            };
+
+            let run_fn: unsafe extern "system" fn(
+                *mut OrtSession,
+                *const OrtRunOptions,
+                *const *const c_char,
+                *const *const OrtValue,
+                usize,
+                *const *const c_char,
+                usize,
+                *mut *mut OrtValue,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::RUN)?;
+            let in_names = [self.input_name.as_ptr()];
+            let in_vals = [input_val_ptr as *const OrtValue];
+            let out_names = [self.output_name.as_ptr()];
+            let mut out_val_ptr: *mut OrtValue = ptr::null_mut();
+            self.api.check(run_fn(
+                self.session,
+                ptr::null(),
+                in_names.as_ptr(),
+                in_vals.as_ptr(),
+                1,
+                out_names.as_ptr(),
+                1,
+                &mut out_val_ptr,
+            ))?;
+            ensure!(!out_val_ptr.is_null(), "E_ONNX: Output OrtValue is null");
+            let out_val = ValueGuard {
+                api: self.api,
+                ptr: out_val_ptr,
+            };
+
+            let get_shape_fn: unsafe extern "system" fn(
+                *const OrtValue,
+                *mut *mut OrtTensorTypeAndShapeInfo,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_TYPE_AND_SHAPE)?;
+            let mut out_shape_ptr: *mut OrtTensorTypeAndShapeInfo = ptr::null_mut();
+            self.api
+                .check(get_shape_fn(out_val.ptr, &mut out_shape_ptr))?;
+            ensure!(
+                !out_shape_ptr.is_null(),
+                "E_ONNX: Output shape info is null"
+            );
+            let out_shape = TensorShapeGuard {
+                api: self.api,
+                ptr: out_shape_ptr,
+            };
+
+            let get_elem_type: unsafe extern "system" fn(
+                *const OrtTensorTypeAndShapeInfo,
+                *mut i32,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_ELEMENT_TYPE)?;
+            let mut out_elem = 0i32;
+            self.api
+                .check(get_elem_type(out_shape.ptr, &mut out_elem))?;
+
+            let get_rank: unsafe extern "system" fn(
+                *const OrtTensorTypeAndShapeInfo,
+                *mut usize,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS_COUNT)?;
+            let mut out_rank = 0usize;
+            self.api.check(get_rank(out_shape.ptr, &mut out_rank))?;
+            ensure!(
+                out_rank == 4,
+                "E_INVALID: ONNX 分割模型输出维度必须为 4D NCHW（实际 {out_rank}D）"
+            );
+
+            let get_dims: unsafe extern "system" fn(
+                *const OrtTensorTypeAndShapeInfo,
+                *mut i64,
+                usize,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_DIMENSIONS)?;
+            let mut out_dims = [0i64; 4];
+            self.api
+                .check(get_dims(out_shape.ptr, out_dims.as_mut_ptr(), 4))?;
+            ensure!(
+                out_dims[0] == 1 && out_dims[1] >= 1 && out_dims[2] >= 1 && out_dims[3] >= 1,
+                "E_INVALID: 分割模型输出张量维度非法 ({:?})",
+                out_dims
+            );
+
+            let channels = out_dims[1] as usize;
+            let height = out_dims[2] as usize;
+            let width = out_dims[3] as usize;
+            let total = channels
+                .checked_mul(height)
+                .and_then(|v| v.checked_mul(width))
+                .ok_or_else(|| anyhow!("E_LIMIT: 分割输出张量元素数量溢出"))?;
+
+            let get_data: unsafe extern "system" fn(
+                *mut OrtValue,
+                *mut *mut c_void,
+            ) -> *mut OrtStatus = self.api.slot(api_slot::GET_TENSOR_MUTABLE_DATA)?;
+            let mut out_data_ptr: *mut c_void = ptr::null_mut();
+            self.api.check(get_data(out_val.ptr, &mut out_data_ptr))?;
+            ensure!(
+                !out_data_ptr.is_null(),
+                "E_ONNX: Output tensor buffer is null"
+            );
+
+            let data: Vec<f32> = match out_elem {
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                    std::slice::from_raw_parts(out_data_ptr as *const f32, total).to_vec()
+                }
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                    std::slice::from_raw_parts(out_data_ptr as *const u16, total)
+                        .iter()
+                        .map(|&h| f16_to_f32(h))
+                        .collect()
+                }
+                other => bail!("E_INVALID: 不支持的 ONNX 分割输出张量类型 ({other})"),
+            };
+
+            Ok(MaskTensorOutput {
+                channels,
+                height,
+                width,
+                data,
+            })
+        }
+    }
+}
+
+/// Validates an ONNX segmentation model's `[1, 3, H, W] -> [1, C, OH, OW]` signature.
+pub fn validate_mask_model(
+    runtime_path: &Path,
+    mode: RuntimeLoadMode,
+    model_path: &Path,
+    min_channels: usize,
+) -> Result<MaskModelSignatureInfo> {
+    let sess = OrtMaskSession::open(runtime_path, mode, model_path)?;
+    let info = sess.signature_info();
+    if let Some(c) = info.out_channels {
+        ensure!(
+            c >= min_channels,
+            "E_INVALID: 分割模型输出通道数 ({c}) 低于当前槽位最低要求 ({min_channels})"
         );
     }
     Ok(info)

@@ -717,9 +717,24 @@ impl Service {
             } else {
                 None
             };
+            let sem_ctx = neb_core::AiSemanticMaskContext {
+                ai_packs: &self.ai_packs,
+                source_fingerprint: format!(
+                    "{}:{}:{}",
+                    asset.id,
+                    asset.size,
+                    asset.modified_at
+                ),
+                decode_source: if asset.source_key.is_none() {
+                    "local"
+                } else {
+                    "remote"
+                },
+                allow_compute: true,
+            };
             if asset.source_key.is_none() {
                 let path = self.core.local_original_path(id)?;
-                neb_core::render_ai_proxy_ext(
+                neb_core::render_ai_proxy_with_semantic(
                     &path,
                     base_edit.as_ref(),
                     sandbox_recipe,
@@ -731,6 +746,7 @@ impl Service {
                     clip_overlay,
                     &asset.metadata,
                     focus_center,
+                    Some(&sem_ctx),
                 )
             } else {
                 let want_raw = !source_mode.prefers_embedded(profile) && asset.kind == "raw";
@@ -748,7 +764,7 @@ impl Service {
                     self.render_preview_with_mode(&asset, tier, true, false)?
                 };
                 let source_kind = base_img.source.clone();
-                neb_core::render_ai_proxy_from_jpeg_ext(
+                neb_core::render_ai_proxy_from_jpeg_with_semantic(
                     &base_img.jpeg,
                     source_kind,
                     base_edit.as_ref(),
@@ -760,6 +776,7 @@ impl Service {
                     clip_overlay,
                     &asset.metadata,
                     focus_center,
+                    Some(&sem_ctx),
                 )
             }
         })()
@@ -2077,6 +2094,49 @@ impl Service {
                 );
             }
             return Ok(result);
+        }
+        if command == "edit.semantic_masks" {
+            let id = string(&params, "id")?;
+            let source_mode = params
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(neb_core::AiProxySource::parse)
+                .unwrap_or(neb_core::AiProxySource::Auto);
+            let asset = self.core.asset(id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持语义分割蒙版"
+            );
+            let sem_ctx = neb_core::AiSemanticMaskContext {
+                ai_packs: &self.ai_packs,
+                source_fingerprint: format!(
+                    "{}:{}:{}",
+                    asset.id, asset.size, asset.modified_at
+                ),
+                decode_source: if asset.source_key.is_none() {
+                    "local"
+                } else {
+                    "remote"
+                },
+                allow_compute: true,
+            };
+            let (report, source_kind) = if asset.source_key.is_none() {
+                let path = self.core.local_original_path(id)?;
+                neb_core::detect_semantic_masks_file(&path, source_mode, &sem_ctx)?
+            } else {
+                let base_img =
+                    self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
+                neb_core::detect_semantic_masks_from_jpeg(
+                    &base_img.jpeg,
+                    base_img.source.clone(),
+                    &sem_ctx,
+                )?
+            };
+            return Ok(json!({
+                "id": id,
+                "source_kind": source_kind,
+                "semantic_masks": report,
+            }));
         }
         if command == "ai.packs.list" {
             let verify = params

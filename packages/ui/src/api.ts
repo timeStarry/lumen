@@ -294,7 +294,7 @@ export async function requestOpenAiSettingsInManager(): Promise<void> {
   }
 }
 
-export type AiPackCategory = 'level' | 'tone' | 'denoise' | 'super_res';
+export type AiPackCategory = 'level' | 'tone' | 'denoise' | 'super_res' | 'segmentation';
 export type AiPackStatus = 'not_installed' | 'installed' | 'corrupted';
 export type AiRuntimeSource = 'env' | 'managed' | 'bundled' | 'system' | 'none';
 

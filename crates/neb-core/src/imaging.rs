@@ -1669,6 +1669,37 @@ pub fn render_ai_proxy_from_jpeg_ext(
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
 ) -> Result<AiProxyRender> {
+    render_ai_proxy_from_jpeg_with_semantic(
+        jpeg,
+        source_kind,
+        base_edit,
+        sandbox_edit,
+        profile,
+        compare_before,
+        compare_original,
+        show_mask,
+        clip_overlay,
+        metadata,
+        focus_center,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_ai_proxy_from_jpeg_with_semantic(
+    jpeg: &[u8],
+    source_kind: impl Into<String>,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    compare_before: bool,
+    compare_original: bool,
+    show_mask: Option<&str>,
+    clip_overlay: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+    semantic_ctx: Option<&crate::semantic_mask::AiSemanticMaskContext<'_>>,
+) -> Result<AiProxyRender> {
     let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
     reader.limits(image_limits());
     let mut decoder = reader
@@ -1694,6 +1725,7 @@ pub fn render_ai_proxy_from_jpeg_ext(
         clip_overlay,
         metadata,
         focus_center,
+        semantic_ctx,
     )
 }
 
@@ -1739,6 +1771,8 @@ pub struct AiProxyRender {
     pub critic: Option<crate::critic::CriticReport>,
     /// Mask IDs rendered in ruby overlay when `show_mask` was requested.
     pub shown_masks: Vec<String>,
+    /// Semantic AI pack IDs referenced by the recipe but not installed locally.
+    pub missing_semantic_packs: Vec<String>,
     /// Actual decode pipeline used for the base pixels (`raw_demosaic`, `embedded_jpeg`, `embedded_fallback`, `raster`, etc.).
     pub source_kind: String,
 }
@@ -1786,6 +1820,37 @@ pub fn render_ai_proxy_ext(
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
 ) -> Result<AiProxyRender> {
+    render_ai_proxy_with_semantic(
+        path,
+        base_edit,
+        sandbox_edit,
+        profile,
+        source_mode,
+        compare_before,
+        compare_original,
+        show_mask,
+        clip_overlay,
+        metadata,
+        focus_center,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_ai_proxy_with_semantic(
+    path: &Path,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    source_mode: crate::pipeline::AiProxySource,
+    compare_before: bool,
+    compare_original: bool,
+    show_mask: Option<&str>,
+    clip_overlay: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+    semantic_ctx: Option<&crate::semantic_mask::AiSemanticMaskContext<'_>>,
+) -> Result<AiProxyRender> {
     let prefers_embedded = source_mode.prefers_embedded(profile);
     let decode_cap = match profile {
         AiProxyProfile::AiDetail if !prefers_embedded => None, // Native sensor pixels for 1:1 512px crop
@@ -1817,6 +1882,7 @@ pub fn render_ai_proxy_ext(
         clip_overlay,
         metadata,
         focus_center,
+        semantic_ctx,
     )
 }
 
@@ -1834,12 +1900,58 @@ fn finish_ai_proxy_from_rgb(
     clip_overlay: bool,
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
+    semantic_ctx: Option<&crate::semantic_mask::AiSemanticMaskContext<'_>>,
 ) -> Result<AiProxyRender> {
     let src_w = full_rgb.width() as usize;
     let src_h = full_rgb.height() as usize;
     let effective = sandbox_edit.or(base_edit);
+
+    // Resolve any ONNX semantic masks referenced by the recipe (plus `person` for Critic when mask-scene is ready).
+    let mut missing_semantic_packs: Vec<String> = Vec::new();
+    let mut resolved_semantic_maps = BTreeMap::new();
+    if let Some(sctx) = semantic_ctx {
+        let mut req_targets = effective
+            .map(EditRecipe::referenced_semantic_targets)
+            .unwrap_or_default();
+        if let Some(base) = base_edit.filter(|_| compare_before) {
+            for t in base.referenced_semantic_targets() {
+                if !req_targets.contains(&t) {
+                    req_targets.push(t);
+                }
+            }
+        }
+        let scene_ready_for_critic = effective.is_some_and(|r| !r.is_identity())
+            && sctx
+                .ai_packs
+                .resolved_runtime_and_model(crate::semantic_mask::PACK_MASK_SCENE)
+                .is_some();
+        if scene_ready_for_critic
+            && !req_targets.contains(&crate::semantic_mask::SemanticMaskTarget::Person)
+        {
+            req_targets.push(crate::semantic_mask::SemanticMaskTarget::Person);
+        }
+        if !req_targets.is_empty() {
+            let res = crate::semantic_mask::resolve_semantic_masks_for_targets(
+                &full_rgb,
+                &req_targets,
+                sctx,
+            );
+            resolved_semantic_maps = res.maps;
+            missing_semantic_packs = res.missing_packs;
+        }
+    }
+    let sem_opt = (!resolved_semantic_maps.is_empty()).then_some(&resolved_semantic_maps);
+
     let mut after_full = if let Some(recipe) = effective.filter(|r| !r.is_identity()) {
-        pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+        pipeline::apply_edit_recipe_with_semantic_masks(
+            &full_rgb,
+            recipe,
+            src_gamut,
+            crate::icc::KnownGamut::Srgb,
+            None,
+            None,
+            sem_opt,
+        )
     } else if src_gamut != crate::icc::KnownGamut::Srgb {
         let mut converted = full_rgb.clone();
         crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
@@ -1866,15 +1978,29 @@ fn finish_ai_proxy_from_rgb(
             full_rgb.clone()
         }
     });
+    let person_for_critic = effective
+        .filter(|r| r.geometry.is_identity())
+        .and_then(|_| resolved_semantic_maps.get("person").map(|m| m.as_ref()));
     let critic = match (effective.filter(|r| !r.is_identity()), aligned_orig.as_ref()) {
-        (Some(recipe), Some(orig)) => {
-            Some(crate::critic::evaluate_critic(orig, &after_full, recipe, metadata))
-        }
+        (Some(recipe), Some(orig)) => Some(crate::critic::evaluate_critic_with_person_mask(
+            orig,
+            &after_full,
+            recipe,
+            metadata,
+            person_for_critic,
+        )),
         _ => None,
     };
 
     let shown_masks = if let (Some(sel), Some(recipe)) = (show_mask, effective) {
-        pipeline::apply_mask_overlay_srgb(&mut after_full, src_w, src_h, recipe, sel)
+        pipeline::apply_mask_overlay_srgb_with_semantic(
+            &mut after_full,
+            src_w,
+            src_h,
+            recipe,
+            sel,
+            sem_opt,
+        )
     } else {
         Vec::new()
     };
@@ -1915,7 +2041,15 @@ fn finish_ai_proxy_from_rgb(
         pipeline::render_before_after_sprite(&orig_srgb, &after_full, profile.max_edge())
     } else if compare_before {
         let before_srgb = if let Some(recipe) = base_edit.filter(|r| !r.is_identity()) {
-            pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+            pipeline::apply_edit_recipe_with_semantic_masks(
+                &full_rgb,
+                recipe,
+                src_gamut,
+                crate::icc::KnownGamut::Srgb,
+                None,
+                None,
+                sem_opt,
+            )
         } else if src_gamut != crate::icc::KnownGamut::Srgb {
             let mut converted = full_rgb;
             crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
@@ -1942,8 +2076,41 @@ fn finish_ai_proxy_from_rgb(
         analysis,
         critic,
         shown_masks,
+        missing_semantic_packs,
         source_kind,
     })
+}
+
+/// Inspects installed ONNX semantic mask packs and computes per-target coverage & bounding boxes.
+pub fn detect_semantic_masks_file(
+    path: &Path,
+    source_mode: crate::pipeline::AiProxySource,
+    ctx: &crate::semantic_mask::AiSemanticMaskContext<'_>,
+) -> Result<(crate::semantic_mask::SemanticMasksReport, String)> {
+    let prefers_embedded = source_mode == crate::pipeline::AiProxySource::Embedded;
+    let frame = render_frame(path, None, Some(1024), prefers_embedded, false)?;
+    let source_kind = frame.source.to_owned();
+    let rgb = frame.image.to_rgb8();
+    let report = crate::semantic_mask::detect_semantic_masks_summary(&rgb, ctx);
+    Ok((report, source_kind))
+}
+
+pub fn detect_semantic_masks_from_jpeg(
+    jpeg: &[u8],
+    source_kind: impl Into<String>,
+    ctx: &crate::semantic_mask::AiSemanticMaskContext<'_>,
+) -> Result<(crate::semantic_mask::SemanticMasksReport, String)> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG is unreadable")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
+    img.apply_orientation(orientation);
+    let rgb = img.to_rgb8();
+    let report = crate::semantic_mask::detect_semantic_masks_summary(&rgb, ctx);
+    Ok((report, source_kind.into()))
 }
 
 /// Inspects 1..=4 normalized regions at native 1:1 resolution for a local photo file.

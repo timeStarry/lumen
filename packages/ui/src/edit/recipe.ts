@@ -69,6 +69,28 @@ export const MAX_SHAPES_PER_MASK = 4;
 
 export type MaskShapeOp = 'add' | 'subtract' | 'intersect';
 
+export type SemanticMaskTarget =
+  | 'subject'
+  | 'background'
+  | 'sky'
+  | 'person'
+  | 'foliage'
+  | 'water'
+  | 'building';
+
+export const SEMANTIC_MASK_TARGETS: ReadonlyArray<{
+  value: SemanticMaskTarget;
+  label: string;
+}> = [
+  { value: 'subject', label: '主体（AI）' },
+  { value: 'background', label: '背景（AI）' },
+  { value: 'sky', label: '天空（AI）' },
+  { value: 'person', label: '人物（AI）' },
+  { value: 'foliage', label: '植被（AI）' },
+  { value: 'water', label: '水面（AI）' },
+  { value: 'building', label: '建筑（AI）' },
+];
+
 export type MaskShape =
   | {
       kind: 'linear';
@@ -105,6 +127,13 @@ export type MaskShape =
       hue: number;
       hue_width: number;
       min_sat: number;
+      feather: number;
+    }
+  | {
+      kind: 'semantic';
+      op: MaskShapeOp;
+      invert: boolean;
+      target: SemanticMaskTarget;
       feather: number;
     };
 
@@ -514,6 +543,9 @@ export function defaultMaskShape(kind: MaskShape['kind'], op: MaskShapeOp = 'add
   if (kind === 'luma_range') {
     return { kind: 'luma_range', op, invert: false, min: 0.0, max: 0.45, feather: 0.15 };
   }
+  if (kind === 'semantic') {
+    return { kind: 'semantic', op, invert: false, target: 'subject', feather: 0.15 };
+  }
   return { kind: 'color_range', op, invert: false, hue: 0, hue_width: 30, min_sat: 0.12, feather: 0.35 };
 }
 
@@ -523,6 +555,7 @@ export function createMaskLayer(kind: MaskShape['kind'], existingCount: number):
     radial: '径向渐变',
     luma_range: '亮度范围',
     color_range: '颜色范围',
+    semantic: 'AI 语义蒙版',
   };
   return {
     id: `m${Date.now().toString(36)}_${existingCount + 1}`,
@@ -588,6 +621,26 @@ function normalizeMaskShape(raw: Partial<MaskShape> | null | undefined): MaskSha
       hue_width: Math.round(clampNum(raw.hue_width, 5, 180, 30) * 100) / 100,
       min_sat: round4(clampNum(raw.min_sat, 0, 1, 0.12)),
       feather: round4(clampNum(raw.feather, 0, 1, 0.35)),
+    };
+  }
+  if (raw.kind === 'semantic') {
+    const validTargets = new Set<SemanticMaskTarget>([
+      'subject',
+      'background',
+      'sky',
+      'person',
+      'foliage',
+      'water',
+      'building',
+    ]);
+    const rawTarget = String(raw.target ?? '').trim().toLowerCase() as SemanticMaskTarget;
+    const target: SemanticMaskTarget = validTargets.has(rawTarget) ? rawTarget : 'subject';
+    return {
+      kind: 'semantic',
+      op,
+      invert,
+      target,
+      feather: round4(clampNum(raw.feather, 0, 1, 0.15)),
     };
   }
   return null;

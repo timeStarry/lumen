@@ -1039,6 +1039,16 @@ pub enum MaskShape {
         #[serde(default = "default_color_feather")]
         feather: f64,
     },
+    /// Optional local ONNX semantic mask (`subject`, `background`, `sky`, `person`, `foliage`, `water`, `building`).
+    Semantic {
+        #[serde(default = "default_mask_op", skip_serializing_if = "is_mask_op_add")]
+        op: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+        target: String,
+        #[serde(default = "default_luma_feather")]
+        feather: f64,
+    },
 }
 
 impl MaskShape {
@@ -1047,7 +1057,8 @@ impl MaskShape {
             Self::Linear { op, .. }
             | Self::Radial { op, .. }
             | Self::LumaRange { op, .. }
-            | Self::ColorRange { op, .. } => op.as_str(),
+            | Self::ColorRange { op, .. }
+            | Self::Semantic { op, .. } => op.as_str(),
         }
     }
 
@@ -1140,6 +1151,20 @@ impl MaskShape {
                     "E_INVALID: color_range.feather must be within 0..=1"
                 );
             }
+            Self::Semantic {
+                target, feather, ..
+            } => {
+                ensure!(
+                    crate::semantic_mask::SemanticMaskTarget::parse(target).is_some(),
+                    "E_INVALID: semantic mask target '{}' must be one of {:?}",
+                    target,
+                    crate::semantic_mask::SEMANTIC_MASK_TARGETS
+                );
+                ensure!(
+                    feather.is_finite() && (0.0..=1.0).contains(feather),
+                    "E_INVALID: semantic.feather must be within 0..=1"
+                );
+            }
         }
         Ok(())
     }
@@ -1201,6 +1226,16 @@ impl MaskShape {
                     if v.is_finite() {
                         *v = (*v * 10_000.0).round() / 10_000.0;
                     }
+                }
+            }
+            Self::Semantic {
+                target, feather, ..
+            } => {
+                if let Some(parsed) = crate::semantic_mask::SemanticMaskTarget::parse(target) {
+                    *target = parsed.as_str().to_owned();
+                }
+                if feather.is_finite() {
+                    *feather = (*feather * 10_000.0).round() / 10_000.0;
                 }
             }
         }
@@ -1767,6 +1802,24 @@ impl EditRecipe {
             },
             ..Self::default()
         }
+    }
+
+    /// Collects distinct ONNX semantic mask targets referenced by enabled masks in this recipe.
+    pub fn referenced_semantic_targets(&self) -> Vec<crate::semantic_mask::SemanticMaskTarget> {
+        let mut set = std::collections::BTreeSet::new();
+        for layer in &self.masks {
+            if !layer.enabled || layer.opacity <= 1e-4 {
+                continue;
+            }
+            for shape in &layer.shapes {
+                if let MaskShape::Semantic { target, .. } = shape {
+                    if let Some(parsed) = crate::semantic_mask::SemanticMaskTarget::parse(target) {
+                        set.insert(parsed);
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
     }
 
     pub fn is_identity(&self) -> bool {

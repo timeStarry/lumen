@@ -146,6 +146,7 @@ lumen-cli preview --id ASSET_ID --profile ai-edit --compare-original --out ./tmp
   - `{"kind":"radial","cx":0.5,"cy":0.5,"rx":0.28,"ry":0.28,"rotation":0,"feather":50}` — elliptical radial gradient.
   - `{"kind":"luma_range","min":0.0,"max":0.45,"feather":0.15}` — perceptual luminance band (`0..1`).
   - `{"kind":"color_range","hue":5,"hue_width":30,"min_sat":0.15,"feather":0.35}` — perceptual hue (`0..360°`) + saturation range.
+  - `{"kind":"semantic","target":"subject","feather":0.15}` — local ONNX semantic mask (`subject`/`background` via `mask-subject`, `sky`/`person`/`foliage`/`water`/`building` via `mask-scene`). Inspect pack readiness & coverage first via `lumen-cli run edit.semantic_masks --json '{"id":"<asset_id>"}'`; if a pack is absent, `preview` reports `missing_semantic_packs` cleanly instead of fabricating masks.
 - Per-mask `adjustments`: `exposure` (`-4..4`), `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `temp` (`-100..100`), `tint` (`-100..100`), `saturation` (`-100..100`), `hue` (`-180..180`), `clarity`, `dehaze`, `texture` (`-100..100`).
 
 ### Save, guard concurrent edits (`expected_edit_hash` & `locked_fields`), and undo

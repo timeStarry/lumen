@@ -82,10 +82,11 @@ export default function AiWorkspaceSection() {
     broadcastAiPacksChanged(snap);
   }
 
-  const CATEGORY_ORDER: AiPackCategory[] = ['super_res', 'denoise', 'level', 'tone'];
+  const CATEGORY_ORDER: AiPackCategory[] = ['super_res', 'denoise', 'segmentation', 'level', 'tone'];
   const CATEGORY_LABELS: Record<AiPackCategory, string> = {
     super_res: '超分辨率放大',
     denoise: '深度高感降噪',
+    segmentation: '语义分割蒙版',
     level: '自动调平',
     tone: '白盒色调',
   };

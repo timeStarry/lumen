@@ -225,6 +225,9 @@ pub(crate) fn preview(service: &Service, args: &PreviewArgs) -> CliResult<Option
     if options.show_mask.is_some() {
         payload["shown_masks"] = json!(rendered.shown_masks);
     }
+    if !rendered.missing_semantic_packs.is_empty() {
+        payload["missing_semantic_packs"] = json!(rendered.missing_semantic_packs);
+    }
     if !request.clamped_fields.is_empty() {
         payload["clamped_fields"] = json!(request.clamped_fields);
     }

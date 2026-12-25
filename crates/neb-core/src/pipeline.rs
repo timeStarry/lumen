@@ -373,6 +373,27 @@ pub fn apply_edit_recipe_full(
     ai_denoise: Option<&crate::denoise_ai::AiDenoiseContext<'_>>,
     pre_ai_denoise: Option<&PrecomputedAiDenoise<'_>>,
 ) -> RgbImage {
+    apply_edit_recipe_with_semantic_masks(
+        src,
+        recipe,
+        source_gamut,
+        target_gamut,
+        ai_denoise,
+        pre_ai_denoise,
+        None,
+    )
+}
+
+/// Full entry point with optional precomputed ONNX semantic mask planes (`target -> SemanticMaskMap`).
+pub fn apply_edit_recipe_with_semantic_masks(
+    src: &RgbImage,
+    recipe: &EditRecipe,
+    source_gamut: KnownGamut,
+    target_gamut: KnownGamut,
+    ai_denoise: Option<&crate::denoise_ai::AiDenoiseContext<'_>>,
+    pre_ai_denoise: Option<&PrecomputedAiDenoise<'_>>,
+    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
+) -> RgbImage {
     if recipe.is_identity() && source_gamut == target_gamut {
         return src.clone();
     }
@@ -747,7 +768,15 @@ pub fn apply_edit_recipe_full(
             width: 1.0,
             height: 1.0,
         });
-        apply_local_masks(&mut work, width, height, crop, orient_aspect, &recipe.masks);
+        apply_local_masks(
+            &mut work,
+            width,
+            height,
+            crop,
+            orient_aspect,
+            &recipe.masks,
+            semantic_masks,
+        );
     }
 
     // 7. Edge-masked Unsharp Mask Sharpness + Highlight Orton Glow + Film Grain + Vignette
@@ -926,6 +955,7 @@ fn eval_mask_shape(
     px_r: f32,
     px_g: f32,
     px_b: f32,
+    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
 ) -> f32 {
     let raw = match shape {
         MaskShape::Linear { x0, y0, x1, y1, .. } => {
@@ -1009,12 +1039,28 @@ fn eval_mask_shape(
             let w_sat = smoothstep((ms - 0.06).max(0.0), ms + 0.04, s);
             w_hue * w_sat
         }
+        MaskShape::Semantic {
+            target, feather, ..
+        } => {
+            let Some(map) = semantic_masks.and_then(|m| m.get(target.as_str())) else {
+                return 0.0;
+            };
+            let p = map.sample_bilinear(nx, ny);
+            let ft = (*feather as f32).clamp(0.0, 1.0);
+            if ft >= 0.99 {
+                p
+            } else {
+                let half = (ft * 0.5).max(0.015);
+                smoothstep((0.5 - half).max(0.0), (0.5 + half).min(1.0), p)
+            }
+        }
     };
     let inverted = match shape {
         MaskShape::Linear { invert, .. }
         | MaskShape::Radial { invert, .. }
         | MaskShape::LumaRange { invert, .. }
-        | MaskShape::ColorRange { invert, .. } => *invert,
+        | MaskShape::ColorRange { invert, .. }
+        | MaskShape::Semantic { invert, .. } => *invert,
     };
     if inverted {
         1.0 - raw
@@ -1032,10 +1078,20 @@ fn eval_mask_layer(
     px_r: f32,
     px_g: f32,
     px_b: f32,
+    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
 ) -> f32 {
     let mut acc = 0.0_f32;
     for (idx, shape) in layer.shapes.iter().enumerate() {
-        let w = eval_mask_shape(shape, nx, ny, orient_aspect, px_r, px_g, px_b);
+        let w = eval_mask_shape(
+            shape,
+            nx,
+            ny,
+            orient_aspect,
+            px_r,
+            px_g,
+            px_b,
+            semantic_masks,
+        );
         if idx == 0 {
             acc = match shape.op() {
                 "subtract" => 1.0 - w,
@@ -1077,6 +1133,7 @@ fn apply_local_masks(
     crop: Crop,
     orient_aspect: f32,
     masks: &[MaskLayer],
+    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
 ) {
     let active: Vec<&MaskLayer> = masks.iter().filter(|m| m.is_render_active()).collect();
     if active.is_empty() || width == 0 || height == 0 {
@@ -1156,7 +1213,16 @@ fn apply_local_masks(
                 .unwrap_or_else(|| luma_709(r, g, b).clamp(0.0, 2.0).powf(0.45));
 
             for (idx, layer) in active.iter().enumerate() {
-                let alpha = eval_mask_layer(layer, nx, ny, orient_aspect, r, g, b);
+                let alpha = eval_mask_layer(
+                    layer,
+                    nx,
+                    ny,
+                    orient_aspect,
+                    r,
+                    g,
+                    b,
+                    semantic_masks,
+                );
                 if alpha < 1e-4 {
                     continue;
                 }
@@ -2585,12 +2651,13 @@ pub fn render_variants_grid(tiles: &[(String, RgbImage)], tile_max: u32) -> RgbI
 /// Renders a clean side-by-side Before | After comparison sprite for AI verification.
 /// Overlays a translucent ruby coverage map for either `"all"` masks or a specific mask `id`/`name`
 /// onto the rendered sRGB image so CLI/AI agents can visually verify parametric mask boundaries.
-pub(crate) fn apply_mask_overlay_srgb(
+pub(crate) fn apply_mask_overlay_srgb_with_semantic(
     after_rgb: &mut RgbImage,
     src_w: usize,
     src_h: usize,
     recipe: &EditRecipe,
     selector: &str,
+    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
 ) -> Vec<String> {
     let sel = selector.trim();
     let targets: Vec<&MaskLayer> = if sel.eq_ignore_ascii_case("all") {
@@ -2648,7 +2715,16 @@ pub(crate) fn apply_mask_overlay_srgb(
             let lb = eotf[raw[o + 2] as usize];
             let mut alpha = 0.0_f32;
             for layer in &targets {
-                alpha = alpha.max(eval_mask_layer(layer, nx, ny, orient_aspect, lr, lg, lb));
+                alpha = alpha.max(eval_mask_layer(
+                    layer,
+                    nx,
+                    ny,
+                    orient_aspect,
+                    lr,
+                    lg,
+                    lb,
+                    semantic_masks,
+                ));
             }
             if alpha <= 0.005 {
                 continue;
