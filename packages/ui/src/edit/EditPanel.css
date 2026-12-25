@@ -1047,3 +1047,12 @@
   outline: 2px solid var(--nl-ring);
   outline-offset: 1px;
 }
+
+.edit-seg-full .nl-seg {
+  width: 100%;
+}
+
+.edit-seg-full .nl-seg button {
+  flex: 1;
+  justify-content: center;
+}

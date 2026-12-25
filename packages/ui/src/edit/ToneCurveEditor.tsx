@@ -13,6 +13,7 @@ import './ToneCurveEditor.css';
 
 const CHANNELS: Array<{ key: CurveChannel; label: string }> = [
   { key: 'rgb', label: 'RGB 主曲线' },
+  { key: 'luma', label: '明度曲线（保色）' },
   { key: 'red', label: '红通道曲线' },
   { key: 'green', label: '绿通道曲线' },
   { key: 'blue', label: '蓝通道曲线' },
