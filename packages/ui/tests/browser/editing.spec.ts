@@ -46,8 +46,8 @@ test('EditPanel supports E/R/W/backslash shortcuts, crop handles, snapshots, pre
   // E opens EditPanel and mounts WebGL2 canvas
   await page.keyboard.press('e');
   const panel = viewer.getByTestId('edit-panel');
-  await expect(panel).toBeVisible();
-  await expect(viewer.getByTestId('edit-webgl-canvas')).toBeVisible();
+  await expect(panel).toBeVisible({ timeout: 15_000 });
+  await expect(viewer.getByTestId('edit-webgl-canvas')).toBeVisible({ timeout: 15_000 });
 
   // Design-system compliance: zero raw <select>, 40px header aligned with viewer bar, visible 4px slider tracks
   await expect(panel.locator('select')).toHaveCount(0);

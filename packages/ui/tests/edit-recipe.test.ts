@@ -467,4 +467,82 @@ describe('EditRecipe helpers', () => {
     const maskDiff = describeRecipeDiff(base, maskOnly);
     expect(maskDiff.label).toBe('局部蒙版');
   });
+
+  it('normalizes presence, curve.luma, calibration, color_grading, density, vignette, and grain', () => {
+    const base = defaultRecipe();
+    const graded = normalizeRecipe({
+      presence: { dehaze: 18, clarity: 12, texture: 15, orton: 20 },
+      curve: {
+        rgb: [],
+        red: [],
+        green: [],
+        blue: [],
+        luma: [
+          [0, 0.03],
+          [0.5, 0.54],
+          [1, 0.98],
+        ],
+      },
+      calibration: {
+        shadow_tint: -10,
+        red: { hue: 15, sat: 10 },
+        green: { hue: -12, sat: 5 },
+        blue: { hue: -35, sat: 20 },
+      },
+      color_grading: {
+        shadows: { hue: 215, sat: 25, luma: -6 },
+        midtones: { hue: 0, sat: 0, luma: 0 },
+        highlights: { hue: 42, sat: 18, luma: 4 },
+        balance: -10,
+        blending: 60,
+      },
+      color: { vibrance: 8, saturation: 0, density: 22 },
+      vignette: { amount: -18, midpoint: 45, roundness: 10, feather: 65, highlight_protect: 40 },
+      grain: { amount: 16, size: 30, roughness: 50 },
+    });
+
+    expect(isIdentityRecipe(graded)).toBe(false);
+    expect(isCurveIdentity(graded.curve)).toBe(false);
+    expect(activeRecipeSections(graded)).toEqual([
+      'presence',
+      'curve',
+      'calibration',
+      'color_grading',
+      'color',
+      'vignette',
+      'grain',
+    ]);
+
+    const onlyCal = applySections(base, graded, ['calibration']);
+    expect(onlyCal.calibration.blue.hue).toBe(-35);
+    expect(onlyCal.presence.dehaze).toBe(0);
+    expect(onlyCal.grain.amount).toBe(0);
+
+    const resetGrain = resetSections(graded, ['grain', 'vignette']);
+    expect(resetGrain.grain.amount).toBe(0);
+    expect(resetGrain.vignette.amount).toBe(0);
+    expect(resetGrain.presence.orton).toBe(20);
+
+    // blendRecipes preserves all new grading sections instead of wiping them on Auto Strength drag
+    const blended = blendRecipes(
+      graded,
+      normalizeRecipe({ tone: { exposure: 0.5, contrast: 10, highlights: 0, shadows: 0, whites: 0, blacks: 0 } }),
+      0.5,
+    );
+    expect(blended.presence.dehaze).toBe(18);
+    expect(blended.calibration.blue.hue).toBe(-35);
+    expect(blended.color_grading.shadows.hue).toBe(215);
+    expect(blended.color.density).toBe(22);
+    expect(blended.vignette.amount).toBe(-18);
+    expect(blended.grain.amount).toBe(16);
+
+    // describeRecipeDiff reports distinct labels for new controls
+    expect(describeRecipeDiff(base, onlyCal).label).toBe('相机校准');
+    expect(
+      describeRecipeDiff(
+        base,
+        normalizeRecipe({ color: { vibrance: 0, saturation: 0, density: 20 } }),
+      ).label,
+    ).toBe('胶片密度');
+  });
 });

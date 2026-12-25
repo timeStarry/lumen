@@ -367,6 +367,168 @@ pub fn parse_xmp_str(xml: &str) -> Result<SidecarData> {
                     }
                 }
             }
+            ("crs", "Dehaze") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.presence.dehaze = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Clarity2012") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.presence.clarity = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "Texture") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.presence.texture = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "PostCropVignetteAmount") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.vignette.amount = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "PostCropVignetteMidpoint") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.vignette.midpoint = n.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "PostCropVignetteRoundness") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.vignette.roundness = n.clamp(-100.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "PostCropVignetteFeather") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.vignette.feather = n.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "PostCropVignetteHighlightContrast") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.vignette.highlight_protect = n.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "GrainAmount") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.grain.amount = n.clamp(0.0, 100.0);
+                        if n > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "GrainSize") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.grain.size = n.clamp(10.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "GrainFrequency") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.grain.roughness = n.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            ("crs", "ShadowTint") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.shadow_tint = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "RedHue") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.red.hue = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "RedSaturation") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.red.sat = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "GreenHue") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.green.hue = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "GreenSaturation") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.green.sat = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "BlueHue") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.blue.hue = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
+            ("crs", "BlueSaturation") => {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        crs_recipe.calibration.blue.sat = n.clamp(-100.0, 100.0);
+                        if n.abs() > 1e-4 {
+                            saw_crs_edit = true;
+                        }
+                    }
+                }
+            }
             ("crs", "LuminanceSmoothing") => {
                 if let Ok(n) = v.parse::<f64>() {
                     if n.is_finite() {
@@ -1449,6 +1611,54 @@ fn inject_managed_attributes(
                 let s = format_signed_int(recipe.color.saturation.round() as i64);
                 tag.push_attribute(("crs:Saturation", s.as_str()));
             }
+            if recipe.presence.dehaze.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.presence.dehaze.round() as i64);
+                tag.push_attribute(("crs:Dehaze", s.as_str()));
+            }
+            if recipe.presence.clarity.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.presence.clarity.round() as i64);
+                tag.push_attribute(("crs:Clarity2012", s.as_str()));
+            }
+            if recipe.presence.texture.abs() >= 1e-4 {
+                let s = format_signed_int(recipe.presence.texture.round() as i64);
+                tag.push_attribute(("crs:Texture", s.as_str()));
+            }
+            if recipe.vignette.is_render_active() {
+                let amt = format_signed_int(recipe.vignette.amount.round() as i64);
+                let mid = format!("{}", recipe.vignette.midpoint.round() as i64);
+                let rnd = format_signed_int(recipe.vignette.roundness.round() as i64);
+                let fth = format!("{}", recipe.vignette.feather.round() as i64);
+                let hp = format!("{}", recipe.vignette.highlight_protect.round() as i64);
+                tag.push_attribute(("crs:PostCropVignetteAmount", amt.as_str()));
+                tag.push_attribute(("crs:PostCropVignetteMidpoint", mid.as_str()));
+                tag.push_attribute(("crs:PostCropVignetteRoundness", rnd.as_str()));
+                tag.push_attribute(("crs:PostCropVignetteFeather", fth.as_str()));
+                tag.push_attribute(("crs:PostCropVignetteHighlightContrast", hp.as_str()));
+            }
+            if recipe.grain.is_render_active() {
+                let amt = format!("{}", recipe.grain.amount.round() as i64);
+                let sz = format!("{}", recipe.grain.size.round() as i64);
+                let frq = format!("{}", recipe.grain.roughness.round() as i64);
+                tag.push_attribute(("crs:GrainAmount", amt.as_str()));
+                tag.push_attribute(("crs:GrainSize", sz.as_str()));
+                tag.push_attribute(("crs:GrainFrequency", frq.as_str()));
+            }
+            if !recipe.calibration.is_identity() {
+                for (k, val) in [
+                    ("crs:ShadowTint", recipe.calibration.shadow_tint),
+                    ("crs:RedHue", recipe.calibration.red.hue),
+                    ("crs:RedSaturation", recipe.calibration.red.sat),
+                    ("crs:GreenHue", recipe.calibration.green.hue),
+                    ("crs:GreenSaturation", recipe.calibration.green.sat),
+                    ("crs:BlueHue", recipe.calibration.blue.hue),
+                    ("crs:BlueSaturation", recipe.calibration.blue.sat),
+                ] {
+                    if val.abs() >= 1e-4 {
+                        let s = format_signed_int(val.round() as i64);
+                        tag.push_attribute((k, s.as_str()));
+                    }
+                }
+            }
             if !recipe.hsl.is_identity() {
                 let bands = [
                     ("Red", &recipe.hsl.red),
@@ -1687,6 +1897,24 @@ fn is_managed_attr(
                 | "crs:Blacks2012"
                 | "crs:Vibrance"
                 | "crs:Saturation"
+                | "crs:Dehaze"
+                | "crs:Clarity2012"
+                | "crs:Texture"
+                | "crs:PostCropVignetteAmount"
+                | "crs:PostCropVignetteMidpoint"
+                | "crs:PostCropVignetteRoundness"
+                | "crs:PostCropVignetteFeather"
+                | "crs:PostCropVignetteHighlightContrast"
+                | "crs:GrainAmount"
+                | "crs:GrainSize"
+                | "crs:GrainFrequency"
+                | "crs:ShadowTint"
+                | "crs:RedHue"
+                | "crs:RedSaturation"
+                | "crs:GreenHue"
+                | "crs:GreenSaturation"
+                | "crs:BlueHue"
+                | "crs:BlueSaturation"
                 | "crs:LuminanceSmoothing"
                 | "crs:LuminanceNoiseReductionDetail"
                 | "crs:ColorNoiseReduction"

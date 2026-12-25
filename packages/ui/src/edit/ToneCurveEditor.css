@@ -50,6 +50,10 @@
   background: var(--nl-v-text);
 }
 
+.tone-curve-dot.luma {
+  background: var(--nl-v-recipe);
+}
+
 .tone-curve-dot.red {
   background: var(--nl-hist-red-stroke);
 }
@@ -137,6 +141,10 @@
   stroke: var(--nl-v-text);
 }
 
+.tone-curve-path.luma {
+  stroke: var(--nl-v-recipe);
+}
+
 .tone-curve-path.red {
   stroke: var(--nl-hist-red-stroke);
 }
@@ -167,6 +175,10 @@
 
 .tone-curve-pt.rgb {
   stroke: var(--nl-v-text);
+}
+
+.tone-curve-pt.luma {
+  stroke: var(--nl-v-recipe);
 }
 
 .tone-curve-pt.red {

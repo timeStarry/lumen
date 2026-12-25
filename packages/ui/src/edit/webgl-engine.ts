@@ -4,9 +4,14 @@ import {
   MAX_MASKS,
   MAX_SHAPES_PER_MASK,
   buildCurveLut,
+  isCalibrationIdentity,
+  isColorGradingIdentity,
+  isCurveChannelIdentity,
   isCurveIdentity,
   isHslIdentity,
   isMaskAdjustmentsIdentity,
+  type CalibrationEdit,
+  type ColorWheel,
   type EditRecipe,
 } from './recipe';
 
@@ -95,14 +100,33 @@ uniform float uHighlights;
 uniform float uShadows;
 uniform float uWhites;
 uniform float uBlacks;
+uniform vec4 uPresence;      // dehaze, clarity, texture, orton
 uniform float uVibrance;
 uniform float uSaturation;
+uniform float uDensity;
+uniform int uHasCalibration;
+uniform vec3 uCalRow0;
+uniform vec3 uCalRow1;
+uniform vec3 uCalRow2;
+uniform int uHasCalShadowTint;
+uniform vec3 uCalShadowGain;
+uniform int uHasColorGrading;
+uniform vec3 uCgShTint;
+uniform vec3 uCgMidTint;
+uniform vec3 uCgHiTint;
+uniform vec3 uCgLuma;        // sh_l, mid_l, hi_l
+uniform vec4 uCgEdges;       // sh_e0, sh_e1, hi_e0, hi_e1
+uniform vec4 uVignette;      // amount, midpoint, roundness, feather
+uniform float uVignetteHp;
+uniform vec3 uGrain;         // amount, size, roughness
 uniform float uChromaNr;
 uniform float uLumaNr;
 uniform float uSharpness;
 uniform float uSharpMask;
 uniform sampler2D uCurveLut;
 uniform int uHasCurve;
+uniform int uHasLumaCurve;
+uniform float uLumaBlackLin;
 uniform int uHasHsl;
 uniform vec3 uHsl[8];
 uniform int uMaskCount;
@@ -110,6 +134,7 @@ uniform int uMaskOverlayIdx;
 uniform vec4 uMaskAdjA[8];     // exposure, contrast, highlights, shadows
 uniform vec4 uMaskAdjB[8];     // whites, blacks, temp, tint
 uniform vec4 uMaskAdjC[8];     // saturation, clarity, opacity, invert
+uniform vec4 uMaskAdjD[8];     // hueRad, dehaze, texture, 0
 uniform int uMaskShapeCount;
 uniform ivec4 uMaskShapeMeta[32]; // maskIdx, kind(0=lin,1=rad,2=luma,3=color), op(0=add,1=sub,2=int), invert
 uniform vec4 uMaskShapeA[32];
@@ -133,6 +158,33 @@ vec3 linToSrgb(vec3 c) {
 }
 float luma709(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+float pcgHash2d(uint ix, uint iy, uint seed) {
+  uint state = ix * 747796405u + iy * 2891336453u + seed * 1664525u + 2891336453u;
+  uint shift = (state >> 28u) + 4u;
+  uint word = ((state >> shift) ^ state) * 277803737u;
+  uint outv = (word >> 22u) ^ word;
+  return float(outv >> 8u) * (1.0 / 16777216.0);
+}
+float valueNoise2d(vec2 g, uint seed) {
+  vec2 fl = floor(g);
+  uvec2 idx = uvec2(ivec2(fl));
+  vec2 t = g - fl;
+  vec2 s = t * t * (3.0 - 2.0 * t);
+  float h00 = pcgHash2d(idx.x, idx.y, seed);
+  float h10 = pcgHash2d(idx.x + 1u, idx.y, seed);
+  float h01 = pcgHash2d(idx.x, idx.y + 1u, seed);
+  float h11 = pcgHash2d(idx.x + 1u, idx.y + 1u, seed);
+  return mix(mix(h00, h10, s.x), mix(h01, h11, s.x), s.y) - 0.5;
+}
+float evalFilmGrainNoise(vec2 uv, float aspect, float size, float rough) {
+  float grid = 2048.0 / max(size * 0.08, 1.0);
+  vec2 sc = aspect >= 1.0 ? vec2(grid, grid / max(aspect, 0.0001)) : vec2(grid * aspect, grid);
+  vec2 g = uv * sc;
+  float r = clamp(rough / 100.0, 0.0, 1.0);
+  float n1 = (valueNoise2d(g, 1u) + valueNoise2d(g + vec2(37.1, 59.3), 3u)) * 1.41421356;
+  float n2 = (valueNoise2d(g * 2.13 + vec2(17.3, 31.7), 2u) + valueNoise2d(g * 2.13 + vec2(83.7, 19.1), 4u)) * 1.41421356;
+  return n1 * (1.0 - 0.45 * r) + n2 * (0.45 * r);
 }
 vec3 softRolloff(vec3 c) {
   vec3 pos = max(c, vec3(0.0));
@@ -165,6 +217,54 @@ vec3 oklabToLin(vec3 lab) {
    -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
    -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
   ), vec3(0.0));
+}
+vec3 oklabToLinSafe(vec3 lab) {
+  float l_ = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z;
+  float m_ = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z;
+  float s_ = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z;
+  float l3 = l_ * l_ * l_;
+  float m3 = m_ * m_ * m_;
+  float s3 = s_ * s_ * s_;
+  vec3 rgb = vec3(
+    4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3,
+   -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
+   -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
+  );
+  float minC = min(rgb.r, min(rgb.g, rgb.b));
+  if (minC >= 0.0) return rgb;
+  // Analytical linear-light gamut projection toward neutral L^3 (zero loop; avoids ANGLE FXC unroll stalls)
+  float y = max(lab.x * lab.x * lab.x, 0.0);
+  float t = clamp(y / max(y - minC, 1e-6), 0.0, 1.0);
+  return max(mix(vec3(y), rgb, t), vec3(0.0));
+}
+vec3 applyPerceptualDehaze(vec3 c, vec3 low, float d) {
+  vec3 cc = max(c, vec3(0.0));
+  if (abs(d) <= 0.0001) return cc;
+  vec3 hdr = max(cc - vec3(1.0), vec3(0.0));
+  vec3 sc = linToSrgb(min(cc, vec3(1.0)));
+  vec3 sl = linToSrgb(clamp(low, vec3(0.0), vec3(1.0)));
+  float dcPx = min(sc.r, min(sc.g, sc.b));
+  float dcLow = min(sl.r, min(sl.g, sl.b));
+  float dy = luma709(sc) - luma709(sl);
+  float wLow = exp(-dy * dy / (2.0 * 0.08 * 0.08));
+  float dcEff = dcPx + (min(dcLow, dcPx) - dcPx) * wLow;
+  float sMax = max(sc.r, max(sc.g, sc.b));
+  if (d > 0.0) {
+    float hiGuard = 1.0 - 0.78 * smoothstep(0.68, 0.96, sMax);
+    float veil = smoothstep(0.04, 0.50, dcEff) * hiGuard;
+    float t = max(1.0 - d * 0.44 * veil, 0.40);
+    float airlight = 0.88 + 0.12 * smoothstep(0.65, 0.95, sMax);
+    vec3 o = clamp(vec3(airlight) - (vec3(airlight) - sc) / t, vec3(0.0), vec3(1.0));
+    vec3 res = max(srgbToLin(o) + hdr, vec3(0.0));
+    float yr = luma709(res);
+    float cBoost = 1.0 + d * 0.16 * veil;
+    return max(vec3(yr) + (res - vec3(yr)) * cBoost, vec3(0.0));
+  } else {
+    float hiGuard = 1.0 - 0.60 * smoothstep(0.72, 0.98, sMax);
+    float alpha = clamp((-d) * 0.52 * hiGuard, 0.0, 0.62);
+    vec3 o = clamp(sc + (vec3(0.90) - sc) * alpha, vec3(0.0), vec3(1.0));
+    return max(srgbToLin(o) + hdr, vec3(0.0));
+  }
 }
 
 // Perceptual gamma-2.2 hue [0..360), HSV saturation [0..1], and max component [0..1]
@@ -343,6 +443,10 @@ vec2 mapToSourceUv(vec2 uv) {
   return s;
 }
 
+vec3 sampleFast(vec2 uv) {
+  return srgbToLin(texture(uTex, uv).rgb);
+}
+
 vec3 sampleLinear(vec2 uv) {
   if (uTca == 1) {
     vec2 dc = uv - 0.5;
@@ -352,7 +456,7 @@ vec3 sampleLinear(vec2 uv) {
     float b = srgbToLin1(texture(uTex, 0.5 + dc * (1.0 - 0.0008 * r2 * 4.0)).b);
     return vec3(r, g, b);
   }
-  return srgbToLin(texture(uTex, uv).rgb);
+  return sampleFast(uv);
 }
 
 void main() {
@@ -384,10 +488,10 @@ void main() {
 
   // Lightweight GPU preview of chroma / luma denoise
   if (uChromaNr > 0.001 || uLumaNr > 0.001) {
-    vec3 n1 = sampleLinear(suv + vec2(texel.x * 2.0, 0.0));
-    vec3 n2 = sampleLinear(suv - vec2(texel.x * 2.0, 0.0));
-    vec3 n3 = sampleLinear(suv + vec2(0.0, texel.y * 2.0));
-    vec3 n4 = sampleLinear(suv - vec2(0.0, texel.y * 2.0));
+    vec3 n1 = sampleFast(suv + vec2(texel.x * 2.0, 0.0));
+    vec3 n2 = sampleFast(suv - vec2(texel.x * 2.0, 0.0));
+    vec3 n3 = sampleFast(suv + vec2(0.0, texel.y * 2.0));
+    vec3 n4 = sampleFast(suv - vec2(0.0, texel.y * 2.0));
     float yc = luma709(c);
     float w1 = exp(-pow(luma709(n1) - yc, 2.0) / 0.008);
     float w2 = exp(-pow(luma709(n2) - yc, 2.0) / 0.008);
@@ -420,14 +524,17 @@ void main() {
     float longEdge = max(uTexSize.x, uTexSize.y);
     vec2 wide = (longEdge * 0.0047) * texel;
     float m0 = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
-    float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
-    float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
-    float m3 = pow(clamp(luma709(sampleLinear(suv + vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
-    float m4 = pow(clamp(luma709(sampleLinear(suv - vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m1 = pow(clamp(luma709(sampleFast(suv + vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m2 = pow(clamp(luma709(sampleFast(suv - vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m3 = pow(clamp(luma709(sampleFast(suv + vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m4 = pow(clamp(luma709(sampleFast(suv - vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
     float m = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
     float shW = pow(1.0 - smoothstep(0.04, 0.58, m), 1.5);
     float hlW = pow(smoothstep(0.38, 0.96, m), 1.4);
-    float ev = uShadows * 1.45 * shW + uHighlights * 1.35 * hlW;
+    float hlEff = uHighlights < 0.0
+      ? uHighlights * (1.0 - 0.58 * smoothstep(0.92, 1.02, max(c.r, max(c.g, c.b))))
+      : uHighlights;
+    float ev = uShadows * 1.45 * shW + hlEff * 1.35 * hlW;
     c *= pow(2.0, ev);
   }
 
@@ -454,18 +561,115 @@ void main() {
     c *= clamp(yNew / yLin, 0.0, 12.0);
   }
 
-  // Tone Curve (Fritsch-Carlson 256-entry 1D LUT in perceptual gamma 2.2 domain: master RGB -> R/G/B)
-  // Sample at exact texel centers (0.5 + v * 255.0) / 256.0 for lossless endpoint parity with Rust.
+  // 5a. Scale-invariant Presence (Dehaze, Clarity, Texture)
+  if (abs(uPresence.x) > 0.0005 || abs(uPresence.y) > 0.0005 || abs(uPresence.z) > 0.0005) {
+    float longEdge = max(uTexSize.x, uTexSize.y);
+    float curLuma = max(luma709(c), 0.0001);
+    float gainRatio = clamp(curLuma / max(origLuma, 0.0001), 0.05, 16.0);
+    vec2 wide = (longEdge * 0.014) * texel;
+    vec3 low = (
+      c * 2.0
+      + sampleFast(suv + vec2( wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(-wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(0.0,  wide.y)) * gainRatio
+      + sampleFast(suv + vec2(0.0, -wide.y)) * gainRatio
+    ) / 6.0;
+    if (abs(uPresence.x) > 0.0005) {
+      float preY = max(luma709(c), 0.0001);
+      c = applyPerceptualDehaze(c, low, uPresence.x);
+      if (abs(uPresence.y) > 0.0005) {
+        // Track dehaze tonal shift on low-frequency reference without inlining a second dehaze pass
+        low *= clamp(luma709(c) / preY, 0.25, 4.0);
+      }
+    }
+    if (abs(uPresence.y) > 0.0005) {
+      float yc = max(luma709(c), 0.0);
+      float ylow = max(luma709(low), 0.0);
+      float lp = clamp(pow(yc, 0.45), 0.0, 1.0);
+      float midW = 4.0 * lp * (1.0 - lp);
+      float rel = 0.90 * tanh(((yc - ylow) / max(yc, 0.04)) / 0.90);
+      c *= max(1.0 + uPresence.y * 1.15 * midW * rel, 0.0);
+    }
+    if (abs(uPresence.z) > 0.0005) {
+      vec2 midStep = (longEdge * 0.0028) * texel;
+      float yc = max(luma709(c), 0.0);
+      float yBlur = (
+        luma709(sampleFast(suv + vec2( midStep.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(-midStep.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(0.0,  midStep.y)))
+        + luma709(sampleFast(suv + vec2(0.0, -midStep.y)))
+      ) * 0.25 * gainRatio;
+      float dog = yc - yBlur;
+      float lp = clamp(pow(yc, 0.45), 0.0, 1.0);
+      float midW = smoothstep(0.06, 0.24, lp) * (1.0 - smoothstep(0.76, 0.96, lp));
+      float dGate = smoothstep(0.002, 0.012, abs(dog));
+      vec3 labT = linToOklab(c);
+      float chT = length(labT.yz);
+      float hT = chT > 0.00001 ? atan(labT.z, labT.y) : 0.0;
+      float skinT = (1.0 - smoothstep(0.0, 0.48, abs(hT - 0.88)))
+        * smoothstep(0.02, 0.06, chT)
+        * (1.0 - smoothstep(0.14, 0.24, chT));
+      float rel = clamp(dog / max(yc, 0.04), -0.45, 0.45);
+      c *= max(1.0 + uPresence.z * 0.85 * midW * dGate * (1.0 - 0.65 * skinT) * rel, 0.0);
+    }
+  }
+
+  // Tone Curve (Fritsch-Carlson 256x2 LUT: row 0 = RGB/R/G/B, row 1 = Luma curve)
   if (uHasCurve == 1) {
     float invG = 1.0 / 2.2;
     vec3 pc = clamp(pow(max(c, vec3(0.0)), vec3(invG)), vec3(0.0), vec3(1.0));
-    float mr = texture(uCurveLut, vec2((0.5 + pc.r * 255.0) / 256.0, 0.5)).a;
-    float mg = texture(uCurveLut, vec2((0.5 + pc.g * 255.0) / 256.0, 0.5)).a;
-    float mb = texture(uCurveLut, vec2((0.5 + pc.b * 255.0) / 256.0, 0.5)).a;
-    float rr = texture(uCurveLut, vec2((0.5 + clamp(mr, 0.0, 1.0) * 255.0) / 256.0, 0.5)).r;
-    float gg = texture(uCurveLut, vec2((0.5 + clamp(mg, 0.0, 1.0) * 255.0) / 256.0, 0.5)).g;
-    float bb = texture(uCurveLut, vec2((0.5 + clamp(mb, 0.0, 1.0) * 255.0) / 256.0, 0.5)).b;
+    float mr = texture(uCurveLut, vec2((0.5 + pc.r * 255.0) / 256.0, 0.25)).a;
+    float mg = texture(uCurveLut, vec2((0.5 + pc.g * 255.0) / 256.0, 0.25)).a;
+    float mb = texture(uCurveLut, vec2((0.5 + pc.b * 255.0) / 256.0, 0.25)).a;
+    float rr = texture(uCurveLut, vec2((0.5 + clamp(mr, 0.0, 1.0) * 255.0) / 256.0, 0.25)).r;
+    float gg = texture(uCurveLut, vec2((0.5 + clamp(mg, 0.0, 1.0) * 255.0) / 256.0, 0.25)).g;
+    float bb = texture(uCurveLut, vec2((0.5 + clamp(mb, 0.0, 1.0) * 255.0) / 256.0, 0.25)).b;
     c = pow(max(vec3(rr, gg, bb), vec3(0.0)), vec3(2.2));
+  }
+  if (uHasLumaCurve == 1) {
+    vec3 cc = max(c, vec3(0.0));
+    float y = luma709(cc);
+    float sy = y <= 1.0 ? linToSrgb1(y) : (1.0 + (y - 1.0) * 0.415);
+    float tyS;
+    if (sy <= 1.0) {
+      tyS = texture(uCurveLut, vec2((0.5 + clamp(sy, 0.0, 1.0) * 255.0) / 256.0, 0.75)).r;
+    } else {
+      float y1 = texture(uCurveLut, vec2(255.5 / 256.0, 0.75)).r;
+      float y0 = texture(uCurveLut, vec2(254.5 / 256.0, 0.75)).r;
+      float slope = clamp((y1 - y0) * 255.0, 0.2, 2.5);
+      tyS = y1 + (sy - 1.0) * slope;
+    }
+    float target = tyS <= 1.0 ? srgbToLin1(tyS) : (1.0 + (tyS - 1.0) / 0.415);
+    float cap = uLumaBlackLin > 0.0 ? (1.0 + 3.0 * smoothstep(0.0031308, 0.03, y)) : 4.0;
+    float chroma = clamp((target - uLumaBlackLin) / max(y, 1e-7), 0.0, cap);
+    c = max(vec3(target) + chroma * (cc - vec3(y)), vec3(0.0));
+  }
+
+  // 5b-2. Camera Calibration (white-point-preserving 3x3 Rodrigues primaries + shadow tint)
+  if (uHasCalibration == 1) {
+    vec3 cc = max(c, vec3(0.0));
+    vec3 cr = max(vec3(dot(uCalRow0, cc), dot(uCalRow1, cc), dot(uCalRow2, cc)), vec3(0.0));
+    if (uHasCalShadowTint == 1) {
+      float y = max(luma709(cr), 0.0);
+      float p = clamp(pow(y, 0.45), 0.0, 1.0);
+      float wSh = 1.0 - smoothstep(0.04, 0.42, p);
+      cr = max(cr * (vec3(1.0) + (uCalShadowGain - vec3(1.0)) * wSh), vec3(0.0));
+    }
+    c = cr;
+  }
+
+  // 5c. 3-Way Color Grading
+  if (uHasColorGrading == 1) {
+    vec3 cc = max(c, vec3(0.0));
+    float y = max(luma709(cc), 0.0);
+    float p = clamp(pow(y, 0.45), 0.0, 1.0);
+    float wSh = 1.0 - smoothstep(uCgEdges.x, uCgEdges.y, p);
+    float wHi = smoothstep(uCgEdges.z, uCgEdges.w, p);
+    float wMid = clamp(1.0 - wSh - wHi, 0.0, 1.0);
+    float amp = min(y * 0.70 + 0.06, 1.5);
+    vec3 tint = (wSh * uCgShTint + wMid * uCgMidTint + wHi * uCgHiTint) * amp;
+    float lGain = pow(2.0, wSh * uCgLuma.x + wMid * uCgLuma.y + wHi * uCgLuma.z);
+    c = max((cc + tint) * lGain, vec3(0.0));
   }
 
   // 6a. 8-Band HSL Color Mixer
@@ -473,11 +677,11 @@ void main() {
     c = applyHslMixer(c);
   }
 
-  // 6b. OKLab Vibrance (skin-protected) + Saturation
-  if (abs(uVibrance) > 0.001 || abs(uSaturation) > 0.001) {
+  // 6b. OKLab Vibrance (skin-protected) + Saturation + Subtractive Film Dye Density
+  if (abs(uVibrance) > 0.001 || abs(uSaturation) > 0.001 || abs(uDensity) > 0.001) {
     vec3 lab = linToOklab(c);
     float chroma = length(lab.yz);
-    float hue = atan(lab.z, lab.y);
+    float hue = chroma > 0.00001 ? atan(lab.z, lab.y) : 0.0;
     float skinW = (1.0 - smoothstep(0.0, 0.48, abs(hue - 0.88)))
       * smoothstep(0.02, 0.06, chroma)
       * (1.0 - smoothstep(0.14, 0.24, chroma));
@@ -485,7 +689,24 @@ void main() {
       ? uVibrance * (1.0 - smoothstep(0.04, 0.22, chroma)) * (1.0 - 0.55 * skinW)
       : uVibrance * (1.0 - 0.35 * skinW);
     float scale = clamp((1.0 + uSaturation) * (1.0 + vibTerm * 0.72), 0.0, 2.8);
-    c = oklabToLin(vec3(lab.x, lab.y * scale, lab.z * scale));
+    float nl = lab.x;
+    float na = lab.y * scale;
+    float nb = lab.z * scale;
+    if (abs(uDensity) > 0.001) {
+      float c2 = length(vec2(na, nb));
+      float wc = smoothstep(0.025, 0.16, c2);
+      float wl = smoothstep(0.12, 0.38, nl) * (1.0 - 0.35 * smoothstep(0.85, 0.98, nl));
+      if (uDensity > 0.0) {
+        float skinAtten = 1.0 - 0.65 * skinW;
+        nl = max(nl * (1.0 - uDensity * 0.32 * wc * wl * skinAtten), 0.0);
+        float cEnrich = 1.0 + uDensity * 0.14 * (1.0 - smoothstep(0.14, 0.24, c2)) * skinAtten;
+        na *= cEnrich;
+        nb *= cEnrich;
+      } else {
+        nl = min(nl + (-uDensity) * 0.18 * wc * (1.0 - nl), 1.0);
+      }
+    }
+    c = oklabToLinSafe(vec3(nl, na, nb));
   }
 
   // 6c. Parametric Local Masks (Linear / Radial / Luma Range / Color Range + local grade)
@@ -497,10 +718,14 @@ void main() {
 
     // Precompute resolution-independent 5-tap wide perceptual luma once if any mask uses highlights/shadows/clarity.
     bool needsLocalBlur = false;
+    bool needsLocalTex = false;
     for (int mi = 0; mi < 8; mi++) {
       if (mi >= uMaskCount) break;
-      if (abs(uMaskAdjA[mi].z) > 0.001 || abs(uMaskAdjA[mi].w) > 0.001 || abs(uMaskAdjC[mi].y) > 0.001) {
+      if (abs(uMaskAdjA[mi].z) > 0.001 || abs(uMaskAdjA[mi].w) > 0.001 || abs(uMaskAdjC[mi].y) > 0.001 || abs(uMaskAdjD[mi].y) > 0.001) {
         needsLocalBlur = true;
+      }
+      if (abs(uMaskAdjD[mi].z) > 0.001) {
+        needsLocalTex = true;
       }
     }
     float pBlurBase = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
@@ -510,11 +735,22 @@ void main() {
       float curLuma = max(luma709(c), 0.0001);
       float gainRatio = clamp(curLuma / max(origLuma, 0.0001), 0.05, 16.0);
       float m0 = pBlurBase;
-      float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
-      float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
-      float m3 = pow(clamp(luma709(sampleLinear(suv + vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
-      float m4 = pow(clamp(luma709(sampleLinear(suv - vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
+      float m1 = pow(clamp(luma709(sampleFast(suv + vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
+      float m2 = pow(clamp(luma709(sampleFast(suv - vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
+      float m3 = pow(clamp(luma709(sampleFast(suv + vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
+      float m4 = pow(clamp(luma709(sampleFast(suv - vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
       pBlurBase = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
+    }
+    float origMidY = origLuma;
+    if (needsLocalTex) {
+      float longEdgeLoc = max(uTexSize.x, uTexSize.y);
+      vec2 midStepLoc = max(longEdgeLoc * 0.0022, 1.0) * texel;
+      origMidY = (
+        luma709(sampleFast(suv + vec2( midStepLoc.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(-midStepLoc.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(0.0,  midStepLoc.y)))
+        + luma709(sampleFast(suv + vec2(0.0, -midStepLoc.y)))
+      ) * 0.25;
     }
 
     for (int mi = 0; mi < 8; mi++) {
@@ -537,7 +773,7 @@ void main() {
           acc = max(acc, w);
         }
       }
-      if (uMaskAdjC[mi].w > 0.5) acc = 1.0 - acc;
+      if (!firstShape && uMaskAdjC[mi].w > 0.5) acc = 1.0 - acc;
       float alpha = clamp(acc * uMaskAdjC[mi].z, 0.0, 1.0);
       if (mi == uMaskOverlayIdx) {
         overlayMaskAlpha = alpha;
@@ -547,10 +783,11 @@ void main() {
       vec4 adjA = uMaskAdjA[mi];
       vec4 adjB = uMaskAdjB[mi];
       vec4 adjC = uMaskAdjC[mi];
+      vec4 adjD = uMaskAdjD[mi];
       bool hasAdj =
         abs(adjA.x) > 0.0001 || abs(adjA.y) > 0.0001 || abs(adjA.z) > 0.0001 || abs(adjA.w) > 0.0001 ||
         abs(adjB.x) > 0.0001 || abs(adjB.y) > 0.0001 || abs(adjB.z) > 0.0001 || abs(adjB.w) > 0.0001 ||
-        abs(adjC.x) > 0.0001 || abs(adjC.y) > 0.0001;
+        abs(adjC.x) > 0.0001 || abs(adjC.y) > 0.0001 || abs(adjD.x) > 0.0001 || abs(adjD.y) > 0.0001 || abs(adjD.z) > 0.0001;
       if (!hasAdj) continue;
 
       float expGain = pow(2.0, adjA.x);
@@ -560,7 +797,10 @@ void main() {
         float m = clamp(pBlurBase * pow(expGain, 0.45), 0.0, 2.0);
         float shW = pow(1.0 - smoothstep(0.04, 0.58, m), 1.5);
         float hlW = pow(smoothstep(0.38, 0.96, m), 1.4);
-        adj *= pow(2.0, adjA.w * 1.45 * shW + adjA.z * 1.35 * hlW);
+        float hlEff = adjA.z < 0.0
+          ? adjA.z * (1.0 - 0.58 * smoothstep(0.92, 1.02, max(adj.r, max(adj.g, adj.b))))
+          : adjA.z;
+        adj *= pow(2.0, adjA.w * 1.45 * shW + hlEff * 1.35 * hlW);
       }
 
       if (abs(adjB.x) > 0.0001 || abs(adjB.y) > 0.0001 || abs(adjA.y) > 0.0001 || abs(adjC.y) > 0.0001) {
@@ -590,10 +830,41 @@ void main() {
         adj *= clamp(yNew / yLin, 0.0, 12.0);
       }
 
-      if (abs(adjC.x) > 0.0001) {
+      if (abs(adjC.x) > 0.0001 || abs(adjD.x) > 0.0001) {
         vec3 lab = linToOklab(adj);
-        float satScale = clamp(1.0 + adjC.x, 0.0, 2.5);
-        adj = oklabToLin(vec3(lab.x, lab.y * satScale, lab.z * satScale));
+        float aOk = lab.y;
+        float bOk = lab.z;
+        if (abs(adjD.x) > 0.0001) {
+          float sr = sin(adjD.x);
+          float cr = cos(adjD.x);
+          float na = aOk * cr - bOk * sr;
+          float nb = aOk * sr + bOk * cr;
+          aOk = na;
+          bOk = nb;
+        }
+        if (abs(adjC.x) > 0.0001) {
+          float satScale = clamp(1.0 + adjC.x, 0.0, 2.5);
+          aOk *= satScale;
+          bOk *= satScale;
+        }
+        adj = oklabToLinSafe(vec3(lab.x, aOk, bOk));
+      }
+
+      if (abs(adjD.y) > 0.0001) {
+        vec3 lowLoc = vec3(pow(pBlurBase, 1.0 / 0.45));
+        adj = applyPerceptualDehaze(adj, lowLoc, adjD.y);
+      }
+
+      if (abs(adjD.z) > 0.0001) {
+        float yc = max(luma709(adj), 0.0001);
+        float gainRatioLoc = clamp(yc / max(origLuma, 0.0001), 0.05, 16.0);
+        float yBlurLoc = origMidY * gainRatioLoc;
+        float dogLoc = yc - yBlurLoc;
+        float lpLoc = clamp(pow(yc, 0.45), 0.0, 1.0);
+        float midWLoc = smoothstep(0.06, 0.24, lpLoc) * (1.0 - smoothstep(0.76, 0.96, lpLoc));
+        float dGateLoc = smoothstep(0.002, 0.012, abs(dogLoc));
+        float relLoc = clamp(dogLoc / max(yc, 0.04), -0.45, 0.45);
+        adj *= max(1.0 + adjD.z * 0.85 * midWLoc * dGateLoc * relLoc, 0.0);
       }
 
       c = mix(c, adj, alpha);
@@ -603,20 +874,97 @@ void main() {
   // Edge-masked 9-tap Unsharp Mask sharpness (matches Rust pipeline.rs kernel without DC brightness drift)
   if (uSharpness > 0.001) {
     float yc = luma709(c);
-    float lTL = luma709(sampleLinear(suv + vec2(-texel.x, -texel.y)));
-    float lT  = luma709(sampleLinear(suv + vec2(0.0,      -texel.y)));
-    float lTR = luma709(sampleLinear(suv + vec2( texel.x, -texel.y)));
-    float lL  = luma709(sampleLinear(suv + vec2(-texel.x,  0.0)));
-    float lR  = luma709(sampleLinear(suv + vec2( texel.x,  0.0)));
-    float lBL = luma709(sampleLinear(suv + vec2(-texel.x,  texel.y)));
-    float lB  = luma709(sampleLinear(suv + vec2(0.0,       texel.y)));
-    float lBR = luma709(sampleLinear(suv + vec2( texel.x,  texel.y)));
+    float lTL = luma709(sampleFast(suv + vec2(-texel.x, -texel.y)));
+    float lT  = luma709(sampleFast(suv + vec2(0.0,      -texel.y)));
+    float lTR = luma709(sampleFast(suv + vec2( texel.x, -texel.y)));
+    float lL  = luma709(sampleFast(suv + vec2(-texel.x,  0.0)));
+    float lR  = luma709(sampleFast(suv + vec2( texel.x,  0.0)));
+    float lBL = luma709(sampleFast(suv + vec2(-texel.x,  texel.y)));
+    float lB  = luma709(sampleFast(suv + vec2(0.0,       texel.y)));
+    float lBR = luma709(sampleFast(suv + vec2( texel.x,  texel.y)));
     float origBlur = (lTL + 2.0 * lT + lTR + 2.0 * lL + 4.0 * origLuma + 2.0 * lR + lBL + 2.0 * lB + lBR) / 16.0;
     float hpOrig = origLuma - origBlur;
     float localGain = clamp(yc / max(origLuma, 0.002), 0.15, 6.0);
     float hp = hpOrig * localGain;
     float edgeW = uSharpMask > 0.0001 ? smoothstep(uSharpMask * 0.5, uSharpMask * 2.0, abs(hp)) : 1.0;
     c = max(vec3(0.0), c + vec3(hp * uSharpness * 0.9 * edgeW));
+  }
+
+  // Highlight-gated Orton Glow
+  if (uPresence.w > 0.0005) {
+    float longEdge = max(uTexSize.x, uTexSize.y);
+    vec2 wide = (longEdge * 0.014) * texel;
+    float curLuma = max(luma709(c), 0.0001);
+    float gainRatio = clamp(curLuma / max(origLuma, 0.0001), 0.05, 16.0);
+    vec3 br = (
+      c * 2.0
+      + sampleFast(suv + vec2( wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(-wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(0.0,  wide.y)) * gainRatio
+      + sampleFast(suv + vec2(0.0, -wide.y)) * gainRatio
+    ) / 6.0;
+    float bp = clamp(pow(max(luma709(br), 0.0), 0.45), 0.0, 1.0);
+    float glowW = smoothstep(0.28, 0.76, bp);
+    if (glowW > 0.00001) {
+      vec3 sr = br * (0.92 + 0.26 * glowW);
+      float kMix = 0.52 * uPresence.w * glowW;
+      float kVeil = 0.22 * uPresence.w * glowW;
+      vec3 cr = clamp(c, vec3(0.0), vec3(1.0));
+      c = max(c + (sr - c) * kMix + sr * kVeil * (vec3(1.0) - cr), vec3(0.0));
+    }
+  }
+
+  // Organic PCG32 Film Grain
+  if (uGrain.x > 0.0005) {
+    bool swappedRotG = (uRotate90 == 90 || uRotate90 == 270);
+    float baseW = swappedRotG ? uTexSize.y : uTexSize.x;
+    float baseH = swappedRotG ? uTexSize.x : uTexSize.y;
+    float aspectG = (baseW * (uCropPreview == 1 ? 1.0 : uCrop.z)) / max(baseH * (uCropPreview == 1 ? 1.0 : uCrop.w), 1.0);
+    vec3 cc = max(c, vec3(0.0));
+    float origY = max(luma709(cc), 0.0);
+    float ySrgb = linToSrgb1(clamp(origY, 0.0, 1.0));
+    float bell = smoothstep(0.06, 0.32, ySrgb) * (1.0 - smoothstep(0.68, 0.96, ySrgb));
+    if (bell > 0.00001) {
+      float n = evalFilmGrainNoise(vUv, aspectG, uGrain.y, uGrain.z);
+      float newYSrgb = clamp(ySrgb + n * (uGrain.x * 0.068) * bell, 0.0, 1.0);
+      float newYLin = srgbToLin1(newYSrgb);
+      if (origY > 0.00001) {
+        c = max(cc * clamp(newYLin / origY, 0.25, 4.0), vec3(0.0));
+      } else {
+        c = max(cc + vec3(newYLin - origY), vec3(0.0));
+      }
+    }
+  }
+
+  // Post-crop Optical Vignette
+  if (abs(uVignette.x) > 0.0005) {
+    bool swappedRotV = (uRotate90 == 90 || uRotate90 == 270);
+    float baseW = swappedRotV ? uTexSize.y : uTexSize.x;
+    float baseH = swappedRotV ? uTexSize.x : uTexSize.y;
+    float aspectV = (baseW * (uCropPreview == 1 ? 1.0 : uCrop.z)) / max(baseH * (uCropPreview == 1 ? 1.0 : uCrop.w), 1.0);
+    float rnd = uVignette.z;
+    float mid = 0.25 + uVignette.y * 0.75;
+    float fw = 0.08 + uVignette.w * 0.62;
+    vec2 d = (vUv - vec2(0.5)) * 2.0;
+    float rv;
+    if (rnd > 0.0) {
+      float sx = aspectV >= 1.0 ? (1.0 + (aspectV - 1.0) * rnd) : 1.0;
+      float sy = aspectV < 1.0 ? (1.0 + (1.0 / max(aspectV, 0.0001) - 1.0) * rnd) : 1.0;
+      rv = length(vec2(d.x * sx, d.y * sy)) / max(sx, sy);
+    } else {
+      float pExp = 2.0 + 3.0 * (-rnd);
+      rv = pow(pow(abs(d.x), pExp) + pow(abs(d.y), pExp), 1.0 / pExp);
+    }
+    float maskV = smoothstep(mid - fw * 0.5, mid + fw * 0.5, rv);
+    if (maskV > 0.00001) {
+      float effMask = maskV;
+      if (uVignette.x < 0.0) {
+        float lum = max(luma709(max(c, vec3(0.0))), 0.0);
+        float hp = uVignetteHp * smoothstep(0.45, 1.0, clamp(lum, 0.0, 1.2));
+        effMask = maskV * (1.0 - 0.75 * hp);
+      }
+      c = max(c * pow(2.0, uVignette.x * 1.80 * effMask), vec3(0.0));
+    }
   }
 
   vec3 srgb = linToSrgb(softRolloff(c));
@@ -840,11 +1188,15 @@ export class EditWebglEngine {
         'uTex', 'uBeforeTex', 'uHasBeforeTex', 'uTexSize', 'uCrop', 'uAngleRad', 'uRotate90', 'uFlip',
         'uCropPreview', 'uShowOriginal', 'uSplitX', 'uSplitAxis', 'uSplitSwap', 'uClipping', 'uThreshold',
         'uDistortion', 'uVignetting', 'uTca', 'uWbGain', 'uExposure',
-        'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks',
-        'uVibrance', 'uSaturation', 'uChromaNr', 'uLumaNr', 'uSharpness', 'uSharpMask',
-        'uCurveLut', 'uHasCurve',
+        'uContrast', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks', 'uPresence',
+        'uVibrance', 'uSaturation', 'uDensity',
+        'uHasCalibration', 'uCalRow0', 'uCalRow1', 'uCalRow2', 'uHasCalShadowTint', 'uCalShadowGain',
+        'uHasColorGrading', 'uCgShTint', 'uCgMidTint', 'uCgHiTint', 'uCgLuma', 'uCgEdges',
+        'uVignette', 'uVignetteHp', 'uGrain',
+        'uChromaNr', 'uLumaNr', 'uSharpness', 'uSharpMask',
+        'uCurveLut', 'uHasCurve', 'uHasLumaCurve', 'uLumaBlackLin',
         'uHasHsl', 'uHsl',
-        'uMaskCount', 'uMaskOverlayIdx', 'uMaskAdjA', 'uMaskAdjB', 'uMaskAdjC',
+        'uMaskCount', 'uMaskOverlayIdx', 'uMaskAdjA', 'uMaskAdjB', 'uMaskAdjC', 'uMaskAdjD',
         'uMaskShapeCount', 'uMaskShapeMeta', 'uMaskShapeA', 'uMaskShapeB',
       ];
       for (const n of names) {
@@ -1177,16 +1529,156 @@ export class EditWebglEngine {
     gl.uniform1f(this.uniforms.uShadows, r.tone.shadows / 100);
     gl.uniform1f(this.uniforms.uWhites, r.tone.whites / 100);
     gl.uniform1f(this.uniforms.uBlacks, r.tone.blacks / 100);
+    gl.uniform4f(
+      this.uniforms.uPresence,
+      (r.presence?.dehaze ?? 0) / 100,
+      (r.presence?.clarity ?? 0) / 100,
+      (r.presence?.texture ?? 0) / 100,
+      (r.presence?.orton ?? 0) / 100,
+    );
     gl.uniform1f(this.uniforms.uVibrance, r.color.vibrance / 100);
     gl.uniform1f(this.uniforms.uSaturation, r.color.saturation / 100);
+    gl.uniform1f(this.uniforms.uDensity, (r.color.density ?? 0) / 100);
+
+    const hasCal = !isCalibrationIdentity(r.calibration);
+    gl.uniform1i(this.uniforms.uHasCalibration, hasCal ? 1 : 0);
+    if (hasCal && r.calibration) {
+      const cal: CalibrationEdit = r.calibration;
+      const nVal = 1 / Math.sqrt(3);
+      const prims: Array<[[number, number, number], number, number]> = [
+        [[1, 0, 0], cal.red.hue, cal.red.sat],
+        [[0, 1, 0], cal.green.hue, cal.green.sat],
+        [[0, 0, 1], cal.blue.hue, cal.blue.sat],
+      ];
+      const cols: Array<[number, number, number]> = [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+      ];
+      for (let ci = 0; ci < 3; ci++) {
+        const [e, hue, sat] = prims[ci];
+        const theta = (hue / 100) * 0.43633231;
+        const st = Math.sin(theta);
+        const ct = Math.cos(theta);
+        const cross: [number, number, number] = [
+          nVal * e[2] - nVal * e[1],
+          nVal * e[0] - nVal * e[2],
+          nVal * e[1] - nVal * e[0],
+        ];
+        const dotNe = nVal * (e[0] + e[1] + e[2]);
+        const vr: [number, number, number] = [
+          e[0] * ct + cross[0] * st + nVal * dotNe * (1 - ct),
+          e[1] * ct + cross[1] * st + nVal * dotNe * (1 - ct),
+          e[2] * ct + cross[2] * st + nVal * dotNe * (1 - ct),
+        ];
+        const yi = 0.2126 * vr[0] + 0.7152 * vr[1] + 0.0722 * vr[2];
+        const ks = Math.max(0.25, Math.min(1.75, 1 + (sat / 100) * 0.65));
+        cols[ci] = [yi + (vr[0] - yi) * ks, yi + (vr[1] - yi) * ks, yi + (vr[2] - yi) * ks];
+      }
+      const rows: Array<[number, number, number]> = [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+      ];
+      for (let ri = 0; ri < 3; ri++) {
+        const wOut = Math.max(1e-4, cols[0][ri] + cols[1][ri] + cols[2][ri]);
+        rows[ri] = [cols[0][ri] / wOut, cols[1][ri] / wOut, cols[2][ri] / wOut];
+      }
+      gl.uniform3f(this.uniforms.uCalRow0, rows[0][0], rows[0][1], rows[0][2]);
+      gl.uniform3f(this.uniforms.uCalRow1, rows[1][0], rows[1][1], rows[1][2]);
+      gl.uniform3f(this.uniforms.uCalRow2, rows[2][0], rows[2][1], rows[2][2]);
+      const stNorm = cal.shadow_tint / 100;
+      const hasSt = Math.abs(stNorm) > 1e-4;
+      gl.uniform1i(this.uniforms.uHasCalShadowTint, hasSt ? 1 : 0);
+      if (hasSt) {
+        const gr = Math.pow(2, stNorm * 0.16);
+        const gg = Math.pow(2, -stNorm * 0.24);
+        const gb = Math.pow(2, stNorm * 0.16);
+        const norm = Math.max(1e-4, 0.2126 * gr + 0.7152 * gg + 0.0722 * gb);
+        gl.uniform3f(this.uniforms.uCalShadowGain, gr / norm, gg / norm, gb / norm);
+      }
+    }
+
+    const hasCg = !isColorGradingIdentity(r.color_grading);
+    gl.uniform1i(this.uniforms.uHasColorGrading, hasCg ? 1 : 0);
+    if (hasCg && r.color_grading) {
+      const wheelTint = (w: ColorWheel): [number, number, number] => {
+        const sat = w.sat / 100;
+        if (sat <= 1e-4) return [0, 0, 0];
+        const rad = (w.hue * Math.PI) / 180;
+        const a = Math.cos(rad);
+        const b = Math.sin(rad);
+        const dl = 0.39633778 * a + 0.21580376 * b;
+        const dm = -0.10556135 * a - 0.06385417 * b;
+        const ds = -0.08948418 * a - 1.29148555 * b;
+        const tr = 4.07674166 * dl - 3.30771159 * dm + 0.23096993 * ds;
+        const tg = -1.268438 * dl + 2.6097574 * dm - 0.3413194 * ds;
+        const tb = -0.00419609 * dl - 0.70341861 * dm + 1.7076147 * ds;
+        const y = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb;
+        const zr = tr - y;
+        const zg = tg - y;
+        const zb = tb - y;
+        const len = Math.max(1e-5, Math.hypot(zr, zg, zb));
+        const sc = (sat * 0.22) / len;
+        return [zr * sc, zg * sc, zb * sc];
+      };
+      const shT = wheelTint(r.color_grading.shadows);
+      const midT = wheelTint(r.color_grading.midtones);
+      const hiT = wheelTint(r.color_grading.highlights);
+      const bal = (r.color_grading.balance / 100) * 0.25;
+      const bw = 0.18 + (r.color_grading.blending / 100) * 0.32;
+      gl.uniform3f(this.uniforms.uCgShTint, shT[0], shT[1], shT[2]);
+      gl.uniform3f(this.uniforms.uCgMidTint, midT[0], midT[1], midT[2]);
+      gl.uniform3f(this.uniforms.uCgHiTint, hiT[0], hiT[1], hiT[2]);
+      gl.uniform3f(
+        this.uniforms.uCgLuma,
+        (r.color_grading.shadows.luma / 100) * 0.35,
+        (r.color_grading.midtones.luma / 100) * 0.35,
+        (r.color_grading.highlights.luma / 100) * 0.35,
+      );
+      gl.uniform4f(
+        this.uniforms.uCgEdges,
+        0.15 + bal - bw * 0.5,
+        0.5 + bal + bw * 0.5,
+        0.5 + bal - bw * 0.5,
+        0.85 + bal + bw * 0.5,
+      );
+    }
+
+    gl.uniform4f(
+      this.uniforms.uVignette,
+      (r.vignette?.amount ?? 0) / 100,
+      (r.vignette?.midpoint ?? 50) / 100,
+      (r.vignette?.roundness ?? 0) / 100,
+      (r.vignette?.feather ?? 50) / 100,
+    );
+    gl.uniform1f(this.uniforms.uVignetteHp, (r.vignette?.highlight_protect ?? 50) / 100);
+    gl.uniform3f(
+      this.uniforms.uGrain,
+      (r.grain?.amount ?? 0) / 100,
+      r.grain?.size ?? 25,
+      r.grain?.roughness ?? 50,
+    );
+
     gl.uniform1f(this.uniforms.uChromaNr, r.detail.chroma / 100);
     gl.uniform1f(this.uniforms.uLumaNr, r.detail.luma / 100);
     gl.uniform1f(this.uniforms.uSharpness, r.detail.sharpness / 100);
     gl.uniform1f(this.uniforms.uSharpMask, (r.detail.sharpness_mask / 100) * 0.08);
 
-    const hasCurve = !isCurveIdentity(r.curve);
-    gl.uniform1i(this.uniforms.uHasCurve, hasCurve ? 1 : 0);
+    const hasChannelCurve =
+      !isCurveChannelIdentity(r.curve.rgb) ||
+      !isCurveChannelIdentity(r.curve.red) ||
+      !isCurveChannelIdentity(r.curve.green) ||
+      !isCurveChannelIdentity(r.curve.blue);
+    const hasLumaCurve = !isCurveChannelIdentity(r.curve.luma);
+    const hasCurve = hasChannelCurve || hasLumaCurve;
+    gl.uniform1i(this.uniforms.uHasCurve, hasChannelCurve ? 1 : 0);
+    gl.uniform1i(this.uniforms.uHasLumaCurve, hasLumaCurve ? 1 : 0);
     if (hasCurve) {
+      const lumaLut = buildCurveLut(r.curve.luma);
+      const lbS = lumaLut[0];
+      const lbLin = lbS <= 0.04045 ? lbS / 12.92 : Math.pow((lbS + 0.055) / 1.055, 2.4);
+      gl.uniform1f(this.uniforms.uLumaBlackLin, lbLin);
       const curveKey = JSON.stringify(r.curve);
       if (!this.curveTexture) {
         this.curveTexture = gl.createTexture();
@@ -1203,30 +1695,39 @@ export class EditWebglEngine {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        // Core WebGL2 RGBA16F is guaranteed linearly filterable and avoids 8-bit dark-lift banding.
-        // Probe gl.getError() once per context to avoid per-frame pipeline stalls.
         if (this.curveFloatSupported !== false) {
-          const lutFloats = new Float32Array(256 * 4);
+          const lutFloats = new Float32Array(256 * 2 * 4);
           for (let i = 0; i < 256; i++) {
             lutFloats[i * 4] = rLut[i];
             lutFloats[i * 4 + 1] = gLut[i];
             lutFloats[i * 4 + 2] = bLut[i];
             lutFloats[i * 4 + 3] = rgbLut[i];
+            const row1 = (256 + i) * 4;
+            lutFloats[row1] = lumaLut[i];
+            lutFloats[row1 + 1] = lumaLut[i];
+            lutFloats[row1 + 2] = lumaLut[i];
+            lutFloats[row1 + 3] = 1;
           }
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.FLOAT, lutFloats);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 2, 0, gl.RGBA, gl.FLOAT, lutFloats);
           if (this.curveFloatSupported === null) {
             this.curveFloatSupported = gl.getError() === gl.NO_ERROR;
           }
         }
         if (this.curveFloatSupported === false) {
-          const lutBytes = new Uint8Array(256 * 4);
+          const lutBytes = new Uint8Array(256 * 2 * 4);
           for (let i = 0; i < 256; i++) {
             lutBytes[i * 4] = Math.round(rLut[i] * 255);
             lutBytes[i * 4 + 1] = Math.round(gLut[i] * 255);
             lutBytes[i * 4 + 2] = Math.round(bLut[i] * 255);
             lutBytes[i * 4 + 3] = Math.round(rgbLut[i] * 255);
+            const row1 = (256 + i) * 4;
+            const lv = Math.round(lumaLut[i] * 255);
+            lutBytes[row1] = lv;
+            lutBytes[row1 + 1] = lv;
+            lutBytes[row1 + 2] = lv;
+            lutBytes[row1 + 3] = 255;
           }
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutBytes);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, lutBytes);
         }
       }
       gl.uniform1i(this.uniforms.uCurveLut, 1);
@@ -1263,6 +1764,7 @@ export class EditWebglEngine {
       const adjA = new Float32Array(MAX_MASKS * 4);
       const adjB = new Float32Array(MAX_MASKS * 4);
       const adjC = new Float32Array(MAX_MASKS * 4);
+      const adjD = new Float32Array(MAX_MASKS * 4);
       const maxTotalShapes = MAX_MASKS * MAX_SHAPES_PER_MASK;
       const shapeMeta = new Int32Array(maxTotalShapes * 4);
       const shapeA = new Float32Array(maxTotalShapes * 4);
@@ -1289,9 +1791,15 @@ export class EditWebglEngine {
         adjC[mi * 4 + 2] = layer.opacity / 100;
         adjC[mi * 4 + 3] = layer.invert ? 1 : 0;
 
+        adjD[mi * 4] = (((a.hue ?? 0) * Math.PI) / 180) * activeEff;
+        adjD[mi * 4 + 1] = ((a.dehaze ?? 0) / 100) * activeEff;
+        adjD[mi * 4 + 2] = ((a.texture ?? 0) / 100) * activeEff;
+        adjD[mi * 4 + 3] = 0;
+
         for (let j = 0; j < Math.min(layer.shapes.length, MAX_SHAPES_PER_MASK); j++) {
           if (sCount >= maxTotalShapes) break;
           const sh = layer.shapes[j];
+          if (sh.kind === 'semantic') continue;
           const kindCode =
             sh.kind === 'linear' ? 0 : sh.kind === 'radial' ? 1 : sh.kind === 'luma_range' ? 2 : 3;
           const opCode = sh.op === 'subtract' ? 1 : sh.op === 'intersect' ? 2 : 0;
@@ -1316,7 +1824,7 @@ export class EditWebglEngine {
             shapeA[sCount * 4] = sh.min;
             shapeA[sCount * 4 + 1] = sh.max;
             shapeA[sCount * 4 + 2] = sh.feather;
-          } else {
+          } else if (sh.kind === 'color_range') {
             shapeA[sCount * 4] = sh.hue;
             shapeA[sCount * 4 + 1] = sh.hue_width;
             shapeA[sCount * 4 + 2] = sh.min_sat;
@@ -1329,6 +1837,7 @@ export class EditWebglEngine {
       gl.uniform4fv(this.uniforms.uMaskAdjA, adjA);
       gl.uniform4fv(this.uniforms.uMaskAdjB, adjB);
       gl.uniform4fv(this.uniforms.uMaskAdjC, adjC);
+      gl.uniform4fv(this.uniforms.uMaskAdjD, adjD);
       gl.uniform1i(this.uniforms.uMaskShapeCount, sCount);
       gl.uniform4iv(this.uniforms.uMaskShapeMeta, shapeMeta);
       gl.uniform4fv(this.uniforms.uMaskShapeA, shapeA);

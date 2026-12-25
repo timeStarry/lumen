@@ -19,11 +19,16 @@ export type EditSection =
   | 'optics'
   | 'wb'
   | 'tone'
+  | 'presence'
   | 'curve'
+  | 'calibration'
+  | 'color_grading'
   | 'color'
   | 'hsl'
   | 'masks'
   | 'detail'
+  | 'vignette'
+  | 'grain'
   | 'super_res';
 
 export type HslColorKey =
@@ -64,6 +69,28 @@ export const MAX_SHAPES_PER_MASK = 4;
 
 export type MaskShapeOp = 'add' | 'subtract' | 'intersect';
 
+export type SemanticMaskTarget =
+  | 'subject'
+  | 'background'
+  | 'sky'
+  | 'person'
+  | 'foliage'
+  | 'water'
+  | 'building';
+
+export const SEMANTIC_MASK_TARGETS: ReadonlyArray<{
+  value: SemanticMaskTarget;
+  label: string;
+}> = [
+  { value: 'subject', label: '主体（AI）' },
+  { value: 'background', label: '背景（AI）' },
+  { value: 'sky', label: '天空（AI）' },
+  { value: 'person', label: '人物（AI）' },
+  { value: 'foliage', label: '植被（AI）' },
+  { value: 'water', label: '水面（AI）' },
+  { value: 'building', label: '建筑（AI）' },
+];
+
 export type MaskShape =
   | {
       kind: 'linear';
@@ -101,6 +128,13 @@ export type MaskShape =
       hue_width: number;
       min_sat: number;
       feather: number;
+    }
+  | {
+      kind: 'semantic';
+      op: MaskShapeOp;
+      invert: boolean;
+      target: SemanticMaskTarget;
+      feather: number;
     };
 
 export interface MaskAdjustments {
@@ -113,7 +147,10 @@ export interface MaskAdjustments {
   temp: number;
   tint: number;
   saturation: number;
+  hue?: number;
   clarity: number;
+  dehaze?: number;
+  texture?: number;
 }
 
 export interface MaskLayer {
@@ -133,13 +170,14 @@ export interface SuperResEdit {
 }
 
 export type CurvePoint = [number, number];
-export type CurveChannel = 'rgb' | 'red' | 'green' | 'blue';
+export type CurveChannel = 'rgb' | 'red' | 'green' | 'blue' | 'luma';
 
 export interface CurveEdit {
   rgb: CurvePoint[];
   red: CurvePoint[];
   green: CurvePoint[];
   blue: CurvePoint[];
+  luma?: CurvePoint[];
 }
 
 export interface GeometryEdit {
@@ -174,9 +212,57 @@ export interface ToneEdit {
   blacks: number;
 }
 
+export interface PresenceEdit {
+  dehaze: number;
+  clarity: number;
+  texture: number;
+  orton: number;
+}
+
+export interface CalibrationPrimary {
+  hue: number;
+  sat: number;
+}
+
+export interface CalibrationEdit {
+  shadow_tint: number;
+  red: CalibrationPrimary;
+  green: CalibrationPrimary;
+  blue: CalibrationPrimary;
+}
+
+export interface ColorWheel {
+  hue: number;
+  sat: number;
+  luma: number;
+}
+
+export interface ColorGradingEdit {
+  shadows: ColorWheel;
+  midtones: ColorWheel;
+  highlights: ColorWheel;
+  balance: number;
+  blending: number;
+}
+
+export interface VignetteEdit {
+  amount: number;
+  midpoint: number;
+  roundness: number;
+  feather: number;
+  highlight_protect: number;
+}
+
+export interface GrainEdit {
+  amount: number;
+  size: number;
+  roughness: number;
+}
+
 export interface ColorEdit {
   vibrance: number;
   saturation: number;
+  density?: number;
 }
 
 export interface DetailEdit {
@@ -194,11 +280,16 @@ export interface EditRecipe {
   optics: OpticsEdit;
   wb: WhiteBalanceEdit;
   tone: ToneEdit;
+  presence: PresenceEdit;
   curve: CurveEdit;
+  calibration: CalibrationEdit;
+  color_grading: ColorGradingEdit;
   color: ColorEdit;
   hsl: HslEdit;
   masks: MaskLayer[];
   detail: DetailEdit;
+  vignette: VignetteEdit;
+  grain: GrainEdit;
   super_res: SuperResEdit;
 }
 
@@ -246,11 +337,16 @@ export const EDIT_SECTION_LABELS: Record<EditSection, string> = {
   optics: '镜头光学',
   wb: '白平衡',
   tone: '光影色调',
+  presence: '质感与氛围',
   curve: '色调曲线',
+  calibration: '相机校准',
+  color_grading: '色彩分级',
   color: '色彩',
   hsl: '混色器（HSL）',
   masks: '局部蒙版',
   detail: '降噪与锐化',
+  vignette: '光学暗角',
+  grain: '胶片颗粒',
   super_res: '超分辨率放大',
 };
 
@@ -397,7 +493,8 @@ export function isCurveIdentity(c?: CurveEdit | null): boolean {
     isCurveChannelIdentity(c.rgb) &&
     isCurveChannelIdentity(c.red) &&
     isCurveChannelIdentity(c.green) &&
-    isCurveChannelIdentity(c.blue)
+    isCurveChannelIdentity(c.blue) &&
+    isCurveChannelIdentity(c.luma)
   );
 }
 
@@ -429,7 +526,10 @@ export function defaultMaskAdjustments(): MaskAdjustments {
     temp: 0,
     tint: 0,
     saturation: 0,
+    hue: 0,
     clarity: 0,
+    dehaze: 0,
+    texture: 0,
   };
 }
 
@@ -443,6 +543,9 @@ export function defaultMaskShape(kind: MaskShape['kind'], op: MaskShapeOp = 'add
   if (kind === 'luma_range') {
     return { kind: 'luma_range', op, invert: false, min: 0.0, max: 0.45, feather: 0.15 };
   }
+  if (kind === 'semantic') {
+    return { kind: 'semantic', op, invert: false, target: 'subject', feather: 0.15 };
+  }
   return { kind: 'color_range', op, invert: false, hue: 0, hue_width: 30, min_sat: 0.12, feather: 0.35 };
 }
 
@@ -452,6 +555,7 @@ export function createMaskLayer(kind: MaskShape['kind'], existingCount: number):
     radial: '径向渐变',
     luma_range: '亮度范围',
     color_range: '颜色范围',
+    semantic: 'AI 语义蒙版',
   };
   return {
     id: `m${Date.now().toString(36)}_${existingCount + 1}`,
@@ -519,6 +623,26 @@ function normalizeMaskShape(raw: Partial<MaskShape> | null | undefined): MaskSha
       feather: round4(clampNum(raw.feather, 0, 1, 0.35)),
     };
   }
+  if (raw.kind === 'semantic') {
+    const validTargets = new Set<SemanticMaskTarget>([
+      'subject',
+      'background',
+      'sky',
+      'person',
+      'foliage',
+      'water',
+      'building',
+    ]);
+    const rawTarget = String(raw.target ?? '').trim().toLowerCase() as SemanticMaskTarget;
+    const target: SemanticMaskTarget = validTargets.has(rawTarget) ? rawTarget : 'subject';
+    return {
+      kind: 'semantic',
+      op,
+      invert,
+      target,
+      feather: round4(clampNum(raw.feather, 0, 1, 0.15)),
+    };
+  }
   return null;
 }
 
@@ -549,8 +673,34 @@ function normalizeMaskLayer(raw: Partial<MaskLayer> | null | undefined, idx: num
       temp: clampNum(adj?.temp, -100, 100, 0),
       tint: clampNum(adj?.tint, -100, 100, 0),
       saturation: clampNum(adj?.saturation, -100, 100, 0),
+      hue: clampNum(adj?.hue, -180, 180, 0),
       clarity: clampNum(adj?.clarity, -100, 100, 0),
+      dehaze: clampNum(adj?.dehaze, -100, 100, 0),
+      texture: clampNum(adj?.texture, -100, 100, 0),
     },
+  };
+}
+
+export function defaultCalibration(): CalibrationEdit {
+  return {
+    shadow_tint: 0,
+    red: { hue: 0, sat: 0 },
+    green: { hue: 0, sat: 0 },
+    blue: { hue: 0, sat: 0 },
+  };
+}
+
+export function defaultColorWheel(): ColorWheel {
+  return { hue: 0, sat: 0, luma: 0 };
+}
+
+export function defaultColorGrading(): ColorGradingEdit {
+  return {
+    shadows: defaultColorWheel(),
+    midtones: defaultColorWheel(),
+    highlights: defaultColorWheel(),
+    balance: 0,
+    blending: 50,
   };
 }
 
@@ -585,15 +735,25 @@ export function defaultRecipe(): EditRecipe {
       whites: 0,
       blacks: 0,
     },
+    presence: {
+      dehaze: 0,
+      clarity: 0,
+      texture: 0,
+      orton: 0,
+    },
     curve: {
       rgb: [],
       red: [],
       green: [],
       blue: [],
+      luma: [],
     },
+    calibration: defaultCalibration(),
+    color_grading: defaultColorGrading(),
     color: {
       vibrance: 0,
       saturation: 0,
+      density: 0,
     },
     hsl: defaultHsl(),
     masks: [],
@@ -604,6 +764,18 @@ export function defaultRecipe(): EditRecipe {
       detail: 50,
       sharpness: 0,
       sharpness_mask: 0,
+    },
+    vignette: {
+      amount: 0,
+      midpoint: 50,
+      roundness: 0,
+      feather: 50,
+      highlight_protect: 50,
+    },
+    grain: {
+      amount: 0,
+      size: 25,
+      roughness: 50,
     },
     super_res: {
       scale: 1,
@@ -661,15 +833,57 @@ export function normalizeRecipe(
       whites: clampNum(raw.tone?.whites, -100, 100, 0),
       blacks: clampNum(raw.tone?.blacks, -100, 100, 0),
     },
+    presence: {
+      dehaze: clampNum(raw.presence?.dehaze, -100, 100, 0),
+      clarity: clampNum(raw.presence?.clarity, -100, 100, 0),
+      texture: clampNum(raw.presence?.texture, -100, 100, 0),
+      orton: clampNum(raw.presence?.orton, 0, 100, 0),
+    },
     curve: {
       rgb: canonicalizeCurvePoints(raw.curve?.rgb),
       red: canonicalizeCurvePoints(raw.curve?.red),
       green: canonicalizeCurvePoints(raw.curve?.green),
       blue: canonicalizeCurvePoints(raw.curve?.blue),
+      luma: canonicalizeCurvePoints(raw.curve?.luma),
     },
+    calibration: {
+      shadow_tint: clampNum(raw.calibration?.shadow_tint, -100, 100, 0),
+      red: {
+        hue: clampNum(raw.calibration?.red?.hue, -100, 100, 0),
+        sat: clampNum(raw.calibration?.red?.sat, -100, 100, 0),
+      },
+      green: {
+        hue: clampNum(raw.calibration?.green?.hue, -100, 100, 0),
+        sat: clampNum(raw.calibration?.green?.sat, -100, 100, 0),
+      },
+      blue: {
+        hue: clampNum(raw.calibration?.blue?.hue, -100, 100, 0),
+        sat: clampNum(raw.calibration?.blue?.sat, -100, 100, 0),
+      },
+    },
+    color_grading: (() => {
+      const normWheel = (w?: Partial<ColorWheel> | null): ColorWheel => {
+        const sat = clampNum(w?.sat, 0, 100, 0);
+        const luma = clampNum(w?.luma, -100, 100, 0);
+        const hueRaw = clampNum(w?.hue, -360, 720, 0);
+        const hue = sat > 1e-4 ? ((hueRaw % 360) + 360) % 360 : 0;
+        return { hue, sat, luma };
+      };
+      const shadows = normWheel(raw.color_grading?.shadows);
+      const midtones = normWheel(raw.color_grading?.midtones);
+      const highlights = normWheel(raw.color_grading?.highlights);
+      return {
+        shadows,
+        midtones,
+        highlights,
+        balance: clampNum(raw.color_grading?.balance, -100, 100, 0),
+        blending: clampNum(raw.color_grading?.blending, 0, 100, 50),
+      };
+    })(),
     color: {
       vibrance: clampNum(raw.color?.vibrance, -100, 100, 0),
       saturation: clampNum(raw.color?.saturation, -100, 100, 0),
+      density: clampNum(raw.color?.density, -100, 100, 0),
     },
     hsl: (() => {
       const h = defaultHsl();
@@ -706,6 +920,18 @@ export function normalizeRecipe(
         sharpness_mask: clampNum(raw.detail?.sharpness_mask, 0, 100, 0),
       };
     })(),
+    vignette: {
+      amount: clampNum(raw.vignette?.amount, -100, 100, 0),
+      midpoint: clampNum(raw.vignette?.midpoint, 0, 100, 50),
+      roundness: clampNum(raw.vignette?.roundness, -100, 100, 0),
+      feather: clampNum(raw.vignette?.feather, 0, 100, 50),
+      highlight_protect: clampNum(raw.vignette?.highlight_protect, 0, 100, 50),
+    },
+    grain: {
+      amount: clampNum(raw.grain?.amount, 0, 100, 0),
+      size: clampNum(raw.grain?.size, 10, 100, 25),
+      roughness: clampNum(raw.grain?.roughness, 0, 100, 50),
+    },
     super_res: (() => {
       const s = Number(raw.super_res?.scale ?? 1);
       return {
@@ -752,8 +978,57 @@ export function isToneIdentity(t: ToneEdit): boolean {
   );
 }
 
+export function isPresenceIdentity(p?: PresenceEdit | null): boolean {
+  if (!p) return true;
+  return (
+    Math.abs(p.dehaze) < 1e-4 &&
+    Math.abs(p.clarity) < 1e-4 &&
+    Math.abs(p.texture) < 1e-4 &&
+    Math.abs(p.orton) < 1e-4
+  );
+}
+
+export function isCalibrationIdentity(c?: CalibrationEdit | null): boolean {
+  if (!c) return true;
+  return (
+    Math.abs(c.shadow_tint) < 1e-4 &&
+    Math.abs(c.red.hue) < 1e-4 &&
+    Math.abs(c.red.sat) < 1e-4 &&
+    Math.abs(c.green.hue) < 1e-4 &&
+    Math.abs(c.green.sat) < 1e-4 &&
+    Math.abs(c.blue.hue) < 1e-4 &&
+    Math.abs(c.blue.sat) < 1e-4
+  );
+}
+
+export function isColorWheelIdentity(w?: ColorWheel | null): boolean {
+  if (!w) return true;
+  return Math.abs(w.sat) < 1e-4 && Math.abs(w.luma) < 1e-4;
+}
+
+export function isColorGradingIdentity(cg?: ColorGradingEdit | null): boolean {
+  if (!cg) return true;
+  return (
+    isColorWheelIdentity(cg.shadows) &&
+    isColorWheelIdentity(cg.midtones) &&
+    isColorWheelIdentity(cg.highlights)
+  );
+}
+
+export function isVignetteIdentity(v?: VignetteEdit | null): boolean {
+  return !v || Math.abs(v.amount) < 1e-4;
+}
+
+export function isGrainIdentity(g?: GrainEdit | null): boolean {
+  return !g || g.amount < 1e-4;
+}
+
 export function isColorIdentity(c: ColorEdit): boolean {
-  return Math.abs(c.vibrance) < 1e-4 && Math.abs(c.saturation) < 1e-4;
+  return (
+    Math.abs(c.vibrance) < 1e-4 &&
+    Math.abs(c.saturation) < 1e-4 &&
+    Math.abs(c.density ?? 0) < 1e-4
+  );
 }
 
 export function isHslChannelIdentity(ch?: HslChannel | null): boolean {
@@ -778,7 +1053,10 @@ export function isMaskAdjustmentsIdentity(adj?: MaskAdjustments | null): boolean
     Math.abs(adj.temp) < 1e-4 &&
     Math.abs(adj.tint) < 1e-4 &&
     Math.abs(adj.saturation) < 1e-4 &&
-    Math.abs(adj.clarity) < 1e-4
+    Math.abs(adj.hue ?? 0) < 1e-4 &&
+    Math.abs(adj.clarity) < 1e-4 &&
+    Math.abs(adj.dehaze ?? 0) < 1e-4 &&
+    Math.abs(adj.texture ?? 0) < 1e-4
   );
 }
 
@@ -824,11 +1102,16 @@ export function isIdentityRecipe(recipe?: Partial<EditRecipe> | null): boolean {
     isOpticsIdentity(r.optics) &&
     isWbIdentity(r.wb) &&
     isToneIdentity(r.tone) &&
+    isPresenceIdentity(r.presence) &&
     isCurveIdentity(r.curve) &&
+    isCalibrationIdentity(r.calibration) &&
+    isColorGradingIdentity(r.color_grading) &&
     isColorIdentity(r.color) &&
     isHslIdentity(r.hsl) &&
     r.masks.length === 0 &&
     isDetailIdentity(r.detail) &&
+    isVignetteIdentity(r.vignette) &&
+    isGrainIdentity(r.grain) &&
     isSuperResIdentity(r.super_res)
   );
 }
@@ -844,11 +1127,16 @@ export function hasNonCropEdits(recipe?: Partial<EditRecipe> | null): boolean {
     !isOpticsIdentity(r.optics) ||
     !isWbIdentity(r.wb) ||
     !isToneIdentity(r.tone) ||
+    !isPresenceIdentity(r.presence) ||
     !isCurveIdentity(r.curve) ||
+    !isCalibrationIdentity(r.calibration) ||
+    !isColorGradingIdentity(r.color_grading) ||
     !isColorIdentity(r.color) ||
     !isHslIdentity(r.hsl) ||
     hasActiveMasks(r.masks) ||
     !isDetailIdentity(r.detail) ||
+    !isVignetteIdentity(r.vignette) ||
+    !isGrainIdentity(r.grain) ||
     !isSuperResIdentity(r.super_res)
   );
 }
@@ -864,17 +1152,36 @@ export function extractSections(
     else if (s === 'optics') out.optics = { ...src.optics };
     else if (s === 'wb') out.wb = { ...src.wb };
     else if (s === 'tone') out.tone = { ...src.tone };
+    else if (s === 'presence') out.presence = { ...src.presence };
     else if (s === 'curve') {
       out.curve = {
         rgb: src.curve.rgb.map((p) => [p[0], p[1]]),
         red: src.curve.red.map((p) => [p[0], p[1]]),
         green: src.curve.green.map((p) => [p[0], p[1]]),
         blue: src.curve.blue.map((p) => [p[0], p[1]]),
+        luma: (src.curve.luma ?? []).map((p) => [p[0], p[1]]),
+      };
+    } else if (s === 'calibration') {
+      out.calibration = {
+        shadow_tint: src.calibration.shadow_tint,
+        red: { ...src.calibration.red },
+        green: { ...src.calibration.green },
+        blue: { ...src.calibration.blue },
+      };
+    } else if (s === 'color_grading') {
+      out.color_grading = {
+        shadows: { ...src.color_grading.shadows },
+        midtones: { ...src.color_grading.midtones },
+        highlights: { ...src.color_grading.highlights },
+        balance: src.color_grading.balance,
+        blending: src.color_grading.blending,
       };
     } else if (s === 'color') out.color = { ...src.color };
     else if (s === 'hsl') out.hsl = normalizeRecipe({ hsl: src.hsl }).hsl;
     else if (s === 'masks') out.masks = normalizeRecipe({ masks: src.masks }).masks;
     else if (s === 'detail') out.detail = { ...src.detail };
+    else if (s === 'vignette') out.vignette = { ...src.vignette };
+    else if (s === 'grain') out.grain = { ...src.grain };
     else if (s === 'super_res') out.super_res = { ...src.super_res };
   }
   return out;
@@ -892,17 +1199,36 @@ export function applySections(
     else if (s === 'optics') next.optics = { ...src.optics };
     else if (s === 'wb') next.wb = { ...src.wb };
     else if (s === 'tone') next.tone = { ...src.tone };
+    else if (s === 'presence') next.presence = { ...src.presence };
     else if (s === 'curve') {
       next.curve = {
         rgb: src.curve.rgb.map((p) => [p[0], p[1]]),
         red: src.curve.red.map((p) => [p[0], p[1]]),
         green: src.curve.green.map((p) => [p[0], p[1]]),
         blue: src.curve.blue.map((p) => [p[0], p[1]]),
+        luma: (src.curve.luma ?? []).map((p) => [p[0], p[1]]),
+      };
+    } else if (s === 'calibration') {
+      next.calibration = {
+        shadow_tint: src.calibration.shadow_tint,
+        red: { ...src.calibration.red },
+        green: { ...src.calibration.green },
+        blue: { ...src.calibration.blue },
+      };
+    } else if (s === 'color_grading') {
+      next.color_grading = {
+        shadows: { ...src.color_grading.shadows },
+        midtones: { ...src.color_grading.midtones },
+        highlights: { ...src.color_grading.highlights },
+        balance: src.color_grading.balance,
+        blending: src.color_grading.blending,
       };
     } else if (s === 'color') next.color = { ...src.color };
     else if (s === 'hsl') next.hsl = normalizeRecipe({ hsl: src.hsl }).hsl;
     else if (s === 'masks') next.masks = normalizeRecipe({ masks: src.masks }).masks;
     else if (s === 'detail') next.detail = { ...src.detail };
+    else if (s === 'vignette') next.vignette = { ...src.vignette };
+    else if (s === 'grain') next.grain = { ...src.grain };
     else if (s === 'super_res') next.super_res = { ...src.super_res };
   }
   return normalizeRecipe(next);
@@ -965,11 +1291,16 @@ export function activeRecipeSections(raw: EditRecipe): EditSection[] {
     Math.abs(r.tone.blacks) > 0.5
   )
     out.push('tone');
+  if (!isPresenceIdentity(r.presence)) out.push('presence');
   if (!isCurveIdentity(r.curve)) out.push('curve');
-  if (Math.abs(r.color.vibrance) > 0.5 || Math.abs(r.color.saturation) > 0.5) out.push('color');
+  if (!isCalibrationIdentity(r.calibration)) out.push('calibration');
+  if (!isColorGradingIdentity(r.color_grading)) out.push('color_grading');
+  if (Math.abs(r.color.vibrance) > 0.5 || Math.abs(r.color.saturation) > 0.5 || Math.abs(r.color.density ?? 0) > 0.5) out.push('color');
   if (!isHslIdentity(r.hsl)) out.push('hsl');
   if (r.masks.length > 0) out.push('masks');
   if (r.detail.chroma > 0.5 || r.detail.luma > 0.5 || r.detail.sharpness > 0.5) out.push('detail');
+  if (!isVignetteIdentity(r.vignette)) out.push('vignette');
+  if (!isGrainIdentity(r.grain)) out.push('grain');
   if (r.optics.enabled && (r.optics.tca_enabled || Math.abs(r.optics.distortion) > 0.5 || Math.abs(r.optics.vignetting) > 0.5))
     out.push('optics');
   if (r.super_res.scale > 1) out.push('super_res');
@@ -1119,10 +1450,25 @@ export function blendRecipes(
       whites: Math.round(lerp(base.tone.whites, target.tone.whites)),
       blacks: Math.round(lerp(base.tone.blacks, target.tone.blacks)),
     },
+    presence: { ...base.presence },
     curve: t >= 0.05 ? target.curve : base.curve,
+    calibration: {
+      shadow_tint: base.calibration.shadow_tint,
+      red: { ...base.calibration.red },
+      green: { ...base.calibration.green },
+      blue: { ...base.calibration.blue },
+    },
+    color_grading: {
+      shadows: { ...base.color_grading.shadows },
+      midtones: { ...base.color_grading.midtones },
+      highlights: { ...base.color_grading.highlights },
+      balance: base.color_grading.balance,
+      blending: base.color_grading.blending,
+    },
     color: {
       vibrance: Math.round(lerp(base.color.vibrance, target.color.vibrance)),
       saturation: Math.round(lerp(base.color.saturation, target.color.saturation)),
+      density: base.color.density ?? 0,
     },
     hsl: base.hsl,
     masks: base.masks,
@@ -1134,6 +1480,8 @@ export function blendRecipes(
       sharpness: Math.round(lerp(base.detail.sharpness, target.detail.sharpness)),
       sharpness_mask: Math.round(lerp(base.detail.sharpness_mask, target.detail.sharpness_mask)),
     },
+    vignette: { ...base.vignette },
+    grain: { ...base.grain },
     super_res: { ...base.super_res },
   });
 }
@@ -1180,12 +1528,18 @@ export function diffChangedSections(prevRaw: EditRecipe, nextRaw: EditRecipe): E
   if (JSON.stringify(prev.geometry) !== JSON.stringify(next.geometry)) changed.push('geometry');
   if (JSON.stringify(prev.wb) !== JSON.stringify(next.wb)) changed.push('wb');
   if (JSON.stringify(prev.tone) !== JSON.stringify(next.tone)) changed.push('tone');
+  if (JSON.stringify(prev.presence) !== JSON.stringify(next.presence)) changed.push('presence');
   if (JSON.stringify(prev.curve) !== JSON.stringify(next.curve)) changed.push('curve');
+  if (JSON.stringify(prev.calibration) !== JSON.stringify(next.calibration)) changed.push('calibration');
+  if (JSON.stringify(prev.color_grading) !== JSON.stringify(next.color_grading)) changed.push('color_grading');
   if (JSON.stringify(prev.color) !== JSON.stringify(next.color)) changed.push('color');
   if (JSON.stringify(prev.hsl) !== JSON.stringify(next.hsl)) changed.push('hsl');
   if (JSON.stringify(prev.masks) !== JSON.stringify(next.masks)) changed.push('masks');
   if (JSON.stringify(prev.detail) !== JSON.stringify(next.detail)) changed.push('detail');
+  if (JSON.stringify(prev.vignette) !== JSON.stringify(next.vignette)) changed.push('vignette');
+  if (JSON.stringify(prev.grain) !== JSON.stringify(next.grain)) changed.push('grain');
   if (JSON.stringify(prev.optics) !== JSON.stringify(next.optics)) changed.push('optics');
+  if (JSON.stringify(prev.super_res) !== JSON.stringify(next.super_res)) changed.push('super_res');
   return changed;
 }
 
@@ -1210,7 +1564,16 @@ export function pruneAutoMetaForDiff(
   if (!prevMeta) return undefined;
   if (isIdentityRecipe(nextRecipe)) return undefined;
   const touched = diffChangedSections(prevRecipe, nextRecipe).filter(
-    (sec) => sec !== 'curve' && sec !== 'hsl' && sec !== 'masks',
+    (sec) =>
+      sec !== 'curve' &&
+      sec !== 'hsl' &&
+      sec !== 'masks' &&
+      sec !== 'presence' &&
+      sec !== 'calibration' &&
+      sec !== 'color_grading' &&
+      sec !== 'vignette' &&
+      sec !== 'grain' &&
+      sec !== 'super_res',
   );
   if (touched.length === 0) return prevMeta;
   const touchedSet = new Set<EditSection>(touched);
@@ -1307,6 +1670,26 @@ export function describeRecipeDiff(
     changed.push({ key: 'color.vibrance', label: '自然饱和度', detail: fmtSigned(next.color.vibrance) });
   if (Math.abs(prev.color.saturation - next.color.saturation) > 0.5)
     changed.push({ key: 'color.saturation', label: '饱和度', detail: fmtSigned(next.color.saturation) });
+  if (Math.abs((prev.color.density ?? 0) - (next.color.density ?? 0)) > 0.5)
+    changed.push({ key: 'color.density', label: '胶片密度', detail: fmtSigned(next.color.density ?? 0) });
+
+  if (Math.abs(prev.presence.dehaze - next.presence.dehaze) > 0.5)
+    changed.push({ key: 'presence.dehaze', label: '去雾', detail: fmtSigned(next.presence.dehaze) });
+  if (Math.abs(prev.presence.clarity - next.presence.clarity) > 0.5)
+    changed.push({ key: 'presence.clarity', label: '清晰度', detail: fmtSigned(next.presence.clarity) });
+  if (Math.abs(prev.presence.texture - next.presence.texture) > 0.5)
+    changed.push({ key: 'presence.texture', label: '纹理', detail: fmtSigned(next.presence.texture) });
+  if (Math.abs(prev.presence.orton - next.presence.orton) > 0.5)
+    changed.push({ key: 'presence.orton', label: '柔光', detail: `${Math.round(next.presence.orton)}` });
+
+  if (JSON.stringify(prev.color_grading) !== JSON.stringify(next.color_grading))
+    changed.push({ key: 'color_grading', label: '色彩分级' });
+  if (JSON.stringify(prev.calibration) !== JSON.stringify(next.calibration))
+    changed.push({ key: 'calibration', label: '相机校准' });
+  if (JSON.stringify(prev.vignette) !== JSON.stringify(next.vignette))
+    changed.push({ key: 'vignette', label: '光学暗角', detail: fmtSigned(next.vignette.amount) });
+  if (JSON.stringify(prev.grain) !== JSON.stringify(next.grain))
+    changed.push({ key: 'grain', label: '胶片颗粒', detail: `${Math.round(next.grain.amount)}` });
 
   if (JSON.stringify(prev.hsl) !== JSON.stringify(next.hsl)) {
     const activeColors = HSL_COLORS.filter(({ key }) => !isHslChannelIdentity(next.hsl[key]));

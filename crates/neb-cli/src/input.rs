@@ -60,6 +60,10 @@ fn parse_json(bytes: &[u8]) -> CliResult<Value> {
     })
 }
 
+pub(crate) fn json_value(raw: &str) -> CliResult<Value> {
+    json_arg(raw)
+}
+
 pub(crate) fn params(raw: &str) -> CliResult<Value> {
     let value = json_arg(raw)?;
     if !value.is_object() {

@@ -289,8 +289,8 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
     let snap = packs.snapshot_filtered(false, true).unwrap();
     assert_eq!(
         snap.packs.len(),
-        3,
-        "sr-2x, sr-4x, and nafnet-denoise must be implemented"
+        5,
+        "sr-2x, sr-4x, nafnet-denoise, mask-subject, and mask-scene must be implemented"
     );
 
     if !snap.runtime.runtime_available {
@@ -511,4 +511,303 @@ fn real_onnx_runtime_super_res_and_nafnet_denoise_e2e() {
     assert!(data_dir.join("cache/ai-denoise").exists());
     packs.remove("nafnet-denoise").unwrap();
     assert!(!data_dir.join("cache/ai-denoise").exists());
+}
+
+/// Real opset-17 `[1,3,H,W] -> [1,1,H,W]` saliency segmentation ONNX model (1x1 Conv + Sigmoid).
+/// Fires strongly on bright/high-red foreground pixels (matching `mask-subject` / Silueta contract).
+fn build_subject_mask_onnx() -> Vec<u8> {
+    // 1x1 Conv: out = 3.5 * R_norm - 1.5 * G_norm - 1.5 * B_norm
+    let w_init = pb_tensor_f32("W", &[1, 3, 1, 1], &[3.5, -1.5, -1.5]);
+    let b_init = pb_tensor_f32("B", &[1], &[0.0]);
+
+    let mut conv = Vec::new();
+    pb_str_field(&mut conv, 1, "input");
+    pb_str_field(&mut conv, 1, "W");
+    pb_str_field(&mut conv, 1, "B");
+    pb_str_field(&mut conv, 2, "logits");
+    pb_str_field(&mut conv, 3, "conv_subj");
+    pb_str_field(&mut conv, 4, "Conv");
+    pb_bytes_field(&mut conv, 5, &pb_attr_ints("kernel_shape", &[1, 1]));
+
+    let mut sig = Vec::new();
+    pb_str_field(&mut sig, 1, "logits");
+    pb_str_field(&mut sig, 2, "output");
+    pb_str_field(&mut sig, 3, "sig_subj");
+    pb_str_field(&mut sig, 4, "Sigmoid");
+
+    let in_vi = pb_value_info(
+        "input",
+        1,
+        &[
+            DimSpec::Fixed(1),
+            DimSpec::Fixed(3),
+            DimSpec::Sym("H"),
+            DimSpec::Sym("W"),
+        ],
+    );
+    let out_vi = pb_value_info(
+        "output",
+        1,
+        &[
+            DimSpec::Fixed(1),
+            DimSpec::Fixed(1),
+            DimSpec::Sym("H"),
+            DimSpec::Sym("W"),
+        ],
+    );
+
+    let mut graph = Vec::new();
+    pb_bytes_field(&mut graph, 1, &conv);
+    pb_bytes_field(&mut graph, 1, &sig);
+    pb_str_field(&mut graph, 2, "lumen_test_mask_subject");
+    pb_bytes_field(&mut graph, 5, &w_init);
+    pb_bytes_field(&mut graph, 5, &b_init);
+    pb_bytes_field(&mut graph, 11, &in_vi);
+    pb_bytes_field(&mut graph, 12, &out_vi);
+    wrap_model(&graph)
+}
+
+/// Real opset-17 `[1,3,H,W] -> [1,20,H,W]` multi-class semantic segmentation ONNX model.
+/// ADE20K class 2 (`sky`) fires on blue pixels; class 12 (`person`) fires on warm peach skin pixels;
+/// class 0 fires on dark neutral background.
+fn build_scene_mask_onnx() -> Vec<u8> {
+    const C: usize = 20;
+    let mut weights = vec![0.0_f32; C * 3];
+    let mut bias = vec![-2.0_f32; C];
+    // Class 0 (neutral/other): moderate baseline
+    bias[0] = 0.5;
+    // Class 2 (ADE20K sky): strong positive weight on Blue channel
+    weights[2 * 3] = -2.0;
+    weights[2 * 3 + 1] = 0.0;
+    weights[2 * 3 + 2] = 5.0;
+    bias[2] = 0.0;
+    // Class 12 (ADE20K person): strong positive weight on Red - Blue (warm skin)
+    weights[12 * 3] = 5.0;
+    weights[12 * 3 + 1] = 1.0;
+    weights[12 * 3 + 2] = -3.0;
+    bias[12] = -1.5;
+
+    let w_init = pb_tensor_f32("W", &[C as i64, 3, 1, 1], &weights);
+    let b_init = pb_tensor_f32("B", &[C as i64], &bias);
+
+    let mut conv = Vec::new();
+    pb_str_field(&mut conv, 1, "input");
+    pb_str_field(&mut conv, 1, "W");
+    pb_str_field(&mut conv, 1, "B");
+    pb_str_field(&mut conv, 2, "output");
+    pb_str_field(&mut conv, 3, "conv_scene");
+    pb_str_field(&mut conv, 4, "Conv");
+    pb_bytes_field(&mut conv, 5, &pb_attr_ints("kernel_shape", &[1, 1]));
+
+    let in_vi = pb_value_info(
+        "input",
+        1,
+        &[
+            DimSpec::Fixed(1),
+            DimSpec::Fixed(3),
+            DimSpec::Sym("H"),
+            DimSpec::Sym("W"),
+        ],
+    );
+    let out_vi = pb_value_info(
+        "output",
+        1,
+        &[
+            DimSpec::Fixed(1),
+            DimSpec::Fixed(C as i64),
+            DimSpec::Sym("H"),
+            DimSpec::Sym("W"),
+        ],
+    );
+
+    let mut graph = Vec::new();
+    pb_bytes_field(&mut graph, 1, &conv);
+    pb_str_field(&mut graph, 2, "lumen_test_mask_scene");
+    pb_bytes_field(&mut graph, 5, &w_init);
+    pb_bytes_field(&mut graph, 5, &b_init);
+    pb_bytes_field(&mut graph, 11, &in_vi);
+    pb_bytes_field(&mut graph, 12, &out_vi);
+    wrap_model(&graph)
+}
+
+#[test]
+fn onnx_real_e2e_semantic_masks_and_person_critic() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let models_dir = dir.path().join("models");
+    fs::create_dir_all(&models_dir).unwrap();
+
+    let packs = AiPackManager::open(&data_dir);
+    let snap = packs.snapshot(false).unwrap();
+    if !snap.runtime.runtime_available {
+        eprintln!("[ONNX E2E] skipping semantic mask test: no local ONNX Runtime available");
+        return;
+    }
+
+    let subj_model = models_dir.join("subject_silueta.onnx");
+    let scene_model = models_dir.join("scene_ade20k.onnx");
+    fs::write(&subj_model, build_subject_mask_onnx()).unwrap();
+    fs::write(&scene_model, build_scene_mask_onnx()).unwrap();
+
+    // Negative guard: installing 1-channel subject model into `mask-scene` (requires >= 15 classes) must fail
+    let wrong_slot = packs.install_from_file("mask-scene", &subj_model, None);
+    assert!(
+        wrong_slot.is_err(),
+        "1-channel subject model must be rejected by mask-scene slot"
+    );
+
+    // Install both real semantic ONNX packs
+    let v_subj = packs
+        .install_from_file("mask-subject", &subj_model, None)
+        .expect("mask-subject install must pass ONNX validation");
+    assert_eq!(v_subj.active_engine, "onnx:mask-subject");
+
+    let v_scene = packs
+        .install_from_file("mask-scene", &scene_model, None)
+        .expect("mask-scene install must pass ONNX validation");
+    assert_eq!(v_scene.active_engine, "onnx:mask-scene");
+
+    // Synthetic 160x120 photo: top half blue sky, bottom-left dark neutral ground, bottom-right warm portrait skin
+    let mut img = RgbImage::new(160, 120);
+    for y in 0..120 {
+        for x in 0..160 {
+            let px = if y < 56 {
+                Rgb([70, 130, 235]) // sky
+            } else if (92..136).contains(&x) && (68..108).contains(&y) {
+                Rgb([212, 162, 132]) // warm portrait skin
+            } else {
+                Rgb([46, 52, 48]) // dark neutral foreground
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+
+    let sctx = neb_core::AiSemanticMaskContext {
+        ai_packs: &packs,
+        source_fingerprint: "synthetic-semantic-160x120".to_owned(),
+        decode_source: "raster",
+        allow_compute: true,
+    };
+
+    // 1. Run real ONNX semantic mask detection across all 7 targets
+    let report = neb_core::detect_semantic_masks_summary(&img, &sctx);
+    assert!(report.runtime_available);
+    assert!(report.subject_pack_ready);
+    assert!(report.scene_pack_ready);
+    assert!(report.missing_packs.is_empty());
+    let sky_t = report.targets.iter().find(|t| t.target == "sky").unwrap();
+    let person_t = report
+        .targets
+        .iter()
+        .find(|t| t.target == "person")
+        .unwrap();
+    assert!(
+        sky_t.available && sky_t.coverage_pct > 30.0,
+        "sky={sky_t:?}"
+    );
+    assert!(
+        person_t.available && person_t.coverage_pct > 5.0,
+        "person={person_t:?}"
+    );
+
+    // 2. Verify cache hit with allow_compute = false
+    let cached_ctx = neb_core::AiSemanticMaskContext {
+        allow_compute: false,
+        ..sctx.clone()
+    };
+    let resolved = neb_core::resolve_semantic_masks_for_targets(
+        &img,
+        &[
+            neb_core::SemanticMaskTarget::Sky,
+            neb_core::SemanticMaskTarget::Person,
+        ],
+        &cached_ctx,
+    );
+    assert_eq!(resolved.provider.as_deref(), Some("cache"));
+    assert!(resolved.maps.contains_key("sky"));
+    assert!(resolved.maps.contains_key("person"));
+
+    // 3. Apply a recipe with MaskShape::Semantic targeting ONLY sky (exposure = -1.5)
+    let mut recipe = EditRecipe::default();
+    recipe.masks.push(neb_core::MaskLayer {
+        id: "m_sky".into(),
+        name: "压暗天空".into(),
+        enabled: true,
+        invert: false,
+        opacity: 100.0,
+        shapes: vec![neb_core::MaskShape::Semantic {
+            op: "add".into(),
+            invert: false,
+            target: "sky".into(),
+            feather: 0.15,
+        }],
+        adjustments: neb_core::MaskAdjustments {
+            exposure: -1.5,
+            ..Default::default()
+        },
+    });
+    recipe.validate().unwrap();
+    assert_eq!(
+        recipe.referenced_semantic_targets(),
+        vec![neb_core::SemanticMaskTarget::Sky]
+    );
+
+    let graded = neb_core::pipeline::apply_edit_recipe_with_semantic_masks(
+        &img,
+        &recipe,
+        neb_core::KnownGamut::Srgb,
+        neb_core::KnownGamut::Srgb,
+        None,
+        None,
+        Some(&resolved.maps),
+    );
+    // Sky pixel (80, 20) must be significantly darkened, while skin pixel (114, 88) stays untouched
+    assert!(
+        graded.get_pixel(80, 20).0[2] + 40 < img.get_pixel(80, 20).0[2],
+        "sky pixel must darken: before={:?} after={:?}",
+        img.get_pixel(80, 20),
+        graded.get_pixel(80, 20)
+    );
+    assert!(
+        (graded.get_pixel(114, 88).0[0] as i32 - img.get_pixel(114, 88).0[0] as i32).abs() <= 2,
+        "non-sky skin pixel must remain untouched"
+    );
+
+    // 4. Verify Critic uses ONNX person mask for exact skin_locus check
+    let mut green_skin_recipe = EditRecipe::default();
+    green_skin_recipe.wb.mode = "custom".into();
+    green_skin_recipe.wb.tint = -120.0;
+    let green_graded = neb_core::pipeline::apply_edit_recipe_with_semantic_masks(
+        &img,
+        &green_skin_recipe,
+        neb_core::KnownGamut::Srgb,
+        neb_core::KnownGamut::Srgb,
+        None,
+        None,
+        None,
+    );
+    let person_map = resolved.maps.get("person").unwrap();
+    let critic = neb_core::evaluate_critic_with_person_mask(
+        &img,
+        &green_graded,
+        &green_skin_recipe,
+        &std::collections::BTreeMap::new(),
+        Some(person_map),
+    );
+    let skin_check = critic.checks.iter().find(|c| c.id == "skin_locus").unwrap();
+    assert!(
+        skin_check.message.contains("ONNX person mask"),
+        "expected ONNX person mask label, got: {}",
+        skin_check.message
+    );
+    assert_ne!(
+        skin_check.status, "PASS",
+        "severe green tint on portrait skin must trigger WARN/FAIL: {skin_check:?}"
+    );
+
+    // 5. Removing semantic packs cleans managed ai-masks cache cleanly
+    assert!(data_dir.join("cache/ai-masks").exists());
+    packs.remove("mask-subject").unwrap();
+    packs.remove("mask-scene").unwrap();
+    assert!(!data_dir.join("cache/ai-masks").exists());
 }

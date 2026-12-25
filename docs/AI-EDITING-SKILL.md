@@ -36,9 +36,32 @@ Use a new output path for every file. If a target exists, `E_EXISTS` preserves i
 ## 3. Recommended Multimodal Agent Loop
 
 ### Inspect one photo
-`ai-context` returns metadata, the current recipe, diagnostics and paths to the generated proxies. Check `warnings` when optional focus or optical analysis is unavailable. A missing focus point does not establish where the camera focused.
+`ai-context` returns metadata, the current recipe + `edit_hash`, `optical` diagnostics (including `aesthetic_signature`: dominant color poles, `suppress_candidate_hues`, and 3×3 `spatial_light_flow`), `critic` (when already edited), and paths to the generated proxies. Check `warnings` when optional focus or optical analysis is unavailable. A missing focus point does not establish where the camera focused.
 ```bash
 lumen-cli ai-context --id ASSET_ID --profile ai-edit --out-dir ./tmp-ai
+```
+
+### Inspect 1 to 4 regions at native 1:1 resolution
+Use `inspect` to check face skin tones, sky highlights, shadow noise, or subject/background EV separation at native 1:1 pixels before committing:
+```bash
+# Shorthand --boxes ("name:x,y,w,h" or point "name:x,y", separated by ';')
+lumen-cli inspect --id ASSET_ID \
+  --boxes "subject:0.35,0.20,0.28,0.30;sky:0.05,0.02,0.90,0.22" \
+  --patch '{"tone":{"highlights":-45,"shadows":20},"presence":{"dehaze":15}}' \
+  --out ./tmp-ai/inspect_1to1.jpg
+```
+Returns per-region `before`/`after` OKLab (`oklab_l/a/b`, `chroma`, `hue_deg`), `luma_p05/p50/p95`, `noise_std`, and pairwise `before_ev_gap` / `after_ev_gap`, with `1B/1A`..`4B/4A` badges on the sheet.
+
+### Sample a point (`sample`) for exact mask picking
+Use `sample` to measure a specific pixel neighborhood (e.g., golden tree bark, sky, skin, neon) and get ready-to-paste `suggested_color_range` and `suggested_luma_range` mask shapes aligned with Lumen's mask space:
+```bash
+lumen-cli sample --id ASSET_ID --point 0.48,0.42 --radius 0.02
+```
+
+### Compare 1 to 3 candidate directions in one shot (`variants`)
+Render Original (`0`) + up to 3 candidate patches/recipes (`1`, `2`, `3`) in a single 2×2 badged grid JPEG with per-variant `critic` scores and `luma_hist_16`:
+```bash
+lumen-cli variants --id ASSET_ID --patches @warm.json,@cool.json,@film.json --out ./tmp-ai/grid.jpg --overwrite
 ```
 
 ### Evaluate automatic adjustments
@@ -57,41 +80,90 @@ Inspect up to 16 photos in a single numbered JPEG. Use the JSON manifest to matc
 lumen-cli contact-sheet --ids ID1,ID2,ID3,ID4 --tile 384 --out ./tmp-ai/sheet.jpg
 ```
 
-### Preview the complete candidate recipe
-`--recipe` accepts an entire `EditRecipe` object, `@file` or stdin (`-`). Omitted sections use defaults. To preserve existing edits, start with the current recipe and merge the intended adjustments before previewing. `--compare-before` shows the current edit beside the candidate without changing the stored recipe.
+### Preview incremental edits (`--patch`, `--delta`, `--compare-original`, `--show-mask`) & read Critic feedback
+Prefer `--patch` (JSON merge patch on top of the saved recipe) or `--delta` (additive numeric nudges, automatically clamped with `clamped_fields` reported) instead of resending a full `--recipe`.
+- Use `--compare-before` (with `--recipe`/`--patch`/`--delta`) to compare **saved edit vs proposed**.
+- Use `--compare-original` (with or without a candidate) to compare **unedited original vs saved/proposed** (works even after `edit.set`!).
+- Use `--show-mask <mask_id|name|all>` to render a translucent ruby coverage overlay and verify mask boundaries visually before committing.
+- Use `--clip-overlay` to paint highlight-clipped pixels red and shadow-crushed pixels blue (matching desktop `J` zebra); `analysis.luma_hist_16` also gives a compact 16-bin luminance percentage histogram.
+- Pass `--overwrite` on `preview` / `inspect` / `variants` to reuse temporary working file paths (strictly refuses to overwrite any catalog library directory or original photo).
+
+Every non-identity `preview` automatically returns **`critic`** (geometry-aligned original vs graded):
+- **Physical Safety Gate** (`verdict`: `PASS | WARN | FAIL`, `score`: `0..100`, 5 relative-delta checks: `highlight_clip`, `shadow_crush`, `skin_locus`, `gamut_oversat`, `shadow_noise`) — fix any `FAIL` and review `WARN` suggestions before saving.
+- **`tone_percentiles`** (`before/after P05/P50/P95`) — verify black anchor, midtone lift, and highlight airiness quantitatively.
+- **Decoupled `aesthetic` Diagnostics** (`craft_score`, `flags`: `muddy_highlights`, `flat_lighting`, `muddy_neutral_soup`, `cluttered_palette`, `neon_plastic_glare`, `overlifted_mist_shadows`, plus actionable `suggestions`) — catches flat or muddy outputs even when physical checks pass.
+
 ```bash
+# Incremental patch + side-by-side comparison + Critic check
 lumen-cli preview --id ASSET_ID --profile ai-edit \
-  --recipe '{
-    "tone":{"exposure":0.4,"highlights":-30,"shadows":20},
-    "wb":{"mode":"custom","temp":5200,"tint":2},
-    "hsl":{"red":{"s":18,"l":16},"yellow":{"h":-14,"s":20}},
-    "masks":[{
-      "name":"前景暗树",
-      "shapes":[
-        {"kind":"linear","x0":0.5,"y0":0.95,"x1":0.5,"y1":0.42},
-        {"kind":"luma_range","op":"intersect","min":0.0,"max":0.45,"feather":0.15}
-      ],
-      "adjustments":{"exposure":-0.65,"contrast":16,"clarity":22}
-    }]
+  --patch '{
+    "tone":{"exposure":0.35,"highlights":-35,"shadows":22,"blacks":-8},
+    "presence":{"dehaze":12,"clarity":10,"texture":8,"orton":0},
+    "curve":{"luma":[[0,0.01],[0.25,0.22],[0.75,0.79],[1,1]]},
+    "color_grading":{"shadows":{"hue":220,"sat":10,"luma":0},"highlights":{"hue":42,"sat":8,"luma":0},"balance":0,"blending":50},
+    "color":{"vibrance":14,"density":12},
+    "hsl":{"red":{"s":12,"l":8},"yellow":{"h":-12,"s":14}},
+    "vignette":{"amount":-18,"midpoint":50,"feather":65,"highlight_protect":70},
+    "grain":{"amount":12,"size":24,"roughness":45}
   }' \
   --compare-before --out ./tmp-ai/verify.jpg
+
+# Small additive nudge on top of saved edits
+lumen-cli preview --id ASSET_ID --profile ai-edit \
+  --delta '{"tone":{"exposure":-0.15,"highlights":-10},"presence":{"clarity":6}}' \
+  --compare-before --out ./tmp-ai/nudge.jpg
+
+# Visualize mask boundaries directly with ruby coverage overlay
+lumen-cli preview --id ASSET_ID --profile ai-edit --show-mask all --out ./tmp-ai/masks.jpg
+
+# Compare unedited original vs saved edit (after edit.set)
+lumen-cli preview --id ASSET_ID --profile ai-edit --compare-original --out ./tmp-ai/final_compare.jpg
 ```
 
-#### Selective Color (`hsl`) & Parametric Local Masks (`masks`) Reference
-- **`hsl`** (`red | orange | yellow | green | aqua | blue | purple | magenta`): each channel accepts `{ "h": -100..100, "s": -100..100, "l": -100..100 }`. Neutral grays/snow (`chroma ≈ 0`) are automatically protected. Syncs bidirectionally with Lightroom `.xmp` (`crs:HueAdjustment*` / `SaturationAdjustment*` / `LuminanceAdjustment*`).
-- **`masks`** (up to `8` ordered layers, `1..=4` shapes per layer):
-  - Spatial coordinates are normalized `[0..1]` in the oriented full frame (anchored to the photo even if cropped).
-  - Shape kinds (`op`: `"add"` default, `"subtract"`, `"intersect"`; optional `"invert": true`):
-    - `{"kind":"linear","x0":0.5,"y0":0.95,"x1":0.5,"y1":0.45}` — `1.0` at `(x0,y0)` fading smoothly to `0.0` at `(x1,y1)`.
-    - `{"kind":"radial","cx":0.5,"cy":0.5,"rx":0.28,"ry":0.28,"rotation":0,"feather":50}` — elliptical radial gradient.
-    - `{"kind":"luma_range","min":0.0,"max":0.45,"feather":0.15}` — perceptual luminance band (`0..1`).
-    - `{"kind":"color_range","hue":5,"hue_width":30,"min_sat":0.15,"feather":0.35}` — perceptual hue (`0..360°`) + saturation range.
-  - Per-mask `adjustments`: `exposure` (`-4..4`), `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `temp` (relative `-100..100`), `tint` (relative `-100..100`), `saturation`, `clarity` (`-100..100`), plus layer-level `opacity` (`0..100`), `invert`, `enabled`.
+#### Complete `EditRecipe` v1 Schema Quick Reference
+| Section | Fields & Legal Ranges (Defaults) |
+| :--- | :--- |
+| `geometry` | `crop` (`{x,y,width,height}` in `0..1`), `angle` (`-45..45°`, `0`), `rotate_90` (`0\|90\|180\|270`), `flip_h`/`flip_v` (`false`), `aspect_preset` (`free\|original\|3:2\|4:3\|16:9\|4:5\|1:1`) |
+| `optics` | `enabled` (`false`), `profile_mode` (`auto\|manual\|off`), `distortion` (`-100..100`), `vignetting` (`-100..100`), `tca_enabled` (`false`) |
+| `wb` | `mode` (`as_shot\|auto\|custom\|daylight\|cloudy\|shade\|tungsten\|fluorescent\|flash`), `temp` (`2000..50000 K`, neutral ref `5500`), `tint` (`-150..150`, `0`) |
+| `tone` | `exposure` (`-5..5 EV`), `contrast`/`highlights`/`shadows`/`whites`/`blacks` (`-100..100`, `0`) |
+| `presence` | `dehaze` (`-100..100`), `clarity` (`-100..100`), `texture` (`-100..100`), `orton` (`0..100`) |
+| `curve` | `rgb`, `red`, `green`, `blue`, `luma` (each `2..16` `[x,y]` points in `0..1`; `luma` adjusts contrast without shifting saturation) |
+| `calibration` | `shadow_tint` (`-100..100`), `red`/`green`/`blue`: `{hue: -100..100, sat: -100..100}` (white-point-preserving 3×3 Rodrigues primary rotation) |
+| `color_grading` | `shadows`, `midtones`, `highlights` (each `{hue: 0..360, sat: 0..100, luma: -100..100}`), `balance` (`-100..100`, `0`), `blending` (`0..100`, `50`) |
+| `color` | `vibrance` (`-100..100`), `saturation` (`-100..100`), `density` (`-100..100`, positive deepens rich hues while protecting skin/neutrals) |
+| `hsl` | `red\|orange\|yellow\|green\|aqua\|blue\|purple\|magenta`: `{h, s, l}` each `-100..100` (neutral grays/snow protected) |
+| `masks` | Up to `8` layers (`id`, `name`, `enabled`, `invert`, `opacity: 0..100`, `1..4` shapes, `adjustments`) |
+| `detail` | `denoise_mode` (`fast\|ai`), `chroma` (`0..100`), `luma` (`0..100`), `detail` (`0..100`, `50`), `sharpness` (`0..100`), `sharpness_mask` (`0..100`) |
+| `vignette` | `amount` (`-100..100`), `midpoint` (`0..100`, `50`), `roundness` (`-100..100`, `0`), `feather` (`0..100`, `50`), `highlight_protect` (`0..100`, `50`) |
+| `grain` | `amount` (`0..100`), `size` (`10..100`, `25`), `roughness` (`0..100`, `50`) |
+| `super_res` | `scale` (`1\|2\|4`) |
 
-### Save and undo adjustments
+#### Parametric Local Masks (`masks`) Reference
+- Spatial coordinates are normalized `[0..1]` in the oriented full frame (anchored to the photo even if cropped).
+- Shape kinds (`op`: `"add"` default, `"subtract"`, `"intersect"`; optional `"invert": true`):
+  - `{"kind":"linear","x0":0.5,"y0":0.95,"x1":0.5,"y1":0.45}` — `1.0` at `(x0,y0)` fading smoothly to `0.0` at `(x1,y1)`.
+  - `{"kind":"radial","cx":0.5,"cy":0.5,"rx":0.28,"ry":0.28,"rotation":0,"feather":50}` — elliptical radial gradient.
+  - `{"kind":"luma_range","min":0.0,"max":0.45,"feather":0.15}` — perceptual luminance band (`0..1`).
+  - `{"kind":"color_range","hue":5,"hue_width":30,"min_sat":0.15,"feather":0.35}` — perceptual hue (`0..360°`) + saturation range.
+  - `{"kind":"semantic","target":"subject","feather":0.15}` — local ONNX semantic mask (`subject`/`background` via `mask-subject`, `sky`/`person`/`foliage`/`water`/`building` via `mask-scene`). Inspect pack readiness & coverage first via `lumen-cli run edit.semantic_masks --json '{"id":"<asset_id>"}'`; if a pack is absent, `preview` reports `missing_semantic_packs` cleanly instead of fabricating masks.
+- Per-mask `adjustments`: `exposure` (`-4..4`), `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `temp` (`-100..100`), `tint` (`-100..100`), `saturation` (`-100..100`), `hue` (`-180..180`), `clarity`, `dehaze`, `texture` (`-100..100`).
+
+### Save, guard concurrent edits (`expected_edit_hash` & `locked_fields`), and undo
+- Use `lumen-cli run edit.get --json '{"id":"<asset_id>"}'` to read the saved recipe + `edit_hash` without rendering any image.
+- `edit.set` returns the updated asset along with **`edit_hash`**, plus **`clamped_fields`** (when `delta` clamped) and **`blocked_locked_fields`** (when `locked_fields` blocked a mutation).
+- Pass `expected_edit_hash: null` (or `"none"`) to assert the photo currently has no edits, or pass the exact `edit_hash` string from `edit.get` / previous `edit.set` / `preview`.
 ```bash
-# Single photo (JSON merge patch — preserves untouched sections)
-lumen-cli run edit.set --json '{"id":"<asset_id>","patch":{"tone":{"exposure":0.6,"highlights":-35,"shadows":25}}}'
+# Single photo merge patch with optimistic lock and field protection
+lumen-cli run edit.set --json '{
+  "id":"<asset_id>",
+  "patch":{"tone":{"exposure":0.35,"highlights":-35,"shadows":22}},
+  "expected_edit_hash":null,
+  "locked_fields":["geometry"]
+}'
+
+# Incremental numeric delta (auto-clamps and reports clamped_fields + new edit_hash)
+lumen-cli run edit.set --json '{"id":"<asset_id>","delta":{"tone":{"exposure":-0.1}}}'
 
 # Shared patch across many photos (1 atomic batch_id)
 lumen-cli run edit.batch_apply --json '{"ids":["<id1>","<id2>"],"patch":{"color":{"vibrance":18}},"label":"AI 暖调润色","source":"ai"}'

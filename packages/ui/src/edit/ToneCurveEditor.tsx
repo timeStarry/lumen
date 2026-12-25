@@ -13,6 +13,7 @@ import './ToneCurveEditor.css';
 
 const CHANNELS: Array<{ key: CurveChannel; label: string }> = [
   { key: 'rgb', label: 'RGB 主曲线' },
+  { key: 'luma', label: '明度曲线（保色）' },
   { key: 'red', label: '红通道曲线' },
   { key: 'green', label: '绿通道曲线' },
   { key: 'blue', label: '蓝通道曲线' },
@@ -58,7 +59,7 @@ export default function ToneCurveEditor(props: {
   let svgRef!: SVGSVGElement;
 
   const activePoints = createMemo<CurvePoint[]>(() => {
-    const raw = props.curve[channel()];
+    const raw = props.curve[channel()] ?? [];
     return raw.length >= 2 ? raw : [[0, 0], [1, 1]];
   });
 
@@ -206,7 +207,7 @@ export default function ToneCurveEditor(props: {
 
   function matchesPreset(presetPts: CurvePoint[]): boolean {
     const target = canonicalizeCurvePoints(presetPts);
-    const current = props.curve[channel()];
+    const current = props.curve[channel()] ?? [];
     if (target.length === 0 && current.length === 0) return true;
     if (target.length !== current.length) return false;
     return target.every(

@@ -2084,8 +2084,10 @@ impl Core {
             if edit.has_non_crop_edits() {
                 let uses_ai = edit.detail.denoise_mode == "ai"
                     && (edit.detail.chroma > 0.0 || edit.detail.luma > 0.0);
+                let sem_targets = edit.referenced_semantic_targets();
                 ensure!(
-                    allow_pack_lookup || (!uses_ai && edit.super_res.scale <= 1),
+                    allow_pack_lookup
+                        || (!uses_ai && edit.super_res.scale <= 1 && sem_targets.is_empty()),
                     "E_CACHE_MISS: The edit requires a live model fingerprint"
                 );
                 let ai_tag = if uses_ai {
@@ -2099,7 +2101,11 @@ impl Core {
                 } else {
                     String::new()
                 };
-                return Ok(format!("{base}:e={}{ai_tag}{sr_tag}", edit.stable_hash()));
+                let sem_tag = self.ai_packs.ai_semantic_mask_fingerprint_tag(&sem_targets);
+                return Ok(format!(
+                    "{base}:e={}{ai_tag}{sr_tag}{sem_tag}",
+                    edit.stable_hash()
+                ));
             }
         }
         Ok(base)

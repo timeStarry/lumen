@@ -34,6 +34,7 @@ import {
   HSL_COLORS,
   MAX_MASKS,
   MAX_SHAPES_PER_MASK,
+  SEMANTIC_MASK_TARGETS,
   WB_PRESETS,
   applySections,
   blendRecipes,
@@ -62,10 +63,14 @@ import {
   type MaskShape,
   type MaskShapeOp,
   type OpticalAnalysisSummary,
+  type SemanticMaskTarget,
   type SuperResScale,
   type WbMode,
 } from './recipe';
 import ToneCurveEditor from './ToneCurveEditor';
+import { EditAccordion } from './EditAccordion';
+import EditEffectsAndCalibration from './EditEffectsAndCalibration';
+import EditPresenceAndGrading from './EditPresenceAndGrading';
 import type { LiveHistogram, ThresholdMode } from './webgl-engine';
 import './EditPanel.css';
 
@@ -89,49 +94,7 @@ function histPath(bins: number[], ceiling: number): string {
   return points.join(' ');
 }
 
-function EditAccordion(props: {
-  title: string;
-  open: boolean;
-  dirty?: boolean;
-  summary?: string;
-  onToggle: () => void;
-  onReset?: () => void;
-  actions?: JSX.Element;
-  children: JSX.Element;
-}) {
-  return (
-    <section class="edit-section" aria-label={props.title}>
-      <div class="edit-section-head">
-        <button
-          type="button"
-          class="edit-section-trigger"
-          aria-expanded={props.open}
-          onClick={props.onToggle}
-        >
-          <Icon name={props.open ? 'chevron-down' : 'chevron-right'} size={14} />
-          <span class="edit-section-title">{props.title}</span>
-          <Show when={props.dirty}>
-            <span class="edit-dirty-dot" aria-hidden="true" />
-          </Show>
-          <Show when={!props.open && props.summary}>
-            <span class="edit-section-summary">{props.summary}</span>
-          </Show>
-        </button>
-        <div class="edit-section-actions">
-          {props.actions}
-          <Show when={props.dirty && props.onReset}>
-            <button type="button" class="edit-link-btn" onClick={() => props.onReset?.()}>
-              重置
-            </button>
-          </Show>
-        </div>
-      </div>
-      <Show when={props.open}>
-        <div class="edit-section-body">{props.children}</div>
-      </Show>
-    </section>
-  );
-}
+export { EditAccordion };
 
 export default function EditPanel(props: {
   asset: Asset;
@@ -452,7 +415,11 @@ export default function EditPanel(props: {
   });
   const colorDirty = createMemo(() => {
     const c = props.recipe.color;
-    return Math.abs(c.vibrance) > 0.5 || Math.abs(c.saturation) > 0.5;
+    return (
+      Math.abs(c.vibrance) > 0.5 ||
+      Math.abs(c.saturation) > 0.5 ||
+      Math.abs(c.density ?? 0) > 0.5
+    );
   });
   const hslDirty = createMemo(() => !isHslIdentity(props.recipe.hsl));
   const hslSummary = createMemo(() => {
@@ -874,13 +841,30 @@ export default function EditPanel(props: {
       optics: { ...props.recipe.optics },
       wb: { ...props.recipe.wb },
       tone: { ...props.recipe.tone },
+      presence: { ...props.recipe.presence },
       curve: {
         rgb: props.recipe.curve.rgb.map((p) => [p[0], p[1]]),
         red: props.recipe.curve.red.map((p) => [p[0], p[1]]),
         green: props.recipe.curve.green.map((p) => [p[0], p[1]]),
         blue: props.recipe.curve.blue.map((p) => [p[0], p[1]]),
+        luma: (props.recipe.curve.luma ?? []).map((p) => [p[0], p[1]]),
+      },
+      calibration: {
+        shadow_tint: props.recipe.calibration.shadow_tint,
+        red: { ...props.recipe.calibration.red },
+        green: { ...props.recipe.calibration.green },
+        blue: { ...props.recipe.calibration.blue },
+      },
+      color_grading: {
+        shadows: { ...props.recipe.color_grading.shadows },
+        midtones: { ...props.recipe.color_grading.midtones },
+        highlights: { ...props.recipe.color_grading.highlights },
+        balance: props.recipe.color_grading.balance,
+        blending: props.recipe.color_grading.blending,
       },
       color: { ...props.recipe.color },
+      vignette: { ...props.recipe.vignette },
+      grain: { ...props.recipe.grain },
       hsl: {
         red: { ...props.recipe.hsl.red },
         orange: { ...props.recipe.hsl.orange },
@@ -958,7 +942,9 @@ export default function EditPanel(props: {
         ? '径向渐变'
         : kind === 'luma_range'
           ? '亮度范围'
-          : '颜色范围';
+          : kind === 'semantic'
+            ? 'AI 语义'
+            : '颜色范围';
 
   const maskOpLabel = (op: MaskShapeOp) =>
     op === 'subtract' ? '减去' : op === 'intersect' ? '交集' : '叠加';
@@ -1640,6 +1626,17 @@ export default function EditPanel(props: {
               })
             }
           />
+          <ParameterSlider
+            label="胶片密度"
+            value={props.recipe.color.density ?? 0}
+            min={-100}
+            max={100}
+            onInput={(v) =>
+              updateRecipe((d) => {
+                d.color.density = v;
+              })
+            }
+          />
         </EditAccordion>
 
         {/* 8-Band HSL Color Mixer */}
@@ -1731,6 +1728,9 @@ export default function EditPanel(props: {
             }
           />
         </EditAccordion>
+
+        {/* Presence & 3-Way Color Grading */}
+        <EditPresenceAndGrading recipe={props.recipe} updateRecipe={updateRecipe} />
 
         {/* Parametric Local Masks */}
         <EditAccordion
@@ -2050,6 +2050,44 @@ export default function EditPanel(props: {
                               }
                             />
                           </Show>
+
+                          <Show when={shape.kind === 'semantic'}>
+                            <div class="edit-wb-row">
+                              <span class="edit-wb-row-label">目标</span>
+                              <Select
+                                size="sm"
+                                wrapClass="edit-wb-select"
+                                aria-label="语义蒙版目标"
+                                value={shape.kind === 'semantic' ? shape.target : 'subject'}
+                                options={SEMANTIC_MASK_TARGETS.map((t) => ({
+                                  value: t.value,
+                                  label: t.label,
+                                }))}
+                                onChange={(v) =>
+                                  mutateSelectedMask((m) => {
+                                    const s = m.shapes[idx()];
+                                    if (s && s.kind === 'semantic') {
+                                      s.target = v as SemanticMaskTarget;
+                                    }
+                                  }, true)
+                                }
+                              />
+                            </div>
+                            <ParameterSlider
+                              label="边缘羽化"
+                              value={shape.kind === 'semantic' ? Math.round(shape.feather * 100) : 15}
+                              min={0}
+                              max={100}
+                              defaultValue={15}
+                              format={(v) => `${Math.round(v)}%`}
+                              onInput={(v) =>
+                                mutateSelectedMask((m) => {
+                                  const s = m.shapes[idx()];
+                                  if (s && s.kind === 'semantic') s.feather = v / 100;
+                                })
+                              }
+                            />
+                          </Show>
                         </div>
                       )}
                     </For>
@@ -2176,6 +2214,19 @@ export default function EditPanel(props: {
                     }
                   />
                   <ParameterSlider
+                    label="局部色相"
+                    value={curMask().adjustments.hue ?? 0}
+                    min={-180}
+                    max={180}
+                    defaultValue={0}
+                    format={(v) => `${v >= 0 ? '+' : ''}${Math.round(v)}°`}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.hue = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
                     label="局部清晰度"
                     value={curMask().adjustments.clarity}
                     min={-100}
@@ -2183,6 +2234,28 @@ export default function EditPanel(props: {
                     onInput={(v) =>
                       mutateSelectedMask((m) => {
                         m.adjustments.clarity = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部去雾"
+                    value={curMask().adjustments.dehaze ?? 0}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.dehaze = v;
+                      })
+                    }
+                  />
+                  <ParameterSlider
+                    label="局部纹理"
+                    value={curMask().adjustments.texture ?? 0}
+                    min={-100}
+                    max={100}
+                    onInput={(v) =>
+                      mutateSelectedMask((m) => {
+                        m.adjustments.texture = v;
                       })
                     }
                   />
@@ -2314,6 +2387,9 @@ export default function EditPanel(props: {
             }
           />
         </EditAccordion>
+
+        {/* Vignette, Film Grain & Camera Calibration */}
+        <EditEffectsAndCalibration recipe={props.recipe} updateRecipe={updateRecipe} />
 
         {/* Non-destructive Super-Resolution */}
         <EditAccordion

@@ -28,6 +28,7 @@ pub enum AiPackCategory {
     Tone,
     Denoise,
     SuperRes,
+    Segmentation,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +107,28 @@ pub const AI_PACK_CATALOG: &[AiPackSpec] = &[
         fallback_engine: "builtin:haar_mad",
         implemented: true,
         description: "针对 ISO 3200+ 暗光与 RAW 暗部提亮的神经网络降噪（支持 DirectML/CoreML 加速），中间底图仅存受管缓存，绝不污染照片目录。",
+    },
+    AiPackSpec {
+        id: "mask-subject",
+        display_name: "主体与背景分割（Silueta）",
+        category: AiPackCategory::Segmentation,
+        version: "1.0.0",
+        filename: "subject_silueta.onnx",
+        estimated_bytes: 44_200_000,
+        fallback_engine: "builtin:unavailable",
+        implemented: true,
+        description: "本地高精度前景主体与背景软蒙版分割（320×320 + 亮度引导滤波贴边），解锁局部蒙版的 subject / background 语义选区。",
+    },
+    AiPackSpec {
+        id: "mask-scene",
+        display_name: "语义场景分割（PP-MobileSeg ADE20K）",
+        category: AiPackCategory::Segmentation,
+        version: "1.0.0",
+        filename: "scene_pp_mobileseg_ade20k.onnx",
+        estimated_bytes: 13_800_000,
+        fallback_engine: "builtin:unavailable",
+        implemented: true,
+        description: "本地 150 类场景语义分割（512×512 + 引导滤波），解锁 sky / person / foliage / water / building 语义蒙版及精确人像肤色质检。",
     },
 ];
 
@@ -205,6 +228,7 @@ pub struct AiPackManager {
     packs_dir: PathBuf,
     cache_dir: PathBuf,
     sr_cache_dir: PathBuf,
+    masks_cache_dir: PathBuf,
 }
 
 impl AiPackManager {
@@ -224,6 +248,7 @@ impl AiPackManager {
             packs_dir,
             cache_dir: data_dir.join("cache").join("ai-denoise"),
             sr_cache_dir: data_dir.join("cache").join("ai-super-res"),
+            masks_cache_dir: data_dir.join("cache").join("ai-masks"),
         }
     }
 
@@ -237,6 +262,10 @@ impl AiPackManager {
 
     pub fn sr_cache_dir(&self) -> &Path {
         &self.sr_cache_dir
+    }
+
+    pub fn masks_cache_dir(&self) -> &Path {
+        &self.masks_cache_dir
     }
 
     fn registry_path(&self) -> PathBuf {
@@ -330,6 +359,43 @@ impl AiPackManager {
             }
             None => format!(":aisr{scale}=builtin"),
         }
+    }
+
+    /// Compact fingerprint tag for preview/cache invalidation when a recipe uses ONNX semantic masks.
+    pub fn ai_semantic_mask_fingerprint_tag(
+        &self,
+        targets: &[crate::semantic_mask::SemanticMaskTarget],
+    ) -> String {
+        if targets.is_empty() {
+            return String::new();
+        }
+        let mut need_subj = false;
+        let mut need_scene = false;
+        for t in targets {
+            match t.pack_id() {
+                crate::semantic_mask::PACK_MASK_SUBJECT => need_subj = true,
+                crate::semantic_mask::PACK_MASK_SCENE => need_scene = true,
+                _ => {}
+            }
+        }
+        let mut tag = String::new();
+        if need_subj {
+            match self.resolved_runtime_and_model(crate::semantic_mask::PACK_MASK_SUBJECT) {
+                Some((_, _, _, sha)) => {
+                    tag.push_str(&format!(":ams={}", &sha[..sha.len().min(12)]))
+                }
+                None => tag.push_str(":ams=none"),
+            }
+        }
+        if need_scene {
+            match self.resolved_runtime_and_model(crate::semantic_mask::PACK_MASK_SCENE) {
+                Some((_, _, _, sha)) => {
+                    tag.push_str(&format!(":amc={}", &sha[..sha.len().min(12)]))
+                }
+                None => tag.push_str(":amc=none"),
+            }
+        }
+        tag
     }
 
     fn system_runtime_candidate() -> Option<PathBuf> {
@@ -669,10 +735,12 @@ impl AiPackManager {
         }
 
         crate::ort_runtime::clear_runtime_caches();
-        // Invalidate stale builtin/ONNX caches for both Super-Res and AI Denoise so the new runtime takes effect immediately.
+        // Invalidate stale builtin/ONNX caches for Super-Res, AI Denoise, and Semantic Masks.
         crate::super_res::clear_memory_cache();
+        crate::semantic_mask::clear_memory_cache();
         let _ = fs::remove_dir_all(&self.sr_cache_dir);
         let _ = fs::remove_dir_all(&self.cache_dir);
+        let _ = fs::remove_dir_all(&self.masks_cache_dir);
 
         let mut snap = self.snapshot_filtered(false, true)?;
         if snap.runtime.runtime_version.is_none() {
@@ -700,8 +768,10 @@ impl AiPackManager {
         }
         crate::ort_runtime::clear_runtime_caches();
         crate::super_res::clear_memory_cache();
+        crate::semantic_mask::clear_memory_cache();
         let _ = fs::remove_dir_all(&self.sr_cache_dir);
         let _ = fs::remove_dir_all(&self.cache_dir);
+        let _ = fs::remove_dir_all(&self.masks_cache_dir);
         Ok(self.snapshot_filtered(false, true)?.runtime)
     }
 
@@ -794,6 +864,19 @@ impl AiPackManager {
                     return Err(err);
                 }
             }
+        } else if let Some(min_channels) = match spec.id {
+            "mask-subject" => Some(1usize),
+            "mask-scene" => Some(15usize),
+            _ => None,
+        } {
+            if let Some((rt_path, load_mode, _)) = self.resolved_runtime() {
+                if let Err(err) =
+                    crate::ort_runtime::validate_mask_model(&rt_path, load_mode, &tmp, min_channels)
+                {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
         }
 
         replace_file_atomically(&tmp, &dest)?;
@@ -807,6 +890,11 @@ impl AiPackManager {
             crate::super_res::clear_memory_cache();
             if self.sr_cache_dir.exists() {
                 let _ = fs::remove_dir_all(&self.sr_cache_dir);
+            }
+        } else if spec.category == AiPackCategory::Segmentation {
+            crate::semantic_mask::clear_memory_cache();
+            if self.masks_cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.masks_cache_dir);
             }
         }
 
@@ -832,10 +920,12 @@ impl AiPackManager {
         Ok(self.inspect_pack(spec, Some(&record), runtime_available, false))
     }
 
-    /// Removes an installed AI pack and cleans any managed AI denoise intermediate cache.
+    /// Removes an installed AI pack and cleans any managed AI intermediate cache.
     pub fn remove(&self, pack_id: &str) -> Result<AiPackView> {
         let spec = find_pack_spec(pack_id)
             .ok_or_else(|| anyhow::anyhow!("E_INVALID: Unknown AI pack '{pack_id}'"))?;
+        // Release cached ORT sessions holding file handles BEFORE removing files on Windows.
+        crate::ort_runtime::clear_session_cache();
         let pack_dir = self.packs_dir.join(spec.id);
         if pack_dir.exists() {
             fs::remove_dir_all(&pack_dir)?;
@@ -850,8 +940,12 @@ impl AiPackManager {
             if self.sr_cache_dir.exists() {
                 let _ = fs::remove_dir_all(&self.sr_cache_dir);
             }
+        } else if spec.category == AiPackCategory::Segmentation {
+            crate::semantic_mask::clear_memory_cache();
+            if self.masks_cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.masks_cache_dir);
+            }
         }
-        crate::ort_runtime::clear_session_cache();
         let mut registry = self.load_registry()?;
         registry.packs.remove(spec.id);
         self.save_registry(&registry)?;

@@ -9,6 +9,7 @@ pub mod cache;
 pub mod capture_time;
 mod catalog;
 mod cr3;
+pub mod critic;
 pub mod denoise_ai;
 pub mod edit;
 mod embedded_preview;
@@ -29,6 +30,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod recycle;
 mod remote_exif;
+pub mod semantic_mask;
 pub mod super_res;
 pub mod video;
 pub mod xmp;
@@ -44,22 +46,34 @@ pub use auto_edit::{
 };
 pub use cache::{CacheLease, CacheManager, Reservation};
 pub use catalog::{compute_xmp_update, Core, IndexCandidate, IndexKind, PendingXmpUpdate};
+pub use critic::{
+    compute_aesthetic_signature_rgb, evaluate_critic, evaluate_critic_with_person_mask,
+    inspect_regions_rgb, sample_point_rgb, AestheticDiagnostics, AestheticSignature, ColorPole,
+    CriticCheck, CriticReport, InspectRegionSpec, InspectRegionsRender, InspectedRegionItem,
+    PointSampleResult, RegionColorMetric, RegionContrastRatio, SpatialLightFlow, TonePercentiles,
+};
 pub use edit::{
-    build_curve_lut, constrain_rotated_crop, ColorEdit, CurveEdit, DetailEdit, EditRecipe,
-    GeometryEdit, HslChannel, HslEdit, MaskAdjustments, MaskLayer, MaskShape, OpticsEdit, ToneEdit,
-    WhiteBalanceEdit, EDIT_RECIPE_VERSION, MAX_MASKS, MAX_SHAPES_PER_MASK,
+    build_curve_lut, constrain_rotated_crop, CalibrationEdit, CalibrationPrimary, ColorEdit,
+    ColorGradingEdit, ColorWheel, CurveEdit, DetailEdit, EditRecipe, GeometryEdit, GrainEdit,
+    HslChannel, HslEdit, MaskAdjustments, MaskLayer, MaskShape, OpticsEdit, PresenceEdit, ToneEdit,
+    VignetteEdit, WhiteBalanceEdit, EDIT_RECIPE_VERSION, MAX_MASKS, MAX_SHAPES_PER_MASK,
 };
 pub use focus_points::read_from as remote_focus;
 pub use focus_points::{FocusInfo, FocusRegion};
 pub use icc::KnownGamut;
 pub use imaging::{
     analyze_image_file, analyze_optical_file, analyze_optical_jpeg, apply_edit_to_preview_jpeg,
-    downsample_preview, encode_srgb_jpeg, export_original_file, export_original_from_reader,
-    export_with_edit, fallback_video_slate, histogram_from_jpeg, prepare_super_res_base_for_path,
+    detect_semantic_masks_file, detect_semantic_masks_from_jpeg, downsample_preview,
+    encode_srgb_jpeg, export_original_file, export_original_from_reader, export_with_edit,
+    fallback_video_slate, histogram_from_jpeg, prepare_super_res_base_for_path,
     preview_super_res_base_cached, preview_with_edit, remote_preview, remote_preview_bundle,
-    render_ai_proxy, render_ai_proxy_from_jpeg, render_contact_sheet_from_jpegs,
-    render_edited_rgb_from_jpeg, stream_preview_from_bytes, AiProxyRender, ExportColorSpace,
-    ExportOptions, OriginalIntegrity, PreparedSuperResBase,
+    render_ai_proxy, render_ai_proxy_ext, render_ai_proxy_from_jpeg, render_ai_proxy_from_jpeg_ext,
+    render_ai_proxy_from_jpeg_with_semantic, render_ai_proxy_with_semantic,
+    render_contact_sheet_from_jpegs, render_edited_rgb_from_jpeg, render_inspect_regions,
+    render_inspect_regions_from_jpeg, render_point_sample, render_point_sample_from_jpeg,
+    render_variants_grid_file, render_variants_grid_from_jpeg, stream_preview_from_bytes,
+    AiProxyRender, ExportColorSpace, ExportOptions, OriginalIntegrity, PreparedSuperResBase,
+    VariantEvalItem, VariantsGridRender,
 };
 pub use ingest_records::{
     Card, CardIdentity, ImportBatch, ImportPreset, LocalImportFile, LocalImportIndex,
@@ -71,6 +85,11 @@ pub use model::{
 pub use network_path::is_network_path;
 pub use pipeline::{AiProxyProfile, AiProxySource, ImageAnalysis};
 pub use preview::{PreviewImage, PreviewMemory, PreviewTier};
+pub use semantic_mask::{
+    detect_semantic_masks_summary, resolve_semantic_masks_for_targets, AiSemanticMaskContext,
+    SemanticMaskMap, SemanticMaskResolution, SemanticMaskTarget, SemanticMasksReport,
+    SemanticTargetSummary, PACK_MASK_SCENE, PACK_MASK_SUBJECT, SEMANTIC_MASK_TARGETS,
+};
 pub use super_res::{
     super_res_file, validate_output_bounds, SuperResFormat, SuperResOptions, SuperResOutputMode,
     SuperResProgress, SuperResRenderResult, MAX_SR_OUTPUT_EDGE, MAX_SR_OUTPUT_PIXELS,
