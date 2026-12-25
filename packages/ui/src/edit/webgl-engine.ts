@@ -256,9 +256,9 @@ vec3 applyPerceptualDehaze(vec3 c, vec3 low, float d) {
     float airlight = 0.88 + 0.12 * smoothstep(0.65, 0.95, sMax);
     vec3 o = clamp(vec3(airlight) - (vec3(airlight) - sc) / t, vec3(0.0), vec3(1.0));
     vec3 res = max(srgbToLin(o) + hdr, vec3(0.0));
-    vec3 lab = linToOklab(res);
-    float cBoost = 1.0 + d * 0.16 * veil * (1.0 - smoothstep(0.14, 0.25, length(lab.yz)));
-    return oklabToLinSafe(vec3(lab.x, lab.y * cBoost, lab.z * cBoost));
+    float yr = luma709(res);
+    float cBoost = 1.0 + d * 0.16 * veil;
+    return max(vec3(yr) + (res - vec3(yr)) * cBoost, vec3(0.0));
   } else {
     float hiGuard = 1.0 - 0.60 * smoothstep(0.72, 0.98, sMax);
     float alpha = clamp((-d) * 0.52 * hiGuard, 0.0, 0.62);
@@ -575,9 +575,11 @@ void main() {
       + sampleFast(suv + vec2(0.0, -wide.y)) * gainRatio
     ) / 6.0;
     if (abs(uPresence.x) > 0.0005) {
+      float preY = max(luma709(c), 0.0001);
       c = applyPerceptualDehaze(c, low, uPresence.x);
       if (abs(uPresence.y) > 0.0005) {
-        low = applyPerceptualDehaze(low, low, uPresence.x);
+        // Track dehaze tonal shift on low-frequency reference without inlining a second dehaze pass
+        low *= clamp(luma709(c) / preY, 0.25, 4.0);
       }
     }
     if (abs(uPresence.y) > 0.0005) {

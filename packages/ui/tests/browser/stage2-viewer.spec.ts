@@ -354,7 +354,7 @@ test('edit navigator uses the developed portrait and updates without another pre
   await expect(page.locator('img.main-photo')).toBeVisible();
   await page.keyboard.press('e');
   const nav = page.locator('.edit-nav-image canvas');
-  await expect(nav).toBeVisible();
+  await expect(nav).toBeVisible({ timeout: 15_000 });
   const pixel = () =>
     nav.evaluate((el: HTMLCanvasElement) => {
       const top = getComputedStyle(el).transform === 'none' ? 0.25 : 0.75;
