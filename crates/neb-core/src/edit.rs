@@ -639,7 +639,9 @@ impl Default for ColorGradingEdit {
 
 impl ColorGradingEdit {
     pub fn is_render_active(&self) -> bool {
-        !self.shadows.is_identity() || !self.midtones.is_identity() || !self.highlights.is_identity()
+        !self.shadows.is_identity()
+            || !self.midtones.is_identity()
+            || !self.highlights.is_identity()
     }
 
     pub fn is_identity(&self) -> bool {
@@ -768,7 +770,10 @@ impl VignetteEdit {
 pub struct GrainEdit {
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub amount: f64,
-    #[serde(default = "default_grain_size", skip_serializing_if = "is_default_grain_size")]
+    #[serde(
+        default = "default_grain_size",
+        skip_serializing_if = "is_default_grain_size"
+    )]
     pub size: f64,
     #[serde(default = "default_fifty", skip_serializing_if = "is_fifty")]
     pub roughness: f64,
@@ -790,9 +795,7 @@ impl GrainEdit {
     }
 
     pub fn is_identity(&self) -> bool {
-        !self.is_render_active()
-            && is_default_grain_size(&self.size)
-            && is_fifty(&self.roughness)
+        !self.is_render_active() && is_default_grain_size(&self.size) && is_fifty(&self.roughness)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -841,9 +844,7 @@ pub struct ColorEdit {
 
 impl ColorEdit {
     pub fn is_identity(&self) -> bool {
-        is_zero_f64(&self.vibrance)
-            && is_zero_f64(&self.saturation)
-            && is_zero_f64(&self.density)
+        is_zero_f64(&self.vibrance) && is_zero_f64(&self.saturation) && is_zero_f64(&self.density)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -2007,9 +2008,18 @@ impl EditRecipe {
             for (k, v) in geom {
                 match k.as_str() {
                     "angle" => {
-                        add_clamped(&mut updated.geometry.angle, v, "geometry.angle", -45.0, 45.0, &mut clamped)?;
+                        add_clamped(
+                            &mut updated.geometry.angle,
+                            v,
+                            "geometry.angle",
+                            -45.0,
+                            45.0,
+                            &mut clamped,
+                        )?;
                     }
-                    other => bail!("E_INVALID: delta does not support geometry.{other} (use patch instead)"),
+                    other => bail!(
+                        "E_INVALID: delta does not support geometry.{other} (use patch instead)"
+                    ),
                 }
             }
         }
@@ -2017,15 +2027,31 @@ impl EditRecipe {
             for (k, v) in wb {
                 match k.as_str() {
                     "temp" => {
-                        add_clamped(&mut updated.wb.temp, v, "wb.temp", 2000.0, 50_000.0, &mut clamped)?;
+                        add_clamped(
+                            &mut updated.wb.temp,
+                            v,
+                            "wb.temp",
+                            2000.0,
+                            50_000.0,
+                            &mut clamped,
+                        )?;
                         updated.wb.mode = "custom".to_owned();
                     }
                     "tint" => {
-                        add_clamped(&mut updated.wb.tint, v, "wb.tint", -150.0, 150.0, &mut clamped)?;
+                        add_clamped(
+                            &mut updated.wb.tint,
+                            v,
+                            "wb.tint",
+                            -150.0,
+                            150.0,
+                            &mut clamped,
+                        )?;
                         updated.wb.mode = "custom".to_owned();
                     }
                     "mode" => {
-                        let m = v.as_str().context("E_INVALID: delta wb.mode must be a string")?;
+                        let m = v
+                            .as_str()
+                            .context("E_INVALID: delta wb.mode must be a string")?;
                         updated.wb.mode = m.to_owned();
                     }
                     other => bail!("E_INVALID: Unknown delta field wb.{other}"),
@@ -2035,12 +2061,54 @@ impl EditRecipe {
         if let Some(tone) = obj.get("tone").and_then(Value::as_object) {
             for (k, v) in tone {
                 match k.as_str() {
-                    "exposure" => add_clamped(&mut updated.tone.exposure, v, "tone.exposure", -5.0, 5.0, &mut clamped)?,
-                    "contrast" => add_clamped(&mut updated.tone.contrast, v, "tone.contrast", -100.0, 100.0, &mut clamped)?,
-                    "highlights" => add_clamped(&mut updated.tone.highlights, v, "tone.highlights", -100.0, 100.0, &mut clamped)?,
-                    "shadows" => add_clamped(&mut updated.tone.shadows, v, "tone.shadows", -100.0, 100.0, &mut clamped)?,
-                    "whites" => add_clamped(&mut updated.tone.whites, v, "tone.whites", -100.0, 100.0, &mut clamped)?,
-                    "blacks" => add_clamped(&mut updated.tone.blacks, v, "tone.blacks", -100.0, 100.0, &mut clamped)?,
+                    "exposure" => add_clamped(
+                        &mut updated.tone.exposure,
+                        v,
+                        "tone.exposure",
+                        -5.0,
+                        5.0,
+                        &mut clamped,
+                    )?,
+                    "contrast" => add_clamped(
+                        &mut updated.tone.contrast,
+                        v,
+                        "tone.contrast",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "highlights" => add_clamped(
+                        &mut updated.tone.highlights,
+                        v,
+                        "tone.highlights",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "shadows" => add_clamped(
+                        &mut updated.tone.shadows,
+                        v,
+                        "tone.shadows",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "whites" => add_clamped(
+                        &mut updated.tone.whites,
+                        v,
+                        "tone.whites",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "blacks" => add_clamped(
+                        &mut updated.tone.blacks,
+                        v,
+                        "tone.blacks",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     other => bail!("E_INVALID: Unknown delta field tone.{other}"),
                 }
             }
@@ -2048,10 +2116,38 @@ impl EditRecipe {
         if let Some(pres) = obj.get("presence").and_then(Value::as_object) {
             for (k, v) in pres {
                 match k.as_str() {
-                    "dehaze" => add_clamped(&mut updated.presence.dehaze, v, "presence.dehaze", -100.0, 100.0, &mut clamped)?,
-                    "clarity" => add_clamped(&mut updated.presence.clarity, v, "presence.clarity", -100.0, 100.0, &mut clamped)?,
-                    "texture" => add_clamped(&mut updated.presence.texture, v, "presence.texture", -100.0, 100.0, &mut clamped)?,
-                    "orton" => add_clamped(&mut updated.presence.orton, v, "presence.orton", 0.0, 100.0, &mut clamped)?,
+                    "dehaze" => add_clamped(
+                        &mut updated.presence.dehaze,
+                        v,
+                        "presence.dehaze",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "clarity" => add_clamped(
+                        &mut updated.presence.clarity,
+                        v,
+                        "presence.clarity",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "texture" => add_clamped(
+                        &mut updated.presence.texture,
+                        v,
+                        "presence.texture",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "orton" => add_clamped(
+                        &mut updated.presence.orton,
+                        v,
+                        "presence.orton",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     other => bail!("E_INVALID: Unknown delta field presence.{other}"),
                 }
             }
@@ -2107,10 +2203,26 @@ impl EditRecipe {
         if let Some(cg) = obj.get("color_grading").and_then(Value::as_object) {
             for (k, v) in cg {
                 match k.as_str() {
-                    "balance" => add_clamped(&mut updated.color_grading.balance, v, "color_grading.balance", -100.0, 100.0, &mut clamped)?,
-                    "blending" => add_clamped(&mut updated.color_grading.blending, v, "color_grading.blending", 0.0, 100.0, &mut clamped)?,
+                    "balance" => add_clamped(
+                        &mut updated.color_grading.balance,
+                        v,
+                        "color_grading.balance",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "blending" => add_clamped(
+                        &mut updated.color_grading.blending,
+                        v,
+                        "color_grading.blending",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     "shadows" | "midtones" | "highlights" => {
-                        let wobj = v.as_object().with_context(|| format!("E_INVALID: delta color_grading.{k} must be an object"))?;
+                        let wobj = v.as_object().with_context(|| {
+                            format!("E_INVALID: delta color_grading.{k} must be an object")
+                        })?;
                         let wheel = match k.as_str() {
                             "shadows" => &mut updated.color_grading.shadows,
                             "midtones" => &mut updated.color_grading.midtones,
@@ -2123,9 +2235,25 @@ impl EditRecipe {
                                     ensure!(d.is_finite(), "E_INVALID: delta hue must be finite");
                                     wheel.hue = (wheel.hue + d).rem_euclid(360.0);
                                 }
-                                "sat" => add_clamped(&mut wheel.sat, wv, &format!("color_grading.{k}.sat"), 0.0, 100.0, &mut clamped)?,
-                                "luma" => add_clamped(&mut wheel.luma, wv, &format!("color_grading.{k}.luma"), -100.0, 100.0, &mut clamped)?,
-                                other => bail!("E_INVALID: Unknown delta field color_grading.{k}.{other}"),
+                                "sat" => add_clamped(
+                                    &mut wheel.sat,
+                                    wv,
+                                    &format!("color_grading.{k}.sat"),
+                                    0.0,
+                                    100.0,
+                                    &mut clamped,
+                                )?,
+                                "luma" => add_clamped(
+                                    &mut wheel.luma,
+                                    wv,
+                                    &format!("color_grading.{k}.luma"),
+                                    -100.0,
+                                    100.0,
+                                    &mut clamped,
+                                )?,
+                                other => bail!(
+                                    "E_INVALID: Unknown delta field color_grading.{k}.{other}"
+                                ),
                             }
                         }
                     }
@@ -2136,16 +2264,39 @@ impl EditRecipe {
         if let Some(color) = obj.get("color").and_then(Value::as_object) {
             for (k, v) in color {
                 match k.as_str() {
-                    "vibrance" => add_clamped(&mut updated.color.vibrance, v, "color.vibrance", -100.0, 100.0, &mut clamped)?,
-                    "saturation" => add_clamped(&mut updated.color.saturation, v, "color.saturation", -100.0, 100.0, &mut clamped)?,
-                    "density" => add_clamped(&mut updated.color.density, v, "color.density", -100.0, 100.0, &mut clamped)?,
+                    "vibrance" => add_clamped(
+                        &mut updated.color.vibrance,
+                        v,
+                        "color.vibrance",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "saturation" => add_clamped(
+                        &mut updated.color.saturation,
+                        v,
+                        "color.saturation",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "density" => add_clamped(
+                        &mut updated.color.density,
+                        v,
+                        "color.density",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     other => bail!("E_INVALID: Unknown delta field color.{other}"),
                 }
             }
         }
         if let Some(hsl) = obj.get("hsl").and_then(Value::as_object) {
             for (band, bv) in hsl {
-                let bobj = bv.as_object().with_context(|| format!("E_INVALID: delta hsl.{band} must be an object"))?;
+                let bobj = bv
+                    .as_object()
+                    .with_context(|| format!("E_INVALID: delta hsl.{band} must be an object"))?;
                 let ch = match band.as_str() {
                     "red" => &mut updated.hsl.red,
                     "orange" => &mut updated.hsl.orange,
@@ -2159,9 +2310,30 @@ impl EditRecipe {
                 };
                 for (ck, cv) in bobj {
                     match ck.as_str() {
-                        "h" => add_clamped(&mut ch.h, cv, &format!("hsl.{band}.h"), -100.0, 100.0, &mut clamped)?,
-                        "s" => add_clamped(&mut ch.s, cv, &format!("hsl.{band}.s"), -100.0, 100.0, &mut clamped)?,
-                        "l" => add_clamped(&mut ch.l, cv, &format!("hsl.{band}.l"), -100.0, 100.0, &mut clamped)?,
+                        "h" => add_clamped(
+                            &mut ch.h,
+                            cv,
+                            &format!("hsl.{band}.h"),
+                            -100.0,
+                            100.0,
+                            &mut clamped,
+                        )?,
+                        "s" => add_clamped(
+                            &mut ch.s,
+                            cv,
+                            &format!("hsl.{band}.s"),
+                            -100.0,
+                            100.0,
+                            &mut clamped,
+                        )?,
+                        "l" => add_clamped(
+                            &mut ch.l,
+                            cv,
+                            &format!("hsl.{band}.l"),
+                            -100.0,
+                            100.0,
+                            &mut clamped,
+                        )?,
                         other => bail!("E_INVALID: Unknown delta field hsl.{band}.{other}"),
                     }
                 }
@@ -2170,11 +2342,46 @@ impl EditRecipe {
         if let Some(detail) = obj.get("detail").and_then(Value::as_object) {
             for (k, v) in detail {
                 match k.as_str() {
-                    "chroma" => add_clamped(&mut updated.detail.chroma, v, "detail.chroma", 0.0, 100.0, &mut clamped)?,
-                    "luma" => add_clamped(&mut updated.detail.luma, v, "detail.luma", 0.0, 100.0, &mut clamped)?,
-                    "detail" => add_clamped(&mut updated.detail.detail, v, "detail.detail", 0.0, 100.0, &mut clamped)?,
-                    "sharpness" => add_clamped(&mut updated.detail.sharpness, v, "detail.sharpness", 0.0, 100.0, &mut clamped)?,
-                    "sharpness_mask" => add_clamped(&mut updated.detail.sharpness_mask, v, "detail.sharpness_mask", 0.0, 100.0, &mut clamped)?,
+                    "chroma" => add_clamped(
+                        &mut updated.detail.chroma,
+                        v,
+                        "detail.chroma",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "luma" => add_clamped(
+                        &mut updated.detail.luma,
+                        v,
+                        "detail.luma",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "detail" => add_clamped(
+                        &mut updated.detail.detail,
+                        v,
+                        "detail.detail",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "sharpness" => add_clamped(
+                        &mut updated.detail.sharpness,
+                        v,
+                        "detail.sharpness",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "sharpness_mask" => add_clamped(
+                        &mut updated.detail.sharpness_mask,
+                        v,
+                        "detail.sharpness_mask",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     other => bail!("E_INVALID: Unknown delta field detail.{other}"),
                 }
             }
@@ -2182,11 +2389,46 @@ impl EditRecipe {
         if let Some(vig) = obj.get("vignette").and_then(Value::as_object) {
             for (k, v) in vig {
                 match k.as_str() {
-                    "amount" => add_clamped(&mut updated.vignette.amount, v, "vignette.amount", -100.0, 100.0, &mut clamped)?,
-                    "midpoint" => add_clamped(&mut updated.vignette.midpoint, v, "vignette.midpoint", 0.0, 100.0, &mut clamped)?,
-                    "roundness" => add_clamped(&mut updated.vignette.roundness, v, "vignette.roundness", -100.0, 100.0, &mut clamped)?,
-                    "feather" => add_clamped(&mut updated.vignette.feather, v, "vignette.feather", 0.0, 100.0, &mut clamped)?,
-                    "highlight_protect" => add_clamped(&mut updated.vignette.highlight_protect, v, "vignette.highlight_protect", 0.0, 100.0, &mut clamped)?,
+                    "amount" => add_clamped(
+                        &mut updated.vignette.amount,
+                        v,
+                        "vignette.amount",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "midpoint" => add_clamped(
+                        &mut updated.vignette.midpoint,
+                        v,
+                        "vignette.midpoint",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "roundness" => add_clamped(
+                        &mut updated.vignette.roundness,
+                        v,
+                        "vignette.roundness",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "feather" => add_clamped(
+                        &mut updated.vignette.feather,
+                        v,
+                        "vignette.feather",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "highlight_protect" => add_clamped(
+                        &mut updated.vignette.highlight_protect,
+                        v,
+                        "vignette.highlight_protect",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     other => bail!("E_INVALID: Unknown delta field vignette.{other}"),
                 }
             }
@@ -2194,16 +2436,39 @@ impl EditRecipe {
         if let Some(gr) = obj.get("grain").and_then(Value::as_object) {
             for (k, v) in gr {
                 match k.as_str() {
-                    "amount" => add_clamped(&mut updated.grain.amount, v, "grain.amount", 0.0, 100.0, &mut clamped)?,
-                    "size" => add_clamped(&mut updated.grain.size, v, "grain.size", 10.0, 100.0, &mut clamped)?,
-                    "roughness" => add_clamped(&mut updated.grain.roughness, v, "grain.roughness", 0.0, 100.0, &mut clamped)?,
+                    "amount" => add_clamped(
+                        &mut updated.grain.amount,
+                        v,
+                        "grain.amount",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "size" => add_clamped(
+                        &mut updated.grain.size,
+                        v,
+                        "grain.size",
+                        10.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "roughness" => add_clamped(
+                        &mut updated.grain.roughness,
+                        v,
+                        "grain.roughness",
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
                     other => bail!("E_INVALID: Unknown delta field grain.{other}"),
                 }
             }
         }
         if let Some(masks) = obj.get("masks").and_then(Value::as_array) {
             for item in masks {
-                let mobj = item.as_object().context("E_INVALID: delta masks item must be an object")?;
+                let mobj = item
+                    .as_object()
+                    .context("E_INVALID: delta masks item must be an object")?;
                 let target_id = mobj.get("id").and_then(Value::as_str);
                 let target_name = mobj.get("name").and_then(Value::as_str);
                 let layer = updated
@@ -2213,34 +2478,135 @@ impl EditRecipe {
                         target_id.is_some_and(|id| m.id == id)
                             || (target_id.is_none() && target_name.is_some_and(|n| m.name == n))
                     })
-                    .context("E_NOT_FOUND: delta mask target id/name not found in current recipe")?;
+                    .context(
+                        "E_NOT_FOUND: delta mask target id/name not found in current recipe",
+                    )?;
                 if let Some(op_v) = mobj.get("opacity") {
-                    add_clamped(&mut layer.opacity, op_v, &format!("masks.{}.opacity", layer.id), 0.0, 100.0, &mut clamped)?;
+                    add_clamped(
+                        &mut layer.opacity,
+                        op_v,
+                        &format!("masks.{}.opacity", layer.id),
+                        0.0,
+                        100.0,
+                        &mut clamped,
+                    )?;
                 }
                 if let Some(adj_obj) = mobj.get("adjustments").and_then(Value::as_object) {
                     let prefix = format!("masks.{}.adjustments", layer.id);
                     for (ak, av) in adj_obj {
                         match ak.as_str() {
-                            "exposure" => add_clamped(&mut layer.adjustments.exposure, av, &format!("{prefix}.exposure"), -4.0, 4.0, &mut clamped)?,
-                            "contrast" => add_clamped(&mut layer.adjustments.contrast, av, &format!("{prefix}.contrast"), -100.0, 100.0, &mut clamped)?,
-                            "highlights" => add_clamped(&mut layer.adjustments.highlights, av, &format!("{prefix}.highlights"), -100.0, 100.0, &mut clamped)?,
-                            "shadows" => add_clamped(&mut layer.adjustments.shadows, av, &format!("{prefix}.shadows"), -100.0, 100.0, &mut clamped)?,
-                            "whites" => add_clamped(&mut layer.adjustments.whites, av, &format!("{prefix}.whites"), -100.0, 100.0, &mut clamped)?,
-                            "blacks" => add_clamped(&mut layer.adjustments.blacks, av, &format!("{prefix}.blacks"), -100.0, 100.0, &mut clamped)?,
-                            "temp" => add_clamped(&mut layer.adjustments.temp, av, &format!("{prefix}.temp"), -100.0, 100.0, &mut clamped)?,
-                            "tint" => add_clamped(&mut layer.adjustments.tint, av, &format!("{prefix}.tint"), -100.0, 100.0, &mut clamped)?,
-                            "saturation" => add_clamped(&mut layer.adjustments.saturation, av, &format!("{prefix}.saturation"), -100.0, 100.0, &mut clamped)?,
-                            "hue" => add_clamped(&mut layer.adjustments.hue, av, &format!("{prefix}.hue"), -180.0, 180.0, &mut clamped)?,
-                            "clarity" => add_clamped(&mut layer.adjustments.clarity, av, &format!("{prefix}.clarity"), -100.0, 100.0, &mut clamped)?,
-                            "dehaze" => add_clamped(&mut layer.adjustments.dehaze, av, &format!("{prefix}.dehaze"), -100.0, 100.0, &mut clamped)?,
-                            "texture" => add_clamped(&mut layer.adjustments.texture, av, &format!("{prefix}.texture"), -100.0, 100.0, &mut clamped)?,
+                            "exposure" => add_clamped(
+                                &mut layer.adjustments.exposure,
+                                av,
+                                &format!("{prefix}.exposure"),
+                                -4.0,
+                                4.0,
+                                &mut clamped,
+                            )?,
+                            "contrast" => add_clamped(
+                                &mut layer.adjustments.contrast,
+                                av,
+                                &format!("{prefix}.contrast"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "highlights" => add_clamped(
+                                &mut layer.adjustments.highlights,
+                                av,
+                                &format!("{prefix}.highlights"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "shadows" => add_clamped(
+                                &mut layer.adjustments.shadows,
+                                av,
+                                &format!("{prefix}.shadows"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "whites" => add_clamped(
+                                &mut layer.adjustments.whites,
+                                av,
+                                &format!("{prefix}.whites"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "blacks" => add_clamped(
+                                &mut layer.adjustments.blacks,
+                                av,
+                                &format!("{prefix}.blacks"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "temp" => add_clamped(
+                                &mut layer.adjustments.temp,
+                                av,
+                                &format!("{prefix}.temp"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "tint" => add_clamped(
+                                &mut layer.adjustments.tint,
+                                av,
+                                &format!("{prefix}.tint"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "saturation" => add_clamped(
+                                &mut layer.adjustments.saturation,
+                                av,
+                                &format!("{prefix}.saturation"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "hue" => add_clamped(
+                                &mut layer.adjustments.hue,
+                                av,
+                                &format!("{prefix}.hue"),
+                                -180.0,
+                                180.0,
+                                &mut clamped,
+                            )?,
+                            "clarity" => add_clamped(
+                                &mut layer.adjustments.clarity,
+                                av,
+                                &format!("{prefix}.clarity"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "dehaze" => add_clamped(
+                                &mut layer.adjustments.dehaze,
+                                av,
+                                &format!("{prefix}.dehaze"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
+                            "texture" => add_clamped(
+                                &mut layer.adjustments.texture,
+                                av,
+                                &format!("{prefix}.texture"),
+                                -100.0,
+                                100.0,
+                                &mut clamped,
+                            )?,
                             other => bail!("E_INVALID: Unknown delta mask adjustment {other}"),
                         }
                     }
                 }
             }
         }
-        if obj.contains_key("curve") || obj.contains_key("optics") || obj.contains_key("super_res") {
+        if obj.contains_key("curve") || obj.contains_key("optics") || obj.contains_key("super_res")
+        {
             bail!("E_INVALID: delta only supports numeric sections (use patch for curve/optics/super_res)");
         }
 
@@ -2267,24 +2633,44 @@ impl EditRecipe {
             }
             let changed = match key {
                 "geometry" => restore_if_diff(&mut self.geometry, &baseline.geometry),
-                "geometry.crop" => restore_if_diff(&mut self.geometry.crop, &baseline.geometry.crop),
-                "geometry.angle" => restore_f64_if_diff(&mut self.geometry.angle, baseline.geometry.angle),
+                "geometry.crop" => {
+                    restore_if_diff(&mut self.geometry.crop, &baseline.geometry.crop)
+                }
+                "geometry.angle" => {
+                    restore_f64_if_diff(&mut self.geometry.angle, baseline.geometry.angle)
+                }
                 "optics" => restore_if_diff(&mut self.optics, &baseline.optics),
                 "wb" => restore_if_diff(&mut self.wb, &baseline.wb),
                 "wb.temp" => restore_f64_if_diff(&mut self.wb.temp, baseline.wb.temp),
                 "wb.tint" => restore_f64_if_diff(&mut self.wb.tint, baseline.wb.tint),
                 "tone" => restore_if_diff(&mut self.tone, &baseline.tone),
-                "tone.exposure" => restore_f64_if_diff(&mut self.tone.exposure, baseline.tone.exposure),
-                "tone.contrast" => restore_f64_if_diff(&mut self.tone.contrast, baseline.tone.contrast),
-                "tone.highlights" => restore_f64_if_diff(&mut self.tone.highlights, baseline.tone.highlights),
-                "tone.shadows" => restore_f64_if_diff(&mut self.tone.shadows, baseline.tone.shadows),
+                "tone.exposure" => {
+                    restore_f64_if_diff(&mut self.tone.exposure, baseline.tone.exposure)
+                }
+                "tone.contrast" => {
+                    restore_f64_if_diff(&mut self.tone.contrast, baseline.tone.contrast)
+                }
+                "tone.highlights" => {
+                    restore_f64_if_diff(&mut self.tone.highlights, baseline.tone.highlights)
+                }
+                "tone.shadows" => {
+                    restore_f64_if_diff(&mut self.tone.shadows, baseline.tone.shadows)
+                }
                 "tone.whites" => restore_f64_if_diff(&mut self.tone.whites, baseline.tone.whites),
                 "tone.blacks" => restore_f64_if_diff(&mut self.tone.blacks, baseline.tone.blacks),
                 "presence" => restore_if_diff(&mut self.presence, &baseline.presence),
-                "presence.dehaze" => restore_f64_if_diff(&mut self.presence.dehaze, baseline.presence.dehaze),
-                "presence.clarity" => restore_f64_if_diff(&mut self.presence.clarity, baseline.presence.clarity),
-                "presence.texture" => restore_f64_if_diff(&mut self.presence.texture, baseline.presence.texture),
-                "presence.orton" => restore_f64_if_diff(&mut self.presence.orton, baseline.presence.orton),
+                "presence.dehaze" => {
+                    restore_f64_if_diff(&mut self.presence.dehaze, baseline.presence.dehaze)
+                }
+                "presence.clarity" => {
+                    restore_f64_if_diff(&mut self.presence.clarity, baseline.presence.clarity)
+                }
+                "presence.texture" => {
+                    restore_f64_if_diff(&mut self.presence.texture, baseline.presence.texture)
+                }
+                "presence.orton" => {
+                    restore_f64_if_diff(&mut self.presence.orton, baseline.presence.orton)
+                }
                 "curve" => restore_if_diff(&mut self.curve, &baseline.curve),
                 "curve.rgb" => restore_if_diff(&mut self.curve.rgb, &baseline.curve.rgb),
                 "curve.red" => restore_if_diff(&mut self.curve.red, &baseline.curve.red),
@@ -2305,14 +2691,31 @@ impl EditRecipe {
                 "calibration.blue" => {
                     restore_if_diff(&mut self.calibration.blue, &baseline.calibration.blue)
                 }
-                "color_grading" => restore_if_diff(&mut self.color_grading, &baseline.color_grading),
-                "color_grading.shadows" => restore_if_diff(&mut self.color_grading.shadows, &baseline.color_grading.shadows),
-                "color_grading.midtones" => restore_if_diff(&mut self.color_grading.midtones, &baseline.color_grading.midtones),
-                "color_grading.highlights" => restore_if_diff(&mut self.color_grading.highlights, &baseline.color_grading.highlights),
+                "color_grading" => {
+                    restore_if_diff(&mut self.color_grading, &baseline.color_grading)
+                }
+                "color_grading.shadows" => restore_if_diff(
+                    &mut self.color_grading.shadows,
+                    &baseline.color_grading.shadows,
+                ),
+                "color_grading.midtones" => restore_if_diff(
+                    &mut self.color_grading.midtones,
+                    &baseline.color_grading.midtones,
+                ),
+                "color_grading.highlights" => restore_if_diff(
+                    &mut self.color_grading.highlights,
+                    &baseline.color_grading.highlights,
+                ),
                 "color" => restore_if_diff(&mut self.color, &baseline.color),
-                "color.vibrance" => restore_f64_if_diff(&mut self.color.vibrance, baseline.color.vibrance),
-                "color.saturation" => restore_f64_if_diff(&mut self.color.saturation, baseline.color.saturation),
-                "color.density" => restore_f64_if_diff(&mut self.color.density, baseline.color.density),
+                "color.vibrance" => {
+                    restore_f64_if_diff(&mut self.color.vibrance, baseline.color.vibrance)
+                }
+                "color.saturation" => {
+                    restore_f64_if_diff(&mut self.color.saturation, baseline.color.saturation)
+                }
+                "color.density" => {
+                    restore_f64_if_diff(&mut self.color.density, baseline.color.density)
+                }
                 "hsl" => restore_if_diff(&mut self.hsl, &baseline.hsl),
                 "hsl.red" => restore_if_diff(&mut self.hsl.red, &baseline.hsl.red),
                 "hsl.orange" => restore_if_diff(&mut self.hsl.orange, &baseline.hsl.orange),
@@ -2730,10 +3133,8 @@ mod tests {
         r.tone.exposure = -1.0;
         r.presence.dehaze = 50.0;
         r.vignette.amount = -60.0;
-        let blocked = r.enforce_locked_fields(
-            &baseline,
-            &["tone.exposure".into(), "presence".into()],
-        );
+        let blocked =
+            r.enforce_locked_fields(&baseline, &["tone.exposure".into(), "presence".into()]);
         assert_eq!(blocked, vec!["tone.exposure", "presence"]);
         assert_eq!(r.tone.exposure, baseline.tone.exposure);
         assert_eq!(r.presence.dehaze, baseline.presence.dehaze);

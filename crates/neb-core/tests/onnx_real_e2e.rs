@@ -673,7 +673,7 @@ fn onnx_real_e2e_semantic_masks_and_person_critic() {
         for x in 0..160 {
             let px = if y < 56 {
                 Rgb([70, 130, 235]) // sky
-            } else if x >= 92 && x < 136 && y >= 68 && y < 108 {
+            } else if (92..136).contains(&x) && (68..108).contains(&y) {
                 Rgb([212, 162, 132]) // warm portrait skin
             } else {
                 Rgb([46, 52, 48]) // dark neutral foreground
@@ -696,8 +696,15 @@ fn onnx_real_e2e_semantic_masks_and_person_critic() {
     assert!(report.scene_pack_ready);
     assert!(report.missing_packs.is_empty());
     let sky_t = report.targets.iter().find(|t| t.target == "sky").unwrap();
-    let person_t = report.targets.iter().find(|t| t.target == "person").unwrap();
-    assert!(sky_t.available && sky_t.coverage_pct > 30.0, "sky={sky_t:?}");
+    let person_t = report
+        .targets
+        .iter()
+        .find(|t| t.target == "person")
+        .unwrap();
+    assert!(
+        sky_t.available && sky_t.coverage_pct > 30.0,
+        "sky={sky_t:?}"
+    );
     assert!(
         person_t.available && person_t.coverage_pct > 5.0,
         "person={person_t:?}"

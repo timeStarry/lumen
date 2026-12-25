@@ -143,12 +143,8 @@ fn catalog_preview(service: &Service, args: &PreviewArgs) -> CliResult<Option<Va
     } else {
         Vec::new()
     };
-    let outputs = Outputs::new_with_overwrite(
-        args.out.as_deref(),
-        None,
-        args.overwrite,
-        &protected,
-    )?;
+    let outputs =
+        Outputs::new_with_overwrite(args.out.as_deref(), None, args.overwrite, &protected)?;
     let image = service.preview_image_with_mode(
         &args.options.id,
         tier,
@@ -419,12 +415,8 @@ pub(crate) fn inspect(service: &Service, args: &InspectArgs) -> CliResult<Value>
     } else {
         Vec::new()
     };
-    let outputs = Outputs::new_with_overwrite(
-        args.out.as_deref(),
-        None,
-        args.overwrite,
-        &protected,
-    )?;
+    let outputs =
+        Outputs::new_with_overwrite(args.out.as_deref(), None, args.overwrite, &protected)?;
     let rendered = service.inspect_regions(
         &args.id,
         mode,
@@ -492,11 +484,28 @@ pub(crate) fn sample(service: &Service, args: &SampleArgs) -> CliResult<Value> {
 
 pub(crate) fn variants(service: &Service, args: &VariantsArgs) -> CliResult<Value> {
     let use_patches = !args.patches.is_empty();
-    let specs = if use_patches {
+    let raw_specs = if use_patches {
         &args.patches
     } else {
         &args.recipes
     };
+    // Expand `@a.json,@b.json` shorthand while keeping inline JSON objects (which contain commas) intact.
+    let mut specs: Vec<String> = Vec::new();
+    for item in raw_specs {
+        let trimmed = item.trim();
+        if let Some(rest) = trimmed.strip_prefix('@') {
+            if rest.contains(',') && !Path::new(rest).exists() {
+                for part in trimmed.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        specs.push(p.to_owned());
+                    }
+                }
+                continue;
+            }
+        }
+        specs.push(item.clone());
+    }
     if specs.is_empty() || specs.len() > 3 {
         return Err(error(
             "E_INVALID",
@@ -523,12 +532,8 @@ pub(crate) fn variants(service: &Service, args: &VariantsArgs) -> CliResult<Valu
     } else {
         Vec::new()
     };
-    let outputs = Outputs::new_with_overwrite(
-        Some(args.out.as_path()),
-        None,
-        args.overwrite,
-        &protected,
-    )?;
+    let outputs =
+        Outputs::new_with_overwrite(Some(args.out.as_path()), None, args.overwrite, &protected)?;
     let rendered = service.render_variants_grid(&args.id, mode, &candidates, args.tile)?;
     outputs.publish(&rendered.jpeg, None)?;
     Ok(json!({

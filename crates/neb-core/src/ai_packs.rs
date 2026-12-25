@@ -361,6 +361,43 @@ impl AiPackManager {
         }
     }
 
+    /// Compact fingerprint tag for preview/cache invalidation when a recipe uses ONNX semantic masks.
+    pub fn ai_semantic_mask_fingerprint_tag(
+        &self,
+        targets: &[crate::semantic_mask::SemanticMaskTarget],
+    ) -> String {
+        if targets.is_empty() {
+            return String::new();
+        }
+        let mut need_subj = false;
+        let mut need_scene = false;
+        for t in targets {
+            match t.pack_id() {
+                crate::semantic_mask::PACK_MASK_SUBJECT => need_subj = true,
+                crate::semantic_mask::PACK_MASK_SCENE => need_scene = true,
+                _ => {}
+            }
+        }
+        let mut tag = String::new();
+        if need_subj {
+            match self.resolved_runtime_and_model(crate::semantic_mask::PACK_MASK_SUBJECT) {
+                Some((_, _, _, sha)) => {
+                    tag.push_str(&format!(":ams={}", &sha[..sha.len().min(12)]))
+                }
+                None => tag.push_str(":ams=none"),
+            }
+        }
+        if need_scene {
+            match self.resolved_runtime_and_model(crate::semantic_mask::PACK_MASK_SCENE) {
+                Some((_, _, _, sha)) => {
+                    tag.push_str(&format!(":amc={}", &sha[..sha.len().min(12)]))
+                }
+                None => tag.push_str(":amc=none"),
+            }
+        }
+        tag
+    }
+
     fn system_runtime_candidate() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
@@ -833,12 +870,9 @@ impl AiPackManager {
             _ => None,
         } {
             if let Some((rt_path, load_mode, _)) = self.resolved_runtime() {
-                if let Err(err) = crate::ort_runtime::validate_mask_model(
-                    &rt_path,
-                    load_mode,
-                    &tmp,
-                    min_channels,
-                ) {
+                if let Err(err) =
+                    crate::ort_runtime::validate_mask_model(&rt_path, load_mode, &tmp, min_channels)
+                {
                     let _ = fs::remove_file(&tmp);
                     return Err(err);
                 }
@@ -886,10 +920,12 @@ impl AiPackManager {
         Ok(self.inspect_pack(spec, Some(&record), runtime_available, false))
     }
 
-    /// Removes an installed AI pack and cleans any managed AI denoise intermediate cache.
+    /// Removes an installed AI pack and cleans any managed AI intermediate cache.
     pub fn remove(&self, pack_id: &str) -> Result<AiPackView> {
         let spec = find_pack_spec(pack_id)
             .ok_or_else(|| anyhow::anyhow!("E_INVALID: Unknown AI pack '{pack_id}'"))?;
+        // Release cached ORT sessions holding file handles BEFORE removing files on Windows.
+        crate::ort_runtime::clear_session_cache();
         let pack_dir = self.packs_dir.join(spec.id);
         if pack_dir.exists() {
             fs::remove_dir_all(&pack_dir)?;
@@ -910,7 +946,6 @@ impl AiPackManager {
                 let _ = fs::remove_dir_all(&self.masks_cache_dir);
             }
         }
-        crate::ort_runtime::clear_session_cache();
         let mut registry = self.load_registry()?;
         registry.packs.remove(spec.id);
         self.save_registry(&registry)?;

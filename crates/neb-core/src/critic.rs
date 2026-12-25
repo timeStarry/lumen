@@ -227,9 +227,9 @@ fn haar_hh1_mad_sigma_plane(plane: &[f32], w: usize, h: usize) -> f64 {
         let r1 = r0 + w;
         for bx in 0..hw {
             let x0 = bx * 2;
-            let hh1 =
-                ((plane[r0 + x0] - plane[r0 + x0 + 1] - plane[r1 + x0] + plane[r1 + x0 + 1]) * 0.5)
-                    .abs();
+            let hh1 = ((plane[r0 + x0] - plane[r0 + x0 + 1] - plane[r1 + x0] + plane[r1 + x0 + 1])
+                * 0.5)
+                .abs();
             coeffs.push(hh1);
         }
     }
@@ -347,7 +347,10 @@ pub fn compute_aesthetic_signature_rgb(img: &RgbImage) -> AestheticSignature {
             break;
         }
         let deg = (bin as f64) * 10.0 + 5.0;
-        if poles.iter().any(|p| angular_diff_deg(p.hue_deg, deg) < 35.0) {
+        if poles
+            .iter()
+            .any(|p| angular_diff_deg(p.hue_deg, deg) < 35.0)
+        {
             continue;
         }
         let mc = if hue_count[bin] > 0 {
@@ -371,8 +374,9 @@ pub fn compute_aesthetic_signature_rgb(img: &RgbImage) -> AestheticSignature {
     } else {
         0.0
     };
-    let is_bimodal =
-        poles.len() >= 2 && poles[1].weight >= 0.10 && (65.0..=180.0).contains(&pole_separation_deg);
+    let is_bimodal = poles.len() >= 2
+        && poles[1].weight >= 0.10
+        && (65.0..=180.0).contains(&pole_separation_deg);
 
     // Vector cancellation ratio: 1.0 - |sum(a,b)| / sum(chroma) -> high when complementary/cluttered hues cancel out
     let cancellation_ratio = if sum_chroma > 1e-6 {
@@ -424,7 +428,11 @@ pub fn compute_aesthetic_signature_rgb(img: &RgbImage) -> AestheticSignature {
         / 8.0;
     let top_y = (grid_mean[0] + grid_mean[1] + grid_mean[2]) / 3.0;
     let bottom_y = (grid_mean[6] + grid_mean[7] + grid_mean[8]) / 3.0;
-    let min_cell = grid_mean.iter().copied().fold(f64::INFINITY, f64::min).max(0.001);
+    let min_cell = grid_mean
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .max(0.001);
     let max_cell = grid_mean.iter().copied().fold(0.001_f64, f64::max);
 
     let center_vs_border_ev = round2((center_y / border_y).log2());
@@ -845,7 +853,8 @@ pub fn evaluate_critic_with_person_mask(
         value: round4(after_sigma),
         before_value: round4(before_sigma),
         delta: round4(sigma_jump),
-        threshold: "WARN eff_iso > 2400 with shadow lift & no denoise, or sigma jump > +0.028".into(),
+        threshold: "WARN eff_iso > 2400 with shadow lift & no denoise, or sigma jump > +0.028"
+            .into(),
         message: format!(
             "Noise HH1 sigma {:.4} (before {:.4}, eff ISO {:.0})",
             after_sigma, before_sigma, eff_iso
@@ -856,7 +865,8 @@ pub fn evaluate_critic_with_person_mask(
     // Decoupled non-blocking Aesthetic Diagnostics
     let b_sig = compute_aesthetic_signature_rgb(before_rgb);
     let a_sig = compute_aesthetic_signature_rgb(after_rgb);
-    let delta_hi_p95 = round3(a_sig.spatial_light_flow.highlight_p95 - b_sig.spatial_light_flow.highlight_p95);
+    let delta_hi_p95 =
+        round3(a_sig.spatial_light_flow.highlight_p95 - b_sig.spatial_light_flow.highlight_p95);
     let delta_cb_ev = round2(
         a_sig.spatial_light_flow.center_vs_border_ev - b_sig.spatial_light_flow.center_vs_border_ev,
     );
@@ -873,7 +883,9 @@ pub fn evaluate_critic_with_person_mask(
         );
         craft -= 10;
     }
-    if a_sig.spatial_light_flow.quad_ev_span < 0.85 && a_sig.spatial_light_flow.center_vs_border_ev.abs() < 0.15 {
+    if a_sig.spatial_light_flow.quad_ev_span < 0.85
+        && a_sig.spatial_light_flow.center_vs_border_ev.abs() < 0.15
+    {
         flags.push("flat_lighting".into());
         suggestions.push(
             "Spatial light flow is flat; shape depth with subtle vignette, radial/linear mask, or local exposure separation.".into(),
@@ -887,7 +899,11 @@ pub fn evaluate_critic_with_person_mask(
         );
         craft -= 8;
     }
-    if !is_mono && !a_sig.suppress_candidate_hues.is_empty() && a_sig.hue_entropy > 3.3 && entropy_delta > 0.12 {
+    if !is_mono
+        && !a_sig.suppress_candidate_hues.is_empty()
+        && a_sig.hue_entropy > 3.3
+        && entropy_delta > 0.12
+    {
         flags.push("cluttered_palette".into());
         suggestions.push(format!(
             "Palette entropy increased; consider desaturating distracting bands ({}).",
@@ -1070,7 +1086,10 @@ pub fn inspect_regions_rgb(
     let mut crops: Vec<(RgbImage, RgbImage)> = Vec::with_capacity(specs.len());
     for spec in specs {
         let id = spec.id.trim();
-        ensure!(!id.is_empty() && id.len() <= 32, "E_INVALID: invalid inspect region id");
+        ensure!(
+            !id.is_empty() && id.len() <= 32,
+            "E_INVALID: invalid inspect region id"
+        );
         let bbox = resolve_region_box(spec, w, h)?;
         let (before_m, before_crop) = measure_region(before_rgb, bbox);
         let (after_m, after_crop) = measure_region(after_rgb, bbox);
@@ -1168,7 +1187,12 @@ pub struct PointSampleResult {
 
 /// Samples a circular/square neighborhood around normalized `(px, py)` and returns exact color metrics
 /// plus ready-to-paste `color_range` and `luma_range` mask shapes aligned with Lumen's mask engine.
-pub fn sample_point_rgb(img: &RgbImage, px: f64, py: f64, radius: f64) -> Result<PointSampleResult> {
+pub fn sample_point_rgb(
+    img: &RgbImage,
+    px: f64,
+    py: f64,
+    radius: f64,
+) -> Result<PointSampleResult> {
     ensure!(
         px.is_finite() && py.is_finite() && (0.0..=1.0).contains(&px) && (0.0..=1.0).contains(&py),
         "E_INVALID: sample point coordinates must be within 0..=1"
@@ -1324,7 +1348,11 @@ mod tests {
         recipe.tone.exposure = 1.5;
         let report = evaluate_critic(&before, &after, &recipe, &BTreeMap::new());
         assert_eq!(report.verdict, "FAIL");
-        let hi = report.checks.iter().find(|c| c.id == "highlight_clip").unwrap();
+        let hi = report
+            .checks
+            .iter()
+            .find(|c| c.id == "highlight_clip")
+            .unwrap();
         assert_eq!(hi.status, "FAIL");
         assert!(hi.delta > 40.0);
 

@@ -522,5 +522,27 @@ describe('EditRecipe helpers', () => {
     expect(resetGrain.grain.amount).toBe(0);
     expect(resetGrain.vignette.amount).toBe(0);
     expect(resetGrain.presence.orton).toBe(20);
+
+    // blendRecipes preserves all new grading sections instead of wiping them on Auto Strength drag
+    const blended = blendRecipes(
+      graded,
+      normalizeRecipe({ tone: { exposure: 0.5, contrast: 10, highlights: 0, shadows: 0, whites: 0, blacks: 0 } }),
+      0.5,
+    );
+    expect(blended.presence.dehaze).toBe(18);
+    expect(blended.calibration.blue.hue).toBe(-35);
+    expect(blended.color_grading.shadows.hue).toBe(215);
+    expect(blended.color.density).toBe(22);
+    expect(blended.vignette.amount).toBe(-18);
+    expect(blended.grain.amount).toBe(16);
+
+    // describeRecipeDiff reports distinct labels for new controls
+    expect(describeRecipeDiff(base, onlyCal).label).toBe('相机校准');
+    expect(
+      describeRecipeDiff(
+        base,
+        normalizeRecipe({ color: { vibrance: 0, saturation: 0, density: 20 } }),
+      ).label,
+    ).toBe('胶片密度');
   });
 });

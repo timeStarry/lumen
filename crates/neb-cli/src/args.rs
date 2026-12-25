@@ -200,11 +200,11 @@ pub(crate) struct VariantsArgs {
     /// Asset ID from asset.list or file.open.
     #[arg(long)]
     pub id: String,
-    /// 1 to 3 merge patch specs (JSON or @file), merged onto the saved recipe. Repeat flag or separate @files with commas.
-    #[arg(long, value_name = "JSON|@FILE", value_delimiter = ',', conflicts_with = "recipes")]
+    /// 1 to 3 merge patch specs (JSON or @file), merged onto the saved recipe. Repeat flag or pass comma-separated @file1,@file2.
+    #[arg(long, value_name = "JSON|@FILE", conflicts_with = "recipes")]
     pub patches: Vec<String>,
-    /// 1 to 3 full EditRecipe specs (JSON or @file). Repeat flag or separate @files with commas.
-    #[arg(long, value_name = "JSON|@FILE", value_delimiter = ',', conflicts_with = "patches")]
+    /// 1 to 3 full EditRecipe specs (JSON or @file). Repeat flag or pass comma-separated @file1,@file2.
+    #[arg(long, value_name = "JSON|@FILE", conflicts_with = "patches")]
     pub recipes: Vec<String>,
     /// RAW decode preference: auto, raw or embedded.
     #[arg(long, default_value = "auto")]

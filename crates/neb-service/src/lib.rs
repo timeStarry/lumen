@@ -719,12 +719,7 @@ impl Service {
             };
             let sem_ctx = neb_core::AiSemanticMaskContext {
                 ai_packs: &self.ai_packs,
-                source_fingerprint: format!(
-                    "{}:{}:{}",
-                    asset.id,
-                    asset.size,
-                    asset.modified_at
-                ),
+                source_fingerprint: format!("{}:{}:{}", asset.id, asset.size, asset.modified_at),
                 decode_source: if asset.source_key.is_none() {
                     "local"
                 } else {
@@ -785,6 +780,7 @@ impl Service {
 
     /// Resolves a candidate sandbox recipe from either a full recipe, merge patch, or numeric delta
     /// against the asset's currently saved `EditRecipe`. Returns `(resolved_recipe, clamped_fields, current_edit_hash)`.
+    #[allow(clippy::type_complexity)]
     pub fn resolve_sandbox_recipe(
         &self,
         id: &str,
@@ -841,7 +837,8 @@ impl Service {
                     build_sheet,
                 )
             } else {
-                let want_raw = source_mode != neb_core::AiProxySource::Embedded && asset.kind == "raw";
+                let want_raw =
+                    source_mode != neb_core::AiProxySource::Embedded && asset.kind == "raw";
                 let base_img = if want_raw {
                     match self.render_preview_with_mode(&asset, PreviewTier::Full, true, true) {
                         Ok(img) => img,
@@ -906,14 +903,18 @@ impl Service {
     ) -> Result<(neb_core::PointSampleResult, String), CommandError> {
         (|| -> Result<(neb_core::PointSampleResult, String)> {
             let asset = self.core.asset(id)?;
-            ensure!(asset.kind != "video", "E_UNSUPPORTED: 视频暂不支持点吸管采样");
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持点吸管采样"
+            );
             let base_edit = asset.effective_edit();
             let effective = sandbox_recipe.or(base_edit.as_ref());
             if asset.source_key.is_none() {
                 let path = self.core.local_original_path(id)?;
                 neb_core::render_point_sample(&path, effective, source_mode, px, py, radius)
             } else {
-                let base_img = self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
+                let base_img =
+                    self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
                 neb_core::render_point_sample_from_jpeg(
                     &base_img.jpeg,
                     base_img.source.clone(),
@@ -951,7 +952,8 @@ impl Service {
                     &asset.metadata,
                 )
             } else {
-                let base_img = self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
+                let base_img =
+                    self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
                 neb_core::render_variants_grid_from_jpeg(
                     &base_img.jpeg,
                     base_img.source.clone(),
@@ -2109,10 +2111,7 @@ impl Service {
             );
             let sem_ctx = neb_core::AiSemanticMaskContext {
                 ai_packs: &self.ai_packs,
-                source_fingerprint: format!(
-                    "{}:{}:{}",
-                    asset.id, asset.size, asset.modified_at
-                ),
+                source_fingerprint: format!("{}:{}:{}", asset.id, asset.size, asset.modified_at),
                 decode_source: if asset.source_key.is_none() {
                     "local"
                 } else {

@@ -186,32 +186,6 @@ float evalFilmGrainNoise(vec2 uv, float aspect, float size, float rough) {
   float n2 = (valueNoise2d(g * 2.13 + vec2(17.3, 31.7), 2u) + valueNoise2d(g * 2.13 + vec2(83.7, 19.1), 4u)) * 1.41421356;
   return n1 * (1.0 - 0.45 * r) + n2 * (0.45 * r);
 }
-vec3 applyPerceptualDehaze(vec3 c, vec3 low, float d) {
-  vec3 cc = max(c, vec3(0.0));
-  if (abs(d) <= 0.0001) return cc;
-  vec3 hdr = max(cc - vec3(1.0), vec3(0.0));
-  vec3 sc = linToSrgb(min(cc, vec3(1.0)));
-  vec3 sl = linToSrgb(clamp(low, vec3(0.0), vec3(1.0)));
-  float dcPx = min(sc.r, min(sc.g, sc.b));
-  float dcLow = min(sl.r, min(sl.g, sl.b));
-  float dy = luma709(sc) - luma709(sl);
-  float wLow = exp(-dy * dy / (2.0 * 0.08 * 0.08));
-  float dcEff = dcPx + (min(dcLow, dcPx) - dcPx) * wLow;
-  float sMax = max(sc.r, max(sc.g, sc.b));
-  if (d > 0.0) {
-    float hiGuard = 1.0 - 0.78 * smoothstep(0.68, 0.96, sMax);
-    float veil = smoothstep(0.04, 0.50, dcEff) * hiGuard;
-    float t = max(1.0 - d * 0.44 * veil, 0.40);
-    float airlight = 0.88 + 0.12 * smoothstep(0.65, 0.95, sMax);
-    vec3 o = clamp(vec3(airlight) - (vec3(airlight) - sc) / t, vec3(0.0), vec3(1.0));
-    return max(srgbToLin(o) + hdr, vec3(0.0));
-  } else {
-    float hiGuard = 1.0 - 0.60 * smoothstep(0.72, 0.98, sMax);
-    float alpha = clamp((-d) * 0.52 * hiGuard, 0.0, 0.62);
-    vec3 o = clamp(sc + (vec3(0.90) - sc) * alpha, vec3(0.0), vec3(1.0));
-    return max(srgbToLin(o) + hdr, vec3(0.0));
-  }
-}
 vec3 softRolloff(vec3 c) {
   vec3 pos = max(c, vec3(0.0));
   vec3 u = clamp((pos - vec3(0.985)) / 0.03, vec3(0.0), vec3(1.0));
@@ -243,6 +217,73 @@ vec3 oklabToLin(vec3 lab) {
    -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
    -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
   ), vec3(0.0));
+}
+vec3 oklabToLinSafe(vec3 lab) {
+  float l_ = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z;
+  float m_ = lab.x - 0.10556135 * lab.y - 0.06385417 * lab.z;
+  float s_ = lab.x - 0.08948418 * lab.y - 1.29148555 * lab.z;
+  float l3 = l_ * l_ * l_;
+  float m3 = m_ * m_ * m_;
+  float s3 = s_ * s_ * s_;
+  vec3 rgb = vec3(
+    4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3,
+   -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
+   -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
+  );
+  if (min(rgb.r, min(rgb.g, rgb.b)) >= 0.0) return rgb;
+  float lo = 0.0;
+  float hi = 1.0;
+  vec3 best = vec3(max(lab.x * lab.x * lab.x, 0.0));
+  for (int i = 0; i < 6; i++) {
+    float mid = 0.5 * (lo + hi);
+    float ml = lab.x + 0.39633778 * (lab.y * mid) + 0.21580376 * (lab.z * mid);
+    float mm = lab.x - 0.10556135 * (lab.y * mid) - 0.06385417 * (lab.z * mid);
+    float ms = lab.x - 0.08948418 * (lab.y * mid) - 1.29148555 * (lab.z * mid);
+    float ml3 = ml * ml * ml;
+    float mm3 = mm * mm * mm;
+    float ms3 = ms * ms * ms;
+    vec3 cand = vec3(
+      4.07674166 * ml3 - 3.30771159 * mm3 + 0.23096993 * ms3,
+     -1.26843800 * ml3 + 2.60975740 * mm3 - 0.34131940 * ms3,
+     -0.00419609 * ml3 - 0.70341861 * mm3 + 1.70761470 * ms3
+    );
+    if (min(cand.r, min(cand.g, cand.b)) >= 0.0) {
+      best = cand;
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return max(best, vec3(0.0));
+}
+vec3 applyPerceptualDehaze(vec3 c, vec3 low, float d) {
+  vec3 cc = max(c, vec3(0.0));
+  if (abs(d) <= 0.0001) return cc;
+  vec3 hdr = max(cc - vec3(1.0), vec3(0.0));
+  vec3 sc = linToSrgb(min(cc, vec3(1.0)));
+  vec3 sl = linToSrgb(clamp(low, vec3(0.0), vec3(1.0)));
+  float dcPx = min(sc.r, min(sc.g, sc.b));
+  float dcLow = min(sl.r, min(sl.g, sl.b));
+  float dy = luma709(sc) - luma709(sl);
+  float wLow = exp(-dy * dy / (2.0 * 0.08 * 0.08));
+  float dcEff = dcPx + (min(dcLow, dcPx) - dcPx) * wLow;
+  float sMax = max(sc.r, max(sc.g, sc.b));
+  if (d > 0.0) {
+    float hiGuard = 1.0 - 0.78 * smoothstep(0.68, 0.96, sMax);
+    float veil = smoothstep(0.04, 0.50, dcEff) * hiGuard;
+    float t = max(1.0 - d * 0.44 * veil, 0.40);
+    float airlight = 0.88 + 0.12 * smoothstep(0.65, 0.95, sMax);
+    vec3 o = clamp(vec3(airlight) - (vec3(airlight) - sc) / t, vec3(0.0), vec3(1.0));
+    vec3 res = max(srgbToLin(o) + hdr, vec3(0.0));
+    vec3 lab = linToOklab(res);
+    float cBoost = 1.0 + d * 0.16 * veil * (1.0 - smoothstep(0.14, 0.25, length(lab.yz)));
+    return oklabToLinSafe(vec3(lab.x, lab.y * cBoost, lab.z * cBoost));
+  } else {
+    float hiGuard = 1.0 - 0.60 * smoothstep(0.72, 0.98, sMax);
+    float alpha = clamp((-d) * 0.52 * hiGuard, 0.0, 0.62);
+    vec3 o = clamp(sc + (vec3(0.90) - sc) * alpha, vec3(0.0), vec3(1.0));
+    return max(srgbToLin(o) + hdr, vec3(0.0));
+  }
 }
 
 // Perceptual gamma-2.2 hue [0..360), HSV saturation [0..1], and max component [0..1]
@@ -575,8 +616,14 @@ void main() {
       float lp = clamp(pow(yc, 0.45), 0.0, 1.0);
       float midW = smoothstep(0.06, 0.24, lp) * (1.0 - smoothstep(0.76, 0.96, lp));
       float dGate = smoothstep(0.002, 0.012, abs(dog));
+      vec3 labT = linToOklab(c);
+      float chT = length(labT.yz);
+      float hT = chT > 0.00001 ? atan(labT.z, labT.y) : 0.0;
+      float skinT = (1.0 - smoothstep(0.0, 0.48, abs(hT - 0.88)))
+        * smoothstep(0.02, 0.06, chT)
+        * (1.0 - smoothstep(0.14, 0.24, chT));
       float rel = clamp(dog / max(yc, 0.04), -0.45, 0.45);
-      c *= max(1.0 + uPresence.z * 0.85 * midW * dGate * rel, 0.0);
+      c *= max(1.0 + uPresence.z * 0.85 * midW * dGate * (1.0 - 0.65 * skinT) * rel, 0.0);
     }
   }
 
@@ -595,9 +642,17 @@ void main() {
   if (uHasLumaCurve == 1) {
     vec3 cc = max(c, vec3(0.0));
     float y = luma709(cc);
-    float sy = linToSrgb1(y);
-    float tyS = texture(uCurveLut, vec2((0.5 + clamp(sy, 0.0, 1.0) * 255.0) / 256.0, 0.75)).r;
-    float target = srgbToLin1(tyS);
+    float sy = y <= 1.0 ? linToSrgb1(y) : (1.0 + (y - 1.0) * 0.415);
+    float tyS;
+    if (sy <= 1.0) {
+      tyS = texture(uCurveLut, vec2((0.5 + clamp(sy, 0.0, 1.0) * 255.0) / 256.0, 0.75)).r;
+    } else {
+      float y1 = texture(uCurveLut, vec2(255.5 / 256.0, 0.75)).r;
+      float y0 = texture(uCurveLut, vec2(254.5 / 256.0, 0.75)).r;
+      float slope = clamp((y1 - y0) * 255.0, 0.2, 2.5);
+      tyS = y1 + (sy - 1.0) * slope;
+    }
+    float target = tyS <= 1.0 ? srgbToLin1(tyS) : (1.0 + (tyS - 1.0) / 0.415);
     float cap = uLumaBlackLin > 0.0 ? (1.0 + 3.0 * smoothstep(0.0031308, 0.03, y)) : 4.0;
     float chroma = clamp((target - uLumaBlackLin) / max(y, 1e-7), 0.0, cap);
     c = max(vec3(target) + chroma * (cc - vec3(y)), vec3(0.0));
@@ -664,7 +719,7 @@ void main() {
         nl = min(nl + (-uDensity) * 0.18 * wc * (1.0 - nl), 1.0);
       }
     }
-    c = oklabToLin(vec3(nl, na, nb));
+    c = oklabToLinSafe(vec3(nl, na, nb));
   }
 
   // 6c. Parametric Local Masks (Linear / Radial / Luma Range / Color Range + local grade)
@@ -716,7 +771,7 @@ void main() {
           acc = max(acc, w);
         }
       }
-      if (uMaskAdjC[mi].w > 0.5) acc = 1.0 - acc;
+      if (!firstShape && uMaskAdjC[mi].w > 0.5) acc = 1.0 - acc;
       float alpha = clamp(acc * uMaskAdjC[mi].z, 0.0, 1.0);
       if (mi == uMaskOverlayIdx) {
         overlayMaskAlpha = alpha;
@@ -790,12 +845,31 @@ void main() {
           aOk *= satScale;
           bOk *= satScale;
         }
-        adj = oklabToLin(vec3(lab.x, aOk, bOk));
+        adj = oklabToLinSafe(vec3(lab.x, aOk, bOk));
       }
 
       if (abs(adjD.y) > 0.0001) {
         vec3 lowLoc = vec3(pow(pBlurBase, 1.0 / 0.45));
         adj = applyPerceptualDehaze(adj, lowLoc, adjD.y);
+      }
+
+      if (abs(adjD.z) > 0.0001) {
+        float yc = max(luma709(adj), 0.0001);
+        float longEdgeLoc = max(uTexSize.x, uTexSize.y);
+        vec2 midStepLoc = max(longEdgeLoc * 0.0022, 1.0) * texel;
+        float gainRatioLoc = clamp(yc / max(origLuma, 0.0001), 0.05, 16.0);
+        float yBlurLoc = (
+          luma709(sampleLinear(suv + vec2( midStepLoc.x, 0.0)))
+          + luma709(sampleLinear(suv + vec2(-midStepLoc.x, 0.0)))
+          + luma709(sampleLinear(suv + vec2(0.0,  midStepLoc.y)))
+          + luma709(sampleLinear(suv + vec2(0.0, -midStepLoc.y)))
+        ) * 0.25 * gainRatioLoc;
+        float dogLoc = yc - yBlurLoc;
+        float lpLoc = clamp(pow(yc, 0.45), 0.0, 1.0);
+        float midWLoc = smoothstep(0.06, 0.24, lpLoc) * (1.0 - smoothstep(0.76, 0.96, lpLoc));
+        float dGateLoc = smoothstep(0.002, 0.012, abs(dogLoc));
+        float relLoc = clamp(dogLoc / max(yc, 0.04), -0.45, 0.45);
+        adj *= max(1.0 + adjD.z * 0.85 * midWLoc * dGateLoc * relLoc, 0.0);
       }
 
       c = mix(c, adj, alpha);

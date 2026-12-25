@@ -30,7 +30,12 @@ fn normalize_for_prefix_compare(path: &Path) -> String {
         }
         s = s.replace('/', "\\");
     }
-    s.trim_end_matches(['\\', '/']).to_owned()
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() && !s.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn same_or_inside_path(candidate: &Path, root: &Path) -> bool {
@@ -40,6 +45,9 @@ fn same_or_inside_path(candidate: &Path, root: &Path) -> bool {
         let r = normalize_for_prefix_compare(&canon_root);
         if r.is_empty() {
             return false;
+        }
+        if !cfg!(windows) && r == "/" {
+            return c.starts_with('/');
         }
         let sep = if cfg!(windows) { '\\' } else { '/' };
         c == r || c.starts_with(&format!("{r}{sep}"))
@@ -301,9 +309,13 @@ mod tests {
         fs::write(&out_file, b"v1").unwrap();
 
         // Overwrite works outside protected roots
-        let outputs =
-            Outputs::new_with_overwrite(Some(&out_file), None, true, &[lib_dir.path().to_path_buf()])
-                .unwrap();
+        let outputs = Outputs::new_with_overwrite(
+            Some(&out_file),
+            None,
+            true,
+            &[lib_dir.path().to_path_buf()],
+        )
+        .unwrap();
         outputs.publish(b"v2", None).unwrap();
         assert_eq!(fs::read(&out_file).unwrap(), b"v2");
 

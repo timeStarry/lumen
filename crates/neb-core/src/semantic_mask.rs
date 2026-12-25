@@ -475,10 +475,10 @@ fn box_mean_2d(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
             prefix[x + 1] = prefix[x] + f64::from(row[x]);
         }
         let out_row = &mut horiz[y * w..(y + 1) * w];
-        for x in 0..w {
+        for (x, slot) in out_row.iter_mut().enumerate() {
             let x0 = x.saturating_sub(r);
             let x1 = (x + r).min(w - 1);
-            out_row[x] = ((prefix[x1 + 1] - prefix[x0]) / (x1 - x0 + 1) as f64) as f32;
+            *slot = ((prefix[x1 + 1] - prefix[x0]) / (x1 - x0 + 1) as f64) as f32;
         }
     }
 
@@ -615,7 +615,8 @@ fn run_subject_pack(
         })
         .collect();
 
-    let resized = resize_plane_bilinear(&raw_probs, out.width, out.height, ww as usize, wh as usize);
+    let resized =
+        resize_plane_bilinear(&raw_probs, out.width, out.height, ww as usize, wh as usize);
     let r_gf = ((ww.max(wh) as usize) / 48).clamp(3, 10);
     let q_subj = guided_filter_box(guide_y, &resized, ww as usize, wh as usize, r_gf, 0.004);
     let q_bg: Vec<f32> = q_subj.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect();
@@ -856,9 +857,7 @@ pub fn detect_semantic_masks_summary(
         SemanticMaskTarget::Building,
     ];
     let resolved = resolve_semantic_masks_for_targets(src, &all_targets, ctx);
-    let provider = resolved
-        .provider
-        .or_else(|| runtime.map(|(_, _, p)| p));
+    let provider = resolved.provider.or_else(|| runtime.map(|(_, _, p)| p));
 
     let targets = all_targets
         .into_iter()

@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     edit::{
-        CalibrationEdit, ColorGradingEdit, ColorWheel, EditRecipe, GrainEdit, HslEdit, MaskLayer,
-        MaskShape, VignetteEdit, WhiteBalanceEdit,
+        CalibrationEdit, ColorGradingEdit, ColorWheel, EditRecipe, GeometryEdit, GrainEdit,
+        HslEdit, MaskLayer, MaskShape, VignetteEdit, WhiteBalanceEdit,
     },
     icc::{gamut_to_linear, linear_to_gamut, KnownGamut},
     Crop,
@@ -392,7 +392,9 @@ pub fn apply_edit_recipe_with_semantic_masks(
     target_gamut: KnownGamut,
     ai_denoise: Option<&crate::denoise_ai::AiDenoiseContext<'_>>,
     pre_ai_denoise: Option<&PrecomputedAiDenoise<'_>>,
-    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
+    semantic_masks: Option<
+        &BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>,
+    >,
 ) -> RgbImage {
     if recipe.is_identity() && source_gamut == target_gamut {
         return src.clone();
@@ -735,8 +737,7 @@ pub fn apply_edit_recipe_with_semantic_masks(
                 if density.abs() > 1e-4 {
                     let c2 = a.hypot(b);
                     let wc = smoothstep(0.025, 0.16, c2);
-                    let wl = smoothstep(0.12, 0.38, l)
-                        * (1.0 - 0.35 * smoothstep(0.85, 0.98, l));
+                    let wl = smoothstep(0.12, 0.38, l) * (1.0 - 0.35 * smoothstep(0.85, 0.98, l));
                     if density > 0.0 {
                         let skin_atten = 1.0 - 0.65 * skin_w;
                         l = (l * (1.0 - density * 0.32 * wc * wl * skin_atten)).max(0.0);
@@ -774,6 +775,7 @@ pub fn apply_edit_recipe_with_semantic_masks(
             height,
             crop,
             orient_aspect,
+            &recipe.geometry,
             &recipe.masks,
             semantic_masks,
         );
@@ -946,16 +948,60 @@ fn apply_hsl_mixer(buf: &mut [f32], width: usize, hsl: &HslEdit) {
     });
 }
 
+/// Maps a post-geometry oriented normalized coordinate `(nx, ny)` back to pre-geometry
+/// source normalized coordinates `(sx, sy)` so ONNX semantic masks computed on the source frame
+/// stay pixel-aligned under `rotate_90`, `flip_h`, `flip_v`, and free straighten `angle`.
+#[inline]
+fn oriented_to_source_uv(
+    nx: f32,
+    ny: f32,
+    orient_aspect: f32,
+    geom: &GeometryEdit,
+) -> Option<(f32, f32)> {
+    let (mut rx, mut ry) = if geom.angle.abs() > 1e-4 {
+        let rad = (-geom.angle as f32).to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        let dx = (nx - 0.5) * orient_aspect;
+        let dy = ny - 0.5;
+        let ux = dx * cos_a - dy * sin_a;
+        let uy = dx * sin_a + dy * cos_a;
+        (ux / orient_aspect.max(1e-4) + 0.5, uy + 0.5)
+    } else {
+        (nx, ny)
+    };
+    if geom.flip_h {
+        rx = 1.0 - rx;
+    }
+    if geom.flip_v {
+        ry = 1.0 - ry;
+    }
+    let (sx, sy) = match geom.rotate_90 {
+        90 => (ry, 1.0 - rx),
+        180 => (1.0 - rx, 1.0 - ry),
+        270 => (1.0 - ry, rx),
+        _ => (rx, ry),
+    };
+    if (0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy) {
+        Some((sx, sy))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_mask_shape(
     shape: &MaskShape,
     nx: f32,
     ny: f32,
     orient_aspect: f32,
+    geometry: &GeometryEdit,
     px_r: f32,
     px_g: f32,
     px_b: f32,
-    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
+    semantic_masks: Option<
+        &BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>,
+    >,
 ) -> f32 {
     let raw = match shape {
         MaskShape::Linear { x0, y0, x1, y1, .. } => {
@@ -1045,7 +1091,10 @@ fn eval_mask_shape(
             let Some(map) = semantic_masks.and_then(|m| m.get(target.as_str())) else {
                 return 0.0;
             };
-            let p = map.sample_bilinear(nx, ny);
+            let Some((sx, sy)) = oriented_to_source_uv(nx, ny, orient_aspect, geometry) else {
+                return 0.0;
+            };
+            let p = map.sample_bilinear(sx, sy);
             let ft = (*feather as f32).clamp(0.0, 1.0);
             if ft >= 0.99 {
                 p
@@ -1069,16 +1118,20 @@ fn eval_mask_shape(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_mask_layer(
     layer: &MaskLayer,
     nx: f32,
     ny: f32,
     orient_aspect: f32,
+    geometry: &GeometryEdit,
     px_r: f32,
     px_g: f32,
     px_b: f32,
-    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
+    semantic_masks: Option<
+        &BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>,
+    >,
 ) -> f32 {
     let mut acc = 0.0_f32;
     for (idx, shape) in layer.shapes.iter().enumerate() {
@@ -1087,6 +1140,7 @@ fn eval_mask_layer(
             nx,
             ny,
             orient_aspect,
+            geometry,
             px_r,
             px_g,
             px_b,
@@ -1126,14 +1180,18 @@ fn local_wb_gains(temp: f32, tint: f32) -> [f32; 3] {
 }
 
 /// Evaluates all enabled local adjustment mask layers in linear light.
+#[allow(clippy::too_many_arguments)]
 fn apply_local_masks(
     buf: &mut [f32],
     width: usize,
     height: usize,
     crop: Crop,
     orient_aspect: f32,
+    geometry: &GeometryEdit,
     masks: &[MaskLayer],
-    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
+    semantic_masks: Option<
+        &BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>,
+    >,
 ) {
     let active: Vec<&MaskLayer> = masks.iter().filter(|m| m.is_render_active()).collect();
     if active.is_empty() || width == 0 || height == 0 {
@@ -1218,6 +1276,7 @@ fn apply_local_masks(
                     nx,
                     ny,
                     orient_aspect,
+                    geometry,
                     r,
                     g,
                     b,
@@ -1315,7 +1374,8 @@ fn apply_local_masks(
                         let u = (x as f32 + 0.5) * inv_w;
                         let v = (y as f32 + 0.5) * inv_h;
                         let low = pyr.sample(u, v);
-                        let [nr, ng, nb] = apply_perceptual_dehaze(ar, ag, ab, low, loc_dehaze, 1.0);
+                        let [nr, ng, nb] =
+                            apply_perceptual_dehaze(ar, ag, ab, low, loc_dehaze, 1.0);
                         ar = nr;
                         ag = ng;
                         ab = nb;
@@ -1647,7 +1707,11 @@ fn apply_perceptual_dehaze(
     if d.abs() <= 1e-4 {
         return [cr, cg, cb];
     }
-    let (hdr_r, hdr_g, hdr_b) = ((cr - 1.0).max(0.0), (cg - 1.0).max(0.0), (cb - 1.0).max(0.0));
+    let (hdr_r, hdr_g, hdr_b) = (
+        (cr - 1.0).max(0.0),
+        (cg - 1.0).max(0.0),
+        (cb - 1.0).max(0.0),
+    );
     let (sc_r, sc_g, sc_b) = (
         linear_to_srgb_1(cr.min(1.0)),
         linear_to_srgb_1(cg.min(1.0)),
@@ -1749,9 +1813,16 @@ fn sample_curve_ext(lut: &[f32; 256], u: f32) -> f32 {
 
 #[inline]
 fn apply_luma_curve(rgb: [f32; 3], lut: &[f32; 256], black: f32) -> [f32; 3] {
-    let c = rgb.map(|x| if x.is_nan() { 0.0 } else { x.clamp(0.0, 65504.0) });
+    let c = rgb.map(|x| {
+        if x.is_nan() {
+            0.0
+        } else {
+            x.clamp(0.0, 65504.0)
+        }
+    });
     let y = luma_709(c[0], c[1], c[2]);
-    let target = srgb_to_linear_ext(sample_curve_ext(lut, linear_to_srgb_ext(y))).clamp(0.0, 65504.0);
+    let target =
+        srgb_to_linear_ext(sample_curve_ext(lut, linear_to_srgb_ext(y))).clamp(0.0, 65504.0);
     let cap = if black > 0.0 {
         1.0 + 3.0 * smoothstep(0.0031308, 0.03, y)
     } else {
@@ -1885,13 +1956,7 @@ fn apply_color_grading(buf: &mut [f32], width: usize, cg: &ColorGradingEdit) {
     });
 }
 
-fn apply_orton_glow(
-    buf: &mut [f32],
-    width: usize,
-    height: usize,
-    pyr: &LowFreqPyramid,
-    amt: f32,
-) {
+fn apply_orton_glow(buf: &mut [f32], width: usize, height: usize, pyr: &LowFreqPyramid, amt: f32) {
     let fw = width.max(1) as f32;
     let fh = height.max(1) as f32;
     par_rows_mut(buf, width * 3, |y, row| {
@@ -2019,8 +2084,16 @@ fn apply_vignette(buf: &mut [f32], w: usize, h: usize, vig: &VignetteEdit) {
     let hp_str = (vig.highlight_protect / 100.0) as f32;
     let aspect = (w as f32) / (h as f32).max(1.0);
     let (sx, sy) = if rnd > 0.0 {
-        let sx = if aspect >= 1.0 { 1.0 + (aspect - 1.0) * rnd } else { 1.0 };
-        let sy = if aspect < 1.0 { 1.0 + (1.0 / aspect - 1.0) * rnd } else { 1.0 };
+        let sx = if aspect >= 1.0 {
+            1.0 + (aspect - 1.0) * rnd
+        } else {
+            1.0
+        };
+        let sy = if aspect < 1.0 {
+            1.0 + (1.0 / aspect - 1.0) * rnd
+        } else {
+            1.0
+        };
         (sx, sy)
     } else {
         (1.0, 1.0)
@@ -2574,7 +2647,7 @@ pub fn analyze_rgb_image(rgb: &RgbImage, metadata: &BTreeMap<String, String>) ->
         .filter(|v| v.is_finite() && *v > 0.0);
 
     let mut luma_hist_16 = [0.0_f64; 16];
-    for (b16, chunk) in luma_hist.chunks_exact(16).enumerate() {
+    for (b16, chunk) in luma_hist.as_chunks::<16>().0.iter().enumerate() {
         let sum: u64 = chunk.iter().sum();
         luma_hist_16[b16] = ((sum as f64) / n * 10_000.0).round() / 100.0;
     }
@@ -2598,7 +2671,7 @@ pub fn analyze_rgb_image(rgb: &RgbImage, metadata: &BTreeMap<String, String>) ->
 
 /// Paints desktop-matching highlight (red) and shadow (blue) clipping indicators onto sRGB pixels.
 pub(crate) fn apply_clip_overlay_srgb(rgb: &mut RgbImage) {
-    for px in rgb.as_mut().chunks_exact_mut(3) {
+    for px in rgb.as_mut().as_chunks_mut::<3>().0 {
         if px[0] >= 253 || px[1] >= 253 || px[2] >= 253 {
             px[0] = 237;
             px[1] = 76;
@@ -2657,7 +2730,9 @@ pub(crate) fn apply_mask_overlay_srgb_with_semantic(
     src_h: usize,
     recipe: &EditRecipe,
     selector: &str,
-    semantic_masks: Option<&BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>>,
+    semantic_masks: Option<
+        &BTreeMap<String, std::sync::Arc<crate::semantic_mask::SemanticMaskMap>>,
+    >,
 ) -> Vec<String> {
     let sel = selector.trim();
     let targets: Vec<&MaskLayer> = if sel.eq_ignore_ascii_case("all") {
@@ -2720,6 +2795,7 @@ pub(crate) fn apply_mask_overlay_srgb_with_semantic(
                     nx,
                     ny,
                     orient_aspect,
+                    &recipe.geometry,
                     lr,
                     lg,
                     lb,
@@ -2952,14 +3028,16 @@ mod tests {
         };
         let m = calibration_matrix(&cal);
         // White point invariance: each row sums to 1.0
-        for row in 0..3 {
-            let sum = m[row][0] + m[row][1] + m[row][2];
+        for (row, vals) in m.iter().enumerate() {
+            let sum = vals[0] + vals[1] + vals[2];
             assert!((sum - 1.0).abs() < 1e-5, "row {row} sum = {sum}");
         }
         // Neutral mid-gray stays neutral under primary calibration
         let gray = RgbImage::from_pixel(8, 8, Rgb([140, 140, 140]));
-        let mut recipe = EditRecipe::default();
-        recipe.calibration = cal.clone();
+        let recipe = EditRecipe {
+            calibration: cal.clone(),
+            ..Default::default()
+        };
         let out_gray = apply_edit_recipe(&gray, &recipe, KnownGamut::Srgb, KnownGamut::Srgb);
         let p = out_gray.get_pixel(4, 4);
         assert!(
@@ -2973,7 +3051,11 @@ mod tests {
         let blue = RgbImage::from_pixel(8, 8, Rgb([40, 80, 210]));
         let out_blue = apply_edit_recipe(&blue, &recipe, KnownGamut::Srgb, KnownGamut::Srgb);
         let pb = out_blue.get_pixel(4, 4);
-        assert!(pb[1] > 80, "expected blue->cyan shift (G > 80), got {:?}", pb);
+        assert!(
+            pb[1] > 80,
+            "expected blue->cyan shift (G > 80), got {:?}",
+            pb
+        );
     }
 
     #[test]
@@ -2986,5 +3068,68 @@ mod tests {
         // Without clip-safe rolloff, highlights=-60 pulls sRGB 255 down to ~195 muddy gray.
         // With 8-bit clip-safe rolloff, saturated white stays clean (>= 225).
         assert!(p[0] >= 225, "clipped white turned muddy gray: {:?}", p);
+    }
+
+    #[test]
+    fn semantic_mask_aligns_after_rotate_90_and_flip() {
+        // Source 40x20: top half (y < 10) is masked (255), bottom half is unmasked (0)
+        let src = RgbImage::from_pixel(40, 20, Rgb([140, 140, 140]));
+        let mut mask_data = vec![0u8; 40 * 20];
+        for y in 0..10 {
+            for x in 0..40 {
+                mask_data[y * 40 + x] = 255;
+            }
+        }
+        let mut maps = BTreeMap::new();
+        maps.insert(
+            "sky".to_owned(),
+            std::sync::Arc::new(crate::semantic_mask::SemanticMaskMap {
+                width: 40,
+                height: 20,
+                data: mask_data,
+            }),
+        );
+        // Rotate 90 CW: source top half (sy < 0.5) moves to destination RIGHT half (nx > 0.5)
+        let mut recipe = EditRecipe::default();
+        recipe.geometry.rotate_90 = 90;
+        recipe.masks.push(MaskLayer {
+            id: "m1".into(),
+            name: "sky".into(),
+            enabled: true,
+            invert: false,
+            opacity: 100.0,
+            shapes: vec![MaskShape::Semantic {
+                op: "add".into(),
+                invert: false,
+                target: "sky".into(),
+                feather: 0.1,
+            }],
+            adjustments: crate::MaskAdjustments {
+                exposure: -2.0,
+                ..Default::default()
+            },
+        });
+        let out = apply_edit_recipe_with_semantic_masks(
+            &src,
+            &recipe,
+            KnownGamut::Srgb,
+            KnownGamut::Srgb,
+            None,
+            None,
+            Some(&maps),
+        );
+        assert_eq!((out.width(), out.height()), (20, 40));
+        // Destination right half (x=16, y=20) corresponds to source top half -> darkened
+        assert!(
+            out.get_pixel(16, 20).0[0] < 90,
+            "got {:?}",
+            out.get_pixel(16, 20)
+        );
+        // Destination left half (x=3, y=20) corresponds to source bottom half -> untouched ~140
+        assert!(
+            out.get_pixel(3, 20).0[0] >= 135,
+            "got {:?}",
+            out.get_pixel(3, 20)
+        );
     }
 }

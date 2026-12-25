@@ -1211,12 +1211,34 @@ pub fn preview_with_edit_ai(
                     decode_source: decode_src,
                     allow_compute: true,
                 };
-                let edited = pipeline::apply_edit_recipe_with_ai(
+                let sem_targets = recipe.referenced_semantic_targets();
+                let sem_res = if !sem_targets.is_empty() {
+                    let sctx = crate::semantic_mask::AiSemanticMaskContext {
+                        ai_packs: packs,
+                        source_fingerprint: source_fp.clone(),
+                        decode_source: decode_src,
+                        allow_compute: matches!(tier, PreviewTier::P2560 | PreviewTier::Full),
+                    };
+                    Some(crate::semantic_mask::resolve_semantic_masks_for_targets(
+                        &working_rgb,
+                        &sem_targets,
+                        &sctx,
+                    ))
+                } else {
+                    None
+                };
+                let sem_opt = sem_res
+                    .as_ref()
+                    .filter(|r| !r.maps.is_empty())
+                    .map(|r| &r.maps);
+                let edited = pipeline::apply_edit_recipe_with_semantic_masks(
                     &working_rgb,
                     recipe,
                     src_gamut,
                     src_gamut,
                     Some(&sr_ai_ctx),
+                    None,
+                    sem_opt,
                 );
                 let frame = RenderedFrame {
                     image: DynamicImage::ImageRgb8(edited),
@@ -1289,8 +1311,35 @@ pub fn preview_with_edit_ai(
         // Never trigger cold ONNX denoise on gallery small thumbnails while scrolling.
         allow_compute: matches!(tier, PreviewTier::P2560 | PreviewTier::Full),
     });
-    let edited =
-        pipeline::apply_edit_recipe_with_ai(&rgb, recipe, src_gamut, src_gamut, ai_ctx.as_ref());
+    let sem_targets = recipe.referenced_semantic_targets();
+    let sem_res = if let Some(packs) = ai_packs.filter(|_| !sem_targets.is_empty()) {
+        let sctx = crate::semantic_mask::AiSemanticMaskContext {
+            ai_packs: packs,
+            source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+            decode_source,
+            allow_compute: matches!(tier, PreviewTier::P2560 | PreviewTier::Full),
+        };
+        Some(crate::semantic_mask::resolve_semantic_masks_for_targets(
+            &rgb,
+            &sem_targets,
+            &sctx,
+        ))
+    } else {
+        None
+    };
+    let sem_opt = sem_res
+        .as_ref()
+        .filter(|r| !r.maps.is_empty())
+        .map(|r| &r.maps);
+    let edited = pipeline::apply_edit_recipe_with_semantic_masks(
+        &rgb,
+        recipe,
+        src_gamut,
+        src_gamut,
+        ai_ctx.as_ref(),
+        None,
+        sem_opt,
+    );
     frame.image = DynamicImage::ImageRgb8(edited);
     if let Some(crop) = recipe.geometry.crop {
         frame.coordinate_mapping.crop = crop;
@@ -1969,7 +2018,12 @@ fn finish_ai_proxy_from_rgb(
             ..EditRecipe::default()
         };
         if !geom_only.is_identity() {
-            pipeline::apply_edit_recipe(&full_rgb, &geom_only, src_gamut, crate::icc::KnownGamut::Srgb)
+            pipeline::apply_edit_recipe(
+                &full_rgb,
+                &geom_only,
+                src_gamut,
+                crate::icc::KnownGamut::Srgb,
+            )
         } else if src_gamut != crate::icc::KnownGamut::Srgb {
             let mut converted = full_rgb.clone();
             crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
@@ -1981,7 +2035,10 @@ fn finish_ai_proxy_from_rgb(
     let person_for_critic = effective
         .filter(|r| r.geometry.is_identity())
         .and_then(|_| resolved_semantic_maps.get("person").map(|m| m.as_ref()));
-    let critic = match (effective.filter(|r| !r.is_identity()), aligned_orig.as_ref()) {
+    let critic = match (
+        effective.filter(|r| !r.is_identity()),
+        aligned_orig.as_ref(),
+    ) {
         (Some(recipe), Some(orig)) => Some(crate::critic::evaluate_critic_with_person_mask(
             orig,
             &after_full,
@@ -2199,7 +2256,12 @@ fn finish_inspect_regions_from_rgb(
             geometry: recipe.geometry.clone(),
             ..EditRecipe::default()
         };
-        pipeline::apply_edit_recipe(&full_rgb, &geom_only, src_gamut, crate::icc::KnownGamut::Srgb)
+        pipeline::apply_edit_recipe(
+            &full_rgb,
+            &geom_only,
+            src_gamut,
+            crate::icc::KnownGamut::Srgb,
+        )
     } else if src_gamut != crate::icc::KnownGamut::Srgb {
         let mut converted = full_rgb;
         crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
@@ -3317,24 +3379,67 @@ pub(crate) fn render_edited_rgb_for_export_ai(
                     orig_1x: &orig_rgb,
                     clean_1x: o.clean_rgb.as_ref(),
                 });
-            let edited = pipeline::apply_edit_recipe_full(
+            let sem_targets = recipe.referenced_semantic_targets();
+            let sem_res = if let Some(packs) = ai_packs.filter(|_| !sem_targets.is_empty()) {
+                let sctx = crate::semantic_mask::AiSemanticMaskContext {
+                    ai_packs: packs,
+                    source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+                    decode_source,
+                    allow_compute: true,
+                };
+                Some(crate::semantic_mask::resolve_semantic_masks_for_targets(
+                    &orig_rgb,
+                    &sem_targets,
+                    &sctx,
+                ))
+            } else {
+                None
+            };
+            let sem_opt = sem_res
+                .as_ref()
+                .filter(|r| !r.maps.is_empty())
+                .map(|r| &r.maps);
+            let edited = pipeline::apply_edit_recipe_with_semantic_masks(
                 sr_img.as_ref(),
                 recipe,
                 source_gamut,
                 target_gamut,
                 None,
                 pre_pair.as_ref(),
+                sem_opt,
             );
             drop(pre_denoise_outcome);
             drop(orig_rgb);
             edited
         } else {
-            pipeline::apply_edit_recipe_with_ai(
+            let sem_targets = recipe.referenced_semantic_targets();
+            let sem_res = if let Some(packs) = ai_packs.filter(|_| !sem_targets.is_empty()) {
+                let sctx = crate::semantic_mask::AiSemanticMaskContext {
+                    ai_packs: packs,
+                    source_fingerprint: crate::denoise_ai::fingerprint_for_path(path),
+                    decode_source,
+                    allow_compute: true,
+                };
+                Some(crate::semantic_mask::resolve_semantic_masks_for_targets(
+                    &orig_rgb,
+                    &sem_targets,
+                    &sctx,
+                ))
+            } else {
+                None
+            };
+            let sem_opt = sem_res
+                .as_ref()
+                .filter(|r| !r.maps.is_empty())
+                .map(|r| &r.maps);
+            pipeline::apply_edit_recipe_with_semantic_masks(
                 &orig_rgb,
                 recipe,
                 source_gamut,
                 target_gamut,
                 ai_denoise_ctx.as_ref(),
+                None,
+                sem_opt,
             )
         }
     } else {

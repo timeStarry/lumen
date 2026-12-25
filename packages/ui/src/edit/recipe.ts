@@ -1450,10 +1450,25 @@ export function blendRecipes(
       whites: Math.round(lerp(base.tone.whites, target.tone.whites)),
       blacks: Math.round(lerp(base.tone.blacks, target.tone.blacks)),
     },
+    presence: { ...base.presence },
     curve: t >= 0.05 ? target.curve : base.curve,
+    calibration: {
+      shadow_tint: base.calibration.shadow_tint,
+      red: { ...base.calibration.red },
+      green: { ...base.calibration.green },
+      blue: { ...base.calibration.blue },
+    },
+    color_grading: {
+      shadows: { ...base.color_grading.shadows },
+      midtones: { ...base.color_grading.midtones },
+      highlights: { ...base.color_grading.highlights },
+      balance: base.color_grading.balance,
+      blending: base.color_grading.blending,
+    },
     color: {
       vibrance: Math.round(lerp(base.color.vibrance, target.color.vibrance)),
       saturation: Math.round(lerp(base.color.saturation, target.color.saturation)),
+      density: base.color.density ?? 0,
     },
     hsl: base.hsl,
     masks: base.masks,
@@ -1465,6 +1480,8 @@ export function blendRecipes(
       sharpness: Math.round(lerp(base.detail.sharpness, target.detail.sharpness)),
       sharpness_mask: Math.round(lerp(base.detail.sharpness_mask, target.detail.sharpness_mask)),
     },
+    vignette: { ...base.vignette },
+    grain: { ...base.grain },
     super_res: { ...base.super_res },
   });
 }
@@ -1511,12 +1528,18 @@ export function diffChangedSections(prevRaw: EditRecipe, nextRaw: EditRecipe): E
   if (JSON.stringify(prev.geometry) !== JSON.stringify(next.geometry)) changed.push('geometry');
   if (JSON.stringify(prev.wb) !== JSON.stringify(next.wb)) changed.push('wb');
   if (JSON.stringify(prev.tone) !== JSON.stringify(next.tone)) changed.push('tone');
+  if (JSON.stringify(prev.presence) !== JSON.stringify(next.presence)) changed.push('presence');
   if (JSON.stringify(prev.curve) !== JSON.stringify(next.curve)) changed.push('curve');
+  if (JSON.stringify(prev.calibration) !== JSON.stringify(next.calibration)) changed.push('calibration');
+  if (JSON.stringify(prev.color_grading) !== JSON.stringify(next.color_grading)) changed.push('color_grading');
   if (JSON.stringify(prev.color) !== JSON.stringify(next.color)) changed.push('color');
   if (JSON.stringify(prev.hsl) !== JSON.stringify(next.hsl)) changed.push('hsl');
   if (JSON.stringify(prev.masks) !== JSON.stringify(next.masks)) changed.push('masks');
   if (JSON.stringify(prev.detail) !== JSON.stringify(next.detail)) changed.push('detail');
+  if (JSON.stringify(prev.vignette) !== JSON.stringify(next.vignette)) changed.push('vignette');
+  if (JSON.stringify(prev.grain) !== JSON.stringify(next.grain)) changed.push('grain');
   if (JSON.stringify(prev.optics) !== JSON.stringify(next.optics)) changed.push('optics');
+  if (JSON.stringify(prev.super_res) !== JSON.stringify(next.super_res)) changed.push('super_res');
   return changed;
 }
 
@@ -1541,7 +1564,16 @@ export function pruneAutoMetaForDiff(
   if (!prevMeta) return undefined;
   if (isIdentityRecipe(nextRecipe)) return undefined;
   const touched = diffChangedSections(prevRecipe, nextRecipe).filter(
-    (sec) => sec !== 'curve' && sec !== 'hsl' && sec !== 'masks',
+    (sec) =>
+      sec !== 'curve' &&
+      sec !== 'hsl' &&
+      sec !== 'masks' &&
+      sec !== 'presence' &&
+      sec !== 'calibration' &&
+      sec !== 'color_grading' &&
+      sec !== 'vignette' &&
+      sec !== 'grain' &&
+      sec !== 'super_res',
   );
   if (touched.length === 0) return prevMeta;
   const touchedSet = new Set<EditSection>(touched);
@@ -1638,6 +1670,26 @@ export function describeRecipeDiff(
     changed.push({ key: 'color.vibrance', label: '自然饱和度', detail: fmtSigned(next.color.vibrance) });
   if (Math.abs(prev.color.saturation - next.color.saturation) > 0.5)
     changed.push({ key: 'color.saturation', label: '饱和度', detail: fmtSigned(next.color.saturation) });
+  if (Math.abs((prev.color.density ?? 0) - (next.color.density ?? 0)) > 0.5)
+    changed.push({ key: 'color.density', label: '胶片密度', detail: fmtSigned(next.color.density ?? 0) });
+
+  if (Math.abs(prev.presence.dehaze - next.presence.dehaze) > 0.5)
+    changed.push({ key: 'presence.dehaze', label: '去雾', detail: fmtSigned(next.presence.dehaze) });
+  if (Math.abs(prev.presence.clarity - next.presence.clarity) > 0.5)
+    changed.push({ key: 'presence.clarity', label: '清晰度', detail: fmtSigned(next.presence.clarity) });
+  if (Math.abs(prev.presence.texture - next.presence.texture) > 0.5)
+    changed.push({ key: 'presence.texture', label: '纹理', detail: fmtSigned(next.presence.texture) });
+  if (Math.abs(prev.presence.orton - next.presence.orton) > 0.5)
+    changed.push({ key: 'presence.orton', label: '柔光', detail: `${Math.round(next.presence.orton)}` });
+
+  if (JSON.stringify(prev.color_grading) !== JSON.stringify(next.color_grading))
+    changed.push({ key: 'color_grading', label: '色彩分级' });
+  if (JSON.stringify(prev.calibration) !== JSON.stringify(next.calibration))
+    changed.push({ key: 'calibration', label: '相机校准' });
+  if (JSON.stringify(prev.vignette) !== JSON.stringify(next.vignette))
+    changed.push({ key: 'vignette', label: '光学暗角', detail: fmtSigned(next.vignette.amount) });
+  if (JSON.stringify(prev.grain) !== JSON.stringify(next.grain))
+    changed.push({ key: 'grain', label: '胶片颗粒', detail: `${Math.round(next.grain.amount)}` });
 
   if (JSON.stringify(prev.hsl) !== JSON.stringify(next.hsl)) {
     const activeColors = HSL_COLORS.filter(({ key }) => !isHslChannelIdentity(next.hsl[key]));
