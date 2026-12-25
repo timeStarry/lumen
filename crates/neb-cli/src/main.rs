@@ -133,6 +133,9 @@ fn execute(service: &Service, action: Action, params: Value) -> CliResult<Option
             ai_proxy::contact_sheet(service, &ids, tile, &out)?
         }
         Action::AiContext { options, out_dir } => ai_proxy::context(service, &options, &out_dir)?,
+        Action::Inspect(args) => ai_proxy::inspect(service, &args)?,
+        Action::Sample(args) => ai_proxy::sample(service, &args)?,
+        Action::Variants(args) => ai_proxy::variants(service, &args)?,
         Action::Auto {
             id,
             actions,

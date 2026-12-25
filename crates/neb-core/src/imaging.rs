@@ -1640,6 +1640,35 @@ pub fn render_ai_proxy_from_jpeg(
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
 ) -> Result<AiProxyRender> {
+    render_ai_proxy_from_jpeg_ext(
+        jpeg,
+        source_kind,
+        base_edit,
+        sandbox_edit,
+        profile,
+        compare_before,
+        false,
+        None,
+        false,
+        metadata,
+        focus_center,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_ai_proxy_from_jpeg_ext(
+    jpeg: &[u8],
+    source_kind: impl Into<String>,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    compare_before: bool,
+    compare_original: bool,
+    show_mask: Option<&str>,
+    clip_overlay: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+) -> Result<AiProxyRender> {
     let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
     reader.limits(image_limits());
     let mut decoder = reader
@@ -1660,6 +1689,9 @@ pub fn render_ai_proxy_from_jpeg(
         sandbox_edit,
         profile,
         compare_before,
+        compare_original,
+        show_mask,
+        clip_overlay,
         metadata,
         focus_center,
     )
@@ -1703,6 +1735,10 @@ pub struct AiProxyRender {
     pub detail_crop_jpeg: Option<Vec<u8>>,
     pub detail_crop_size: Option<(u32, u32)>,
     pub analysis: ImageAnalysis,
+    /// Relative-delta physical Critic + decoupled aesthetic diagnostics (geometry-aligned original vs graded).
+    pub critic: Option<crate::critic::CriticReport>,
+    /// Mask IDs rendered in ruby overlay when `show_mask` was requested.
+    pub shown_masks: Vec<String>,
     /// Actual decode pipeline used for the base pixels (`raw_demosaic`, `embedded_jpeg`, `embedded_fallback`, `raster`, etc.).
     pub source_kind: String,
 }
@@ -1718,6 +1754,35 @@ pub fn render_ai_proxy(
     profile: AiProxyProfile,
     source_mode: crate::pipeline::AiProxySource,
     compare_before: bool,
+    metadata: &BTreeMap<String, String>,
+    focus_center: Option<(f64, f64)>,
+) -> Result<AiProxyRender> {
+    render_ai_proxy_ext(
+        path,
+        base_edit,
+        sandbox_edit,
+        profile,
+        source_mode,
+        compare_before,
+        false,
+        None,
+        false,
+        metadata,
+        focus_center,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_ai_proxy_ext(
+    path: &Path,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    profile: AiProxyProfile,
+    source_mode: crate::pipeline::AiProxySource,
+    compare_before: bool,
+    compare_original: bool,
+    show_mask: Option<&str>,
+    clip_overlay: bool,
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
 ) -> Result<AiProxyRender> {
@@ -1747,6 +1812,9 @@ pub fn render_ai_proxy(
         sandbox_edit,
         profile,
         compare_before,
+        compare_original,
+        show_mask,
+        clip_overlay,
         metadata,
         focus_center,
     )
@@ -1761,11 +1829,16 @@ fn finish_ai_proxy_from_rgb(
     sandbox_edit: Option<&EditRecipe>,
     profile: AiProxyProfile,
     compare_before: bool,
+    compare_original: bool,
+    show_mask: Option<&str>,
+    clip_overlay: bool,
     metadata: &BTreeMap<String, String>,
     focus_center: Option<(f64, f64)>,
 ) -> Result<AiProxyRender> {
+    let src_w = full_rgb.width() as usize;
+    let src_h = full_rgb.height() as usize;
     let effective = sandbox_edit.or(base_edit);
-    let after_full = if let Some(recipe) = effective.filter(|r| !r.is_identity()) {
+    let mut after_full = if let Some(recipe) = effective.filter(|r| !r.is_identity()) {
         pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
     } else if src_gamut != crate::icc::KnownGamut::Srgb {
         let mut converted = full_rgb.clone();
@@ -1776,6 +1849,38 @@ fn finish_ai_proxy_from_rgb(
     };
 
     let analysis = pipeline::analyze_rgb_image(&after_full, metadata);
+
+    // Geometry-aligned original frame for relative-delta Physical Critic + Aesthetic Diagnostics
+    let aligned_orig = effective.filter(|r| !r.is_identity()).map(|recipe| {
+        let geom_only = EditRecipe {
+            geometry: recipe.geometry.clone(),
+            ..EditRecipe::default()
+        };
+        if !geom_only.is_identity() {
+            pipeline::apply_edit_recipe(&full_rgb, &geom_only, src_gamut, crate::icc::KnownGamut::Srgb)
+        } else if src_gamut != crate::icc::KnownGamut::Srgb {
+            let mut converted = full_rgb.clone();
+            crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+            converted
+        } else {
+            full_rgb.clone()
+        }
+    });
+    let critic = match (effective.filter(|r| !r.is_identity()), aligned_orig.as_ref()) {
+        (Some(recipe), Some(orig)) => {
+            Some(crate::critic::evaluate_critic(orig, &after_full, recipe, metadata))
+        }
+        _ => None,
+    };
+
+    let shown_masks = if let (Some(sel), Some(recipe)) = (show_mask, effective) {
+        pipeline::apply_mask_overlay_srgb(&mut after_full, src_w, src_h, recipe, sel)
+    } else {
+        Vec::new()
+    };
+    if clip_overlay {
+        pipeline::apply_clip_overlay_srgb(&mut after_full);
+    }
 
     let (detail_crop_jpeg, detail_crop_size) = if profile == AiProxyProfile::AiDetail {
         let w = after_full.width();
@@ -1797,7 +1902,18 @@ fn finish_ai_proxy_from_rgb(
         (None, None)
     };
 
-    let main_rgb = if compare_before {
+    let main_rgb = if compare_original {
+        let orig_srgb = if let Some(orig) = aligned_orig {
+            orig
+        } else if src_gamut != crate::icc::KnownGamut::Srgb {
+            let mut converted = full_rgb;
+            crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+            converted
+        } else {
+            full_rgb
+        };
+        pipeline::render_before_after_sprite(&orig_srgb, &after_full, profile.max_edge())
+    } else if compare_before {
         let before_srgb = if let Some(recipe) = base_edit.filter(|r| !r.is_identity()) {
             pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
         } else if src_gamut != crate::icc::KnownGamut::Srgb {
@@ -1824,7 +1940,337 @@ fn finish_ai_proxy_from_rgb(
         detail_crop_jpeg,
         detail_crop_size,
         analysis,
+        critic,
+        shown_masks,
         source_kind,
+    })
+}
+
+/// Inspects 1..=4 normalized regions at native 1:1 resolution for a local photo file.
+pub fn render_inspect_regions(
+    path: &Path,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    source_mode: crate::pipeline::AiProxySource,
+    specs: &[crate::critic::InspectRegionSpec],
+    build_sheet: bool,
+) -> Result<crate::critic::InspectRegionsRender> {
+    let prefers_embedded = source_mode == crate::pipeline::AiProxySource::Embedded;
+    let decode_cap = if prefers_embedded { Some(9600) } else { None };
+    let frame = match render_frame(path, None, decode_cap, prefers_embedded, false) {
+        Ok(frame) => frame,
+        Err(_) if decode_cap.is_none() => render_frame(path, None, Some(9600), true, false)?,
+        Err(err) => return Err(err),
+    };
+    let source_kind = frame.source.to_owned();
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    finish_inspect_regions_from_rgb(
+        frame.image.to_rgb8(),
+        src_gamut,
+        source_kind,
+        base_edit,
+        sandbox_edit,
+        specs,
+        build_sheet,
+    )
+}
+
+/// Inspects 1..=4 normalized regions from a pre-fetched JPEG (for remote assets).
+pub fn render_inspect_regions_from_jpeg(
+    jpeg: &[u8],
+    source_kind: impl Into<String>,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    specs: &[crate::critic::InspectRegionSpec],
+    build_sheet: bool,
+) -> Result<crate::critic::InspectRegionsRender> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG is unreadable")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
+    img.apply_orientation(orientation);
+    let src_gamut =
+        crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    finish_inspect_regions_from_rgb(
+        img.to_rgb8(),
+        src_gamut,
+        source_kind.into(),
+        base_edit,
+        sandbox_edit,
+        specs,
+        build_sheet,
+    )
+}
+
+fn finish_inspect_regions_from_rgb(
+    full_rgb: RgbImage,
+    src_gamut: crate::icc::KnownGamut,
+    source_kind: String,
+    base_edit: Option<&EditRecipe>,
+    sandbox_edit: Option<&EditRecipe>,
+    specs: &[crate::critic::InspectRegionSpec],
+    build_sheet: bool,
+) -> Result<crate::critic::InspectRegionsRender> {
+    let effective = sandbox_edit.or(base_edit);
+    let after_full = if let Some(recipe) = effective.filter(|r| !r.is_identity()) {
+        pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+    } else if src_gamut != crate::icc::KnownGamut::Srgb {
+        let mut converted = full_rgb.clone();
+        crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+        converted
+    } else {
+        full_rgb.clone()
+    };
+
+    let before_aligned = if let Some(recipe) = effective.filter(|r| !r.geometry.is_identity()) {
+        let geom_only = EditRecipe {
+            geometry: recipe.geometry.clone(),
+            ..EditRecipe::default()
+        };
+        pipeline::apply_edit_recipe(&full_rgb, &geom_only, src_gamut, crate::icc::KnownGamut::Srgb)
+    } else if src_gamut != crate::icc::KnownGamut::Srgb {
+        let mut converted = full_rgb;
+        crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+        converted
+    } else {
+        full_rgb
+    };
+
+    let (regions, contrast_ratios, sheet) =
+        crate::critic::inspect_regions_rgb(&before_aligned, &after_full, specs, build_sheet)?;
+    let (sheet_jpeg, sheet_width, sheet_height) = if let Some(img) = sheet {
+        let w = img.width();
+        let h = img.height();
+        let bytes = encode_srgb_jpeg(&img, 86)?;
+        (Some(bytes), Some(w), Some(h))
+    } else {
+        (None, None, None)
+    };
+
+    Ok(crate::critic::InspectRegionsRender {
+        sheet_jpeg,
+        sheet_width,
+        sheet_height,
+        regions,
+        contrast_ratios,
+        source_kind,
+    })
+}
+
+/// Samples a normalized point `(px, py)` with neighborhood `radius` on a local photo (with optional edit).
+pub fn render_point_sample(
+    path: &Path,
+    edit: Option<&EditRecipe>,
+    source_mode: crate::pipeline::AiProxySource,
+    px: f64,
+    py: f64,
+    radius: f64,
+) -> Result<(crate::critic::PointSampleResult, String)> {
+    let prefers_embedded = source_mode == crate::pipeline::AiProxySource::Embedded;
+    let frame = render_frame(path, None, Some(2048), prefers_embedded, false)?;
+    let source_kind = frame.source.to_owned();
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let rgb = frame.image.to_rgb8();
+    let sample = finish_point_sample_from_rgb(&rgb, src_gamut, edit, px, py, radius)?;
+    Ok((sample, source_kind))
+}
+
+pub fn render_point_sample_from_jpeg(
+    jpeg: &[u8],
+    source_kind: impl Into<String>,
+    edit: Option<&EditRecipe>,
+    px: f64,
+    py: f64,
+    radius: f64,
+) -> Result<(crate::critic::PointSampleResult, String)> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG is unreadable")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
+    img.apply_orientation(orientation);
+    let src_gamut =
+        crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    let rgb = img.to_rgb8();
+    let sample = finish_point_sample_from_rgb(&rgb, src_gamut, edit, px, py, radius)?;
+    Ok((sample, source_kind.into()))
+}
+
+fn finish_point_sample_from_rgb(
+    rgb: &RgbImage,
+    src_gamut: crate::icc::KnownGamut,
+    edit: Option<&EditRecipe>,
+    px: f64,
+    py: f64,
+    radius: f64,
+) -> Result<crate::critic::PointSampleResult> {
+    let graded = if let Some(recipe) = edit.filter(|r| !r.is_identity()) {
+        pipeline::apply_edit_recipe(rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+    } else if src_gamut != crate::icc::KnownGamut::Srgb {
+        let mut converted = rgb.clone();
+        crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+        converted
+    } else {
+        rgb.clone()
+    };
+    crate::critic::sample_point_rgb(&graded, px, py, radius)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VariantEvalItem {
+    pub index: usize,
+    pub label: String,
+    pub edit_hash: Option<String>,
+    pub analysis: ImageAnalysis,
+    pub critic: Option<crate::critic::CriticReport>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantsGridRender {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub source_kind: String,
+    pub variants: Vec<VariantEvalItem>,
+}
+
+/// Renders Original (`0`) + `1..=3` candidate recipes into a 2x2 badged comparison grid JPEG
+/// with per-variant Critic and ImageAnalysis metrics in a single decode pass.
+pub fn render_variants_grid_file(
+    path: &Path,
+    candidates: &[(String, EditRecipe)],
+    source_mode: crate::pipeline::AiProxySource,
+    tile_max: u32,
+    metadata: &BTreeMap<String, String>,
+) -> Result<VariantsGridRender> {
+    let prefers_embedded = source_mode == crate::pipeline::AiProxySource::Embedded;
+    let frame = render_frame(path, None, Some(2048), prefers_embedded, false)?;
+    let source_kind = frame.source.to_owned();
+    let src_gamut =
+        crate::icc::detect_gamut(frame.icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    finish_variants_grid_from_rgb(
+        frame.image.to_rgb8(),
+        src_gamut,
+        source_kind,
+        candidates,
+        tile_max,
+        metadata,
+    )
+}
+
+pub fn render_variants_grid_from_jpeg(
+    jpeg: &[u8],
+    source_kind: impl Into<String>,
+    candidates: &[(String, EditRecipe)],
+    tile_max: u32,
+    metadata: &BTreeMap<String, String>,
+) -> Result<VariantsGridRender> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .context("E_DECODE: Preview JPEG is unreadable")?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).context("E_DECODE: Failed to decode JPEG")?;
+    img.apply_orientation(orientation);
+    let src_gamut =
+        crate::icc::detect_gamut(icc.as_deref()).unwrap_or(crate::icc::KnownGamut::Srgb);
+    finish_variants_grid_from_rgb(
+        img.to_rgb8(),
+        src_gamut,
+        source_kind.into(),
+        candidates,
+        tile_max,
+        metadata,
+    )
+}
+
+fn finish_variants_grid_from_rgb(
+    full_rgb: RgbImage,
+    src_gamut: crate::icc::KnownGamut,
+    source_kind: String,
+    candidates: &[(String, EditRecipe)],
+    tile_max: u32,
+    metadata: &BTreeMap<String, String>,
+) -> Result<VariantsGridRender> {
+    ensure!(
+        (1..=3).contains(&candidates.len()),
+        "E_INVALID: variants expects 1 to 3 candidate recipes/patches"
+    );
+    let orig_srgb = if src_gamut != crate::icc::KnownGamut::Srgb {
+        let mut converted = full_rgb.clone();
+        crate::icc::convert_rgb_image(&mut converted, src_gamut, crate::icc::KnownGamut::Srgb);
+        converted
+    } else {
+        full_rgb.clone()
+    };
+
+    let mut tiles: Vec<(String, RgbImage)> = Vec::with_capacity(candidates.len() + 1);
+    let mut evals: Vec<VariantEvalItem> = Vec::with_capacity(candidates.len() + 1);
+    let orig_analysis = pipeline::analyze_rgb_image(&orig_srgb, metadata);
+    evals.push(VariantEvalItem {
+        index: 0,
+        label: "original".into(),
+        edit_hash: None,
+        analysis: orig_analysis,
+        critic: None,
+    });
+    tiles.push(("0".into(), orig_srgb.clone()));
+
+    for (idx, (label, recipe)) in candidates.iter().enumerate() {
+        let graded = if !recipe.is_identity() {
+            pipeline::apply_edit_recipe(&full_rgb, recipe, src_gamut, crate::icc::KnownGamut::Srgb)
+        } else {
+            orig_srgb.clone()
+        };
+        let aligned_orig = if !recipe.geometry.is_identity() {
+            let geom_only = EditRecipe {
+                geometry: recipe.geometry.clone(),
+                ..EditRecipe::default()
+            };
+            pipeline::apply_edit_recipe(
+                &full_rgb,
+                &geom_only,
+                src_gamut,
+                crate::icc::KnownGamut::Srgb,
+            )
+        } else {
+            orig_srgb.clone()
+        };
+        let analysis = pipeline::analyze_rgb_image(&graded, metadata);
+        let critic = (!recipe.is_identity())
+            .then(|| crate::critic::evaluate_critic(&aligned_orig, &graded, recipe, metadata));
+        let num = idx + 1;
+        evals.push(VariantEvalItem {
+            index: num,
+            label: label.clone(),
+            edit_hash: (!recipe.is_identity()).then(|| recipe.stable_hash()),
+            analysis,
+            critic,
+        });
+        tiles.push((num.to_string(), graded));
+    }
+
+    let grid = pipeline::render_variants_grid(&tiles, tile_max);
+    let width = grid.width();
+    let height = grid.height();
+    let jpeg = encode_srgb_jpeg(&grid, 84)?;
+    Ok(VariantsGridRender {
+        jpeg,
+        width,
+        height,
+        source_kind,
+        variants: evals,
     })
 }
 

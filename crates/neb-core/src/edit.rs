@@ -14,11 +14,16 @@ pub(crate) const EDIT_SECTIONS: &[&str] = &[
     "optics",
     "wb",
     "tone",
+    "presence",
     "curve",
+    "calibration",
+    "color_grading",
     "color",
     "hsl",
     "masks",
     "detail",
+    "vignette",
+    "grain",
     "super_res",
 ];
 
@@ -100,6 +105,22 @@ fn default_mask_op() -> String {
 
 fn is_mask_op_add(v: &str) -> bool {
     v == "add"
+}
+
+fn default_fifty() -> f64 {
+    50.0
+}
+
+fn is_fifty(v: &f64) -> bool {
+    (*v - 50.0).abs() < 1e-4
+}
+
+fn default_grain_size() -> f64 {
+    25.0
+}
+
+fn is_default_grain_size(v: &f64) -> bool {
+    (*v - 25.0).abs() < 1e-4
 }
 
 fn default_super_res_scale() -> u8 {
@@ -408,21 +429,429 @@ impl ToneEdit {
     }
 }
 
+/// Scale-invariant mid-frequency & atmospheric presence controls (`-100..=100`, `orton` `0..=100`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PresenceEdit {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub dehaze: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub clarity: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub texture: f64,
+    /// Highlight-gated atmospheric Orton glow (`0..=100`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub orton: f64,
+}
+
+impl PresenceEdit {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.dehaze)
+            && is_zero_f64(&self.clarity)
+            && is_zero_f64(&self.texture)
+            && is_zero_f64(&self.orton)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("dehaze", self.dehaze),
+            ("clarity", self.clarity),
+            ("texture", self.texture),
+        ] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: presence.{name} must be within -100..=100"
+            );
+        }
+        ensure!(
+            self.orton.is_finite() && (0.0..=100.0).contains(&self.orton),
+            "E_INVALID: presence.orton must be within 0..=100"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        for v in [
+            &mut self.dehaze,
+            &mut self.clarity,
+            &mut self.texture,
+            &mut self.orton,
+        ] {
+            if v.abs() < 1e-4 {
+                *v = 0.0;
+            }
+        }
+    }
+}
+
+/// One RGB primary calibration channel (`hue` and `sat` in `-100..=100`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CalibrationPrimary {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub hue: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub sat: f64,
+}
+
+impl CalibrationPrimary {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.hue) && is_zero_f64(&self.sat)
+    }
+
+    pub fn validate(&self, ch: &str) -> Result<()> {
+        for (name, val) in [("hue", self.hue), ("sat", self.sat)] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: calibration.{ch}.{name} must be within -100..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.hue.abs() < 1e-4 {
+            self.hue = 0.0;
+        }
+        if self.sat.abs() < 1e-4 {
+            self.sat = 0.0;
+        }
+    }
+}
+
+/// White-point-preserving 3x3 Rodrigues RGB primary calibration + shadow green-magenta tint.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CalibrationEdit {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_tint: f64,
+    #[serde(default, skip_serializing_if = "CalibrationPrimary::is_identity")]
+    pub red: CalibrationPrimary,
+    #[serde(default, skip_serializing_if = "CalibrationPrimary::is_identity")]
+    pub green: CalibrationPrimary,
+    #[serde(default, skip_serializing_if = "CalibrationPrimary::is_identity")]
+    pub blue: CalibrationPrimary,
+}
+
+impl CalibrationEdit {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.shadow_tint)
+            && self.red.is_identity()
+            && self.green.is_identity()
+            && self.blue.is_identity()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.shadow_tint.is_finite() && (-100.0..=100.0).contains(&self.shadow_tint),
+            "E_INVALID: calibration.shadow_tint must be within -100..=100"
+        );
+        self.red.validate("red")?;
+        self.green.validate("green")?;
+        self.blue.validate("blue")?;
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.shadow_tint.abs() < 1e-4 {
+            self.shadow_tint = 0.0;
+        }
+        self.red.canonicalize();
+        self.green.canonicalize();
+        self.blue.canonicalize();
+    }
+}
+
+/// One tonal zone color wheel (`hue` in `[0, 360)`, `sat` in `0..=100`, `luma` in `-100..=100`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ColorWheel {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub hue: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub sat: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub luma: f64,
+}
+
+impl ColorWheel {
+    pub fn is_identity(&self) -> bool {
+        is_zero_f64(&self.sat) && is_zero_f64(&self.luma)
+    }
+
+    pub fn validate(&self, zone: &str) -> Result<()> {
+        ensure!(
+            self.hue.is_finite() && (0.0..=360.0).contains(&self.hue),
+            "E_INVALID: color_grading.{zone}.hue must be within 0..=360"
+        );
+        ensure!(
+            self.sat.is_finite() && (0.0..=100.0).contains(&self.sat),
+            "E_INVALID: color_grading.{zone}.sat must be within 0..=100"
+        );
+        ensure!(
+            self.luma.is_finite() && (-100.0..=100.0).contains(&self.luma),
+            "E_INVALID: color_grading.{zone}.luma must be within -100..=100"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.sat.abs() < 1e-4 {
+            self.sat = 0.0;
+        }
+        if self.luma.abs() < 1e-4 {
+            self.luma = 0.0;
+        }
+        if self.hue.is_finite() {
+            self.hue = self.hue.rem_euclid(360.0);
+            if self.hue.abs() < 1e-4 || (360.0 - self.hue).abs() < 1e-4 {
+                self.hue = 0.0;
+            }
+        }
+        if self.sat == 0.0 {
+            self.hue = 0.0;
+        }
+    }
+}
+
+/// 3-way split-tone / color grading wheels (`shadows`, `midtones`, `highlights`, `balance`, `blending`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ColorGradingEdit {
+    #[serde(default, skip_serializing_if = "ColorWheel::is_identity")]
+    pub shadows: ColorWheel,
+    #[serde(default, skip_serializing_if = "ColorWheel::is_identity")]
+    pub midtones: ColorWheel,
+    #[serde(default, skip_serializing_if = "ColorWheel::is_identity")]
+    pub highlights: ColorWheel,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub balance: f64,
+    #[serde(default = "default_fifty", skip_serializing_if = "is_fifty")]
+    pub blending: f64,
+}
+
+impl Default for ColorGradingEdit {
+    fn default() -> Self {
+        Self {
+            shadows: ColorWheel::default(),
+            midtones: ColorWheel::default(),
+            highlights: ColorWheel::default(),
+            balance: 0.0,
+            blending: 50.0,
+        }
+    }
+}
+
+impl ColorGradingEdit {
+    pub fn is_render_active(&self) -> bool {
+        !self.shadows.is_identity() || !self.midtones.is_identity() || !self.highlights.is_identity()
+    }
+
+    pub fn is_identity(&self) -> bool {
+        !self.is_render_active() && is_zero_f64(&self.balance) && is_fifty(&self.blending)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.shadows.validate("shadows")?;
+        self.midtones.validate("midtones")?;
+        self.highlights.validate("highlights")?;
+        ensure!(
+            self.balance.is_finite() && (-100.0..=100.0).contains(&self.balance),
+            "E_INVALID: color_grading.balance must be within -100..=100"
+        );
+        ensure!(
+            self.blending.is_finite() && (0.0..=100.0).contains(&self.blending),
+            "E_INVALID: color_grading.blending must be within 0..=100"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        self.shadows.canonicalize();
+        self.midtones.canonicalize();
+        self.highlights.canonicalize();
+        if self.balance.abs() < 1e-4 {
+            self.balance = 0.0;
+        }
+        if (self.blending - 50.0).abs() < 1e-4 {
+            self.blending = 50.0;
+        }
+        if !self.is_render_active() {
+            self.balance = 0.0;
+            self.blending = 50.0;
+        }
+    }
+}
+
+/// Post-crop optical vignette with roundness, feather, and highlight protection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VignetteEdit {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub amount: f64,
+    #[serde(default = "default_fifty", skip_serializing_if = "is_fifty")]
+    pub midpoint: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub roundness: f64,
+    #[serde(default = "default_fifty", skip_serializing_if = "is_fifty")]
+    pub feather: f64,
+    #[serde(default = "default_fifty", skip_serializing_if = "is_fifty")]
+    pub highlight_protect: f64,
+}
+
+impl Default for VignetteEdit {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            midpoint: 50.0,
+            roundness: 0.0,
+            feather: 50.0,
+            highlight_protect: 50.0,
+        }
+    }
+}
+
+impl VignetteEdit {
+    pub fn is_render_active(&self) -> bool {
+        !is_zero_f64(&self.amount)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        !self.is_render_active()
+            && is_fifty(&self.midpoint)
+            && is_zero_f64(&self.roundness)
+            && is_fifty(&self.feather)
+            && is_fifty(&self.highlight_protect)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [("amount", self.amount), ("roundness", self.roundness)] {
+            ensure!(
+                val.is_finite() && (-100.0..=100.0).contains(&val),
+                "E_INVALID: vignette.{name} must be within -100..=100"
+            );
+        }
+        for (name, val) in [
+            ("midpoint", self.midpoint),
+            ("feather", self.feather),
+            ("highlight_protect", self.highlight_protect),
+        ] {
+            ensure!(
+                val.is_finite() && (0.0..=100.0).contains(&val),
+                "E_INVALID: vignette.{name} must be within 0..=100"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.amount.abs() < 1e-4 {
+            self.amount = 0.0;
+        }
+        if self.roundness.abs() < 1e-4 {
+            self.roundness = 0.0;
+        }
+        for v in [
+            &mut self.midpoint,
+            &mut self.feather,
+            &mut self.highlight_protect,
+        ] {
+            if (*v - 50.0).abs() < 1e-4 {
+                *v = 50.0;
+            }
+        }
+        if self.amount == 0.0 {
+            self.midpoint = 50.0;
+            self.roundness = 0.0;
+            self.feather = 50.0;
+            self.highlight_protect = 50.0;
+        }
+    }
+}
+
+/// Resolution-independent deterministic PCG32 organic film grain.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrainEdit {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub amount: f64,
+    #[serde(default = "default_grain_size", skip_serializing_if = "is_default_grain_size")]
+    pub size: f64,
+    #[serde(default = "default_fifty", skip_serializing_if = "is_fifty")]
+    pub roughness: f64,
+}
+
+impl Default for GrainEdit {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            size: 25.0,
+            roughness: 50.0,
+        }
+    }
+}
+
+impl GrainEdit {
+    pub fn is_render_active(&self) -> bool {
+        self.amount > 1e-4
+    }
+
+    pub fn is_identity(&self) -> bool {
+        !self.is_render_active()
+            && is_default_grain_size(&self.size)
+            && is_fifty(&self.roughness)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.amount.is_finite() && (0.0..=100.0).contains(&self.amount),
+            "E_INVALID: grain.amount must be within 0..=100"
+        );
+        ensure!(
+            self.size.is_finite() && (10.0..=100.0).contains(&self.size),
+            "E_INVALID: grain.size must be within 10..=100"
+        );
+        ensure!(
+            self.roughness.is_finite() && (0.0..=100.0).contains(&self.roughness),
+            "E_INVALID: grain.roughness must be within 0..=100"
+        );
+        Ok(())
+    }
+
+    pub fn canonicalize(&mut self) {
+        if self.amount.abs() < 1e-4 {
+            self.amount = 0.0;
+        }
+        if (self.size - 25.0).abs() < 1e-4 {
+            self.size = 25.0;
+        }
+        if (self.roughness - 50.0).abs() < 1e-4 {
+            self.roughness = 50.0;
+        }
+        if self.amount == 0.0 {
+            self.size = 25.0;
+            self.roughness = 50.0;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ColorEdit {
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub vibrance: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub saturation: f64,
+    /// Subtractive film dye density (`-100..=100`, positive deepens saturated colors while protecting skin/neutrals).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub density: f64,
 }
 
 impl ColorEdit {
     pub fn is_identity(&self) -> bool {
-        is_zero_f64(&self.vibrance) && is_zero_f64(&self.saturation)
+        is_zero_f64(&self.vibrance)
+            && is_zero_f64(&self.saturation)
+            && is_zero_f64(&self.density)
     }
 
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [("vibrance", self.vibrance), ("saturation", self.saturation)] {
+        for (name, val) in [
+            ("vibrance", self.vibrance),
+            ("saturation", self.saturation),
+            ("density", self.density),
+        ] {
             ensure!(
                 val.is_finite() && (-100.0..=100.0).contains(&val),
                 "E_INVALID: color.{name} must be within -100..=100"
@@ -437,6 +866,9 @@ impl ColorEdit {
         }
         if self.saturation.abs() < 1e-4 {
             self.saturation = 0.0;
+        }
+        if self.density.abs() < 1e-4 {
+            self.density = 0.0;
         }
     }
 }
@@ -799,9 +1231,18 @@ pub struct MaskAdjustments {
     pub tint: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub saturation: f64,
+    /// Local OKLab hue rotation in degrees (`-180..=180`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub hue: f64,
     /// Local midtone micro-contrast / clarity (`-100..=100`).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub clarity: f64,
+    /// Local atmospheric dehaze (`-100..=100`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub dehaze: f64,
+    /// Local mid-frequency texture (`-100..=100`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub texture: f64,
 }
 
 impl MaskAdjustments {
@@ -815,13 +1256,20 @@ impl MaskAdjustments {
             && is_zero_f64(&self.temp)
             && is_zero_f64(&self.tint)
             && is_zero_f64(&self.saturation)
+            && is_zero_f64(&self.hue)
             && is_zero_f64(&self.clarity)
+            && is_zero_f64(&self.dehaze)
+            && is_zero_f64(&self.texture)
     }
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.exposure.is_finite() && (-4.0..=4.0).contains(&self.exposure),
             "E_INVALID: mask adjustment exposure must be within -4.0..=4.0 EV"
+        );
+        ensure!(
+            self.hue.is_finite() && (-180.0..=180.0).contains(&self.hue),
+            "E_INVALID: mask adjustment hue must be within -180..=180"
         );
         for (name, val) in [
             ("contrast", self.contrast),
@@ -833,6 +1281,8 @@ impl MaskAdjustments {
             ("tint", self.tint),
             ("saturation", self.saturation),
             ("clarity", self.clarity),
+            ("dehaze", self.dehaze),
+            ("texture", self.texture),
         ] {
             ensure!(
                 val.is_finite() && (-100.0..=100.0).contains(&val),
@@ -853,7 +1303,10 @@ impl MaskAdjustments {
             &mut self.temp,
             &mut self.tint,
             &mut self.saturation,
+            &mut self.hue,
             &mut self.clarity,
+            &mut self.dehaze,
+            &mut self.texture,
         ] {
             if v.abs() < 1e-4 {
                 *v = 0.0;
@@ -1176,14 +1629,25 @@ pub struct CurveEdit {
     pub green: Vec<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blue: Vec<[f64; 2]>,
+    /// Independent luminance-only tone curve (`[[x, y], ...]` in `0..=1`) preserving hue/chroma.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub luma: Vec<[f64; 2]>,
 }
 
 impl CurveEdit {
-    pub fn is_identity(&self) -> bool {
+    pub fn channels_are_identity(&self) -> bool {
         is_identity_curve_points(&self.rgb)
             && is_identity_curve_points(&self.red)
             && is_identity_curve_points(&self.green)
             && is_identity_curve_points(&self.blue)
+    }
+
+    pub fn has_luma_curve(&self) -> bool {
+        !is_identity_curve_points(&self.luma)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.channels_are_identity() && !self.has_luma_curve()
     }
 
     pub fn canonicalize(&mut self) {
@@ -1191,6 +1655,7 @@ impl CurveEdit {
         canonicalize_curve_channel(&mut self.red);
         canonicalize_curve_channel(&mut self.green);
         canonicalize_curve_channel(&mut self.blue);
+        canonicalize_curve_channel(&mut self.luma);
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1198,6 +1663,7 @@ impl CurveEdit {
         validate_curve_channel("red", &self.red)?;
         validate_curve_channel("green", &self.green)?;
         validate_curve_channel("blue", &self.blue)?;
+        validate_curve_channel("luma", &self.luma)?;
         Ok(())
     }
 }
@@ -1214,8 +1680,14 @@ pub struct EditRecipe {
     pub wb: WhiteBalanceEdit,
     #[serde(default, skip_serializing_if = "ToneEdit::is_identity")]
     pub tone: ToneEdit,
+    #[serde(default, skip_serializing_if = "PresenceEdit::is_identity")]
+    pub presence: PresenceEdit,
     #[serde(default, skip_serializing_if = "CurveEdit::is_identity")]
     pub curve: CurveEdit,
+    #[serde(default, skip_serializing_if = "CalibrationEdit::is_identity")]
+    pub calibration: CalibrationEdit,
+    #[serde(default, skip_serializing_if = "ColorGradingEdit::is_identity")]
+    pub color_grading: ColorGradingEdit,
     #[serde(default, skip_serializing_if = "ColorEdit::is_identity")]
     pub color: ColorEdit,
     #[serde(default, skip_serializing_if = "HslEdit::is_identity")]
@@ -1224,6 +1696,10 @@ pub struct EditRecipe {
     pub masks: Vec<MaskLayer>,
     #[serde(default, skip_serializing_if = "DetailEdit::is_identity")]
     pub detail: DetailEdit,
+    #[serde(default, skip_serializing_if = "VignetteEdit::is_identity")]
+    pub vignette: VignetteEdit,
+    #[serde(default, skip_serializing_if = "GrainEdit::is_identity")]
+    pub grain: GrainEdit,
     #[serde(default, skip_serializing_if = "SuperResEdit::is_identity")]
     pub super_res: SuperResEdit,
 }
@@ -1236,11 +1712,16 @@ impl Default for EditRecipe {
             optics: OpticsEdit::default(),
             wb: WhiteBalanceEdit::default(),
             tone: ToneEdit::default(),
+            presence: PresenceEdit::default(),
             curve: CurveEdit::default(),
+            calibration: CalibrationEdit::default(),
+            color_grading: ColorGradingEdit::default(),
             color: ColorEdit::default(),
             hsl: HslEdit::default(),
             masks: Vec::new(),
             detail: DetailEdit::default(),
+            vignette: VignetteEdit::default(),
+            grain: GrainEdit::default(),
             super_res: SuperResEdit::default(),
         }
     }
@@ -1293,25 +1774,35 @@ impl EditRecipe {
             && self.optics.is_identity()
             && self.wb.is_identity()
             && self.tone.is_identity()
+            && self.presence.is_identity()
             && self.curve.is_identity()
+            && self.calibration.is_identity()
+            && self.color_grading.is_identity()
             && self.color.is_identity()
             && self.hsl.is_identity()
             && self.masks.is_empty()
             && self.detail.is_identity()
+            && self.vignette.is_identity()
+            && self.grain.is_identity()
             && self.super_res.is_identity()
     }
 
-    /// True when any non-crop adjustment (rotation, flip, optics, WB, tone, curve, color, hsl, masks, detail, super_res) is active.
+    /// True when any non-crop adjustment is active.
     pub fn has_non_crop_edits(&self) -> bool {
         self.geometry.has_non_crop_transform()
             || !self.optics.is_identity()
             || !self.wb.is_identity()
             || !self.tone.is_identity()
+            || !self.presence.is_identity()
             || !self.curve.is_identity()
+            || !self.calibration.is_identity()
+            || !self.color_grading.is_identity()
             || !self.color.is_identity()
             || !self.hsl.is_identity()
             || self.has_active_masks()
             || !self.detail.is_identity()
+            || !self.vignette.is_identity()
+            || !self.grain.is_identity()
             || !self.super_res.is_identity()
     }
 
@@ -1319,11 +1810,16 @@ impl EditRecipe {
         !self.optics.is_identity()
             || !self.wb.is_identity()
             || !self.tone.is_identity()
+            || !self.presence.is_identity()
             || !self.curve.is_identity()
+            || !self.calibration.is_identity()
+            || !self.color_grading.is_identity()
             || !self.color.is_identity()
             || !self.hsl.is_identity()
             || self.has_active_masks()
             || !self.detail.is_identity()
+            || !self.vignette.is_identity()
+            || !self.grain.is_identity()
             || !self.super_res.is_identity()
     }
 
@@ -1338,7 +1834,10 @@ impl EditRecipe {
         self.optics.canonicalize();
         self.wb.canonicalize();
         self.tone.canonicalize();
+        self.presence.canonicalize();
         self.curve.canonicalize();
+        self.calibration.canonicalize();
+        self.color_grading.canonicalize();
         self.color.canonicalize();
         self.hsl.canonicalize();
         let mut used_mask_ids = std::collections::HashSet::with_capacity(self.masks.len());
@@ -1361,6 +1860,8 @@ impl EditRecipe {
             mask.canonicalize(idx);
         }
         self.detail.canonicalize();
+        self.vignette.canonicalize();
+        self.grain.canonicalize();
         self.super_res.canonicalize();
     }
 
@@ -1374,7 +1875,10 @@ impl EditRecipe {
         self.optics.validate()?;
         self.wb.validate()?;
         self.tone.validate()?;
+        self.presence.validate()?;
         self.curve.validate()?;
+        self.calibration.validate()?;
+        self.color_grading.validate()?;
         self.color.validate()?;
         self.hsl.validate()?;
         ensure!(
@@ -1385,6 +1889,8 @@ impl EditRecipe {
             mask.validate()?;
         }
         self.detail.validate()?;
+        self.vignette.validate()?;
+        self.grain.validate()?;
         self.super_res.validate()?;
         Ok(())
     }
@@ -1413,7 +1919,398 @@ impl EditRecipe {
         Ok(())
     }
 
-    /// Applies selected top-level sections (`geometry`, `optics`, `wb`, `tone`, `curve`, `color`, `detail`, or `all`).
+    /// Additive numeric delta onto this recipe (clamping out-of-range values and returning `clamped_fields`).
+    pub fn apply_delta(&mut self, delta: &Value) -> Result<Vec<String>> {
+        let obj = delta
+            .as_object()
+            .context("E_INVALID: Edit recipe delta must be a JSON object")?;
+        Self::check_input_keys(delta)?;
+        let mut updated = self.clone();
+        let mut clamped = Vec::new();
+
+        fn add_clamped(
+            target: &mut f64,
+            val: &Value,
+            name: &str,
+            min: f64,
+            max: f64,
+            clamped: &mut Vec<String>,
+        ) -> Result<()> {
+            let d = val
+                .as_f64()
+                .with_context(|| format!("E_INVALID: delta {name} must be a number"))?;
+            ensure!(d.is_finite(), "E_INVALID: delta {name} must be finite");
+            let next = *target + d;
+            if next < min || next > max {
+                *target = next.clamp(min, max);
+                clamped.push(name.to_owned());
+            } else {
+                *target = next;
+            }
+            Ok(())
+        }
+
+        if let Some(geom) = obj.get("geometry").and_then(Value::as_object) {
+            for (k, v) in geom {
+                match k.as_str() {
+                    "angle" => {
+                        add_clamped(&mut updated.geometry.angle, v, "geometry.angle", -45.0, 45.0, &mut clamped)?;
+                    }
+                    other => bail!("E_INVALID: delta does not support geometry.{other} (use patch instead)"),
+                }
+            }
+        }
+        if let Some(wb) = obj.get("wb").and_then(Value::as_object) {
+            for (k, v) in wb {
+                match k.as_str() {
+                    "temp" => {
+                        add_clamped(&mut updated.wb.temp, v, "wb.temp", 2000.0, 50_000.0, &mut clamped)?;
+                        updated.wb.mode = "custom".to_owned();
+                    }
+                    "tint" => {
+                        add_clamped(&mut updated.wb.tint, v, "wb.tint", -150.0, 150.0, &mut clamped)?;
+                        updated.wb.mode = "custom".to_owned();
+                    }
+                    "mode" => {
+                        let m = v.as_str().context("E_INVALID: delta wb.mode must be a string")?;
+                        updated.wb.mode = m.to_owned();
+                    }
+                    other => bail!("E_INVALID: Unknown delta field wb.{other}"),
+                }
+            }
+        }
+        if let Some(tone) = obj.get("tone").and_then(Value::as_object) {
+            for (k, v) in tone {
+                match k.as_str() {
+                    "exposure" => add_clamped(&mut updated.tone.exposure, v, "tone.exposure", -5.0, 5.0, &mut clamped)?,
+                    "contrast" => add_clamped(&mut updated.tone.contrast, v, "tone.contrast", -100.0, 100.0, &mut clamped)?,
+                    "highlights" => add_clamped(&mut updated.tone.highlights, v, "tone.highlights", -100.0, 100.0, &mut clamped)?,
+                    "shadows" => add_clamped(&mut updated.tone.shadows, v, "tone.shadows", -100.0, 100.0, &mut clamped)?,
+                    "whites" => add_clamped(&mut updated.tone.whites, v, "tone.whites", -100.0, 100.0, &mut clamped)?,
+                    "blacks" => add_clamped(&mut updated.tone.blacks, v, "tone.blacks", -100.0, 100.0, &mut clamped)?,
+                    other => bail!("E_INVALID: Unknown delta field tone.{other}"),
+                }
+            }
+        }
+        if let Some(pres) = obj.get("presence").and_then(Value::as_object) {
+            for (k, v) in pres {
+                match k.as_str() {
+                    "dehaze" => add_clamped(&mut updated.presence.dehaze, v, "presence.dehaze", -100.0, 100.0, &mut clamped)?,
+                    "clarity" => add_clamped(&mut updated.presence.clarity, v, "presence.clarity", -100.0, 100.0, &mut clamped)?,
+                    "texture" => add_clamped(&mut updated.presence.texture, v, "presence.texture", -100.0, 100.0, &mut clamped)?,
+                    "orton" => add_clamped(&mut updated.presence.orton, v, "presence.orton", 0.0, 100.0, &mut clamped)?,
+                    other => bail!("E_INVALID: Unknown delta field presence.{other}"),
+                }
+            }
+        }
+        if let Some(cal) = obj.get("calibration").and_then(Value::as_object) {
+            for (k, v) in cal {
+                match k.as_str() {
+                    "shadow_tint" => add_clamped(
+                        &mut updated.calibration.shadow_tint,
+                        v,
+                        "calibration.shadow_tint",
+                        -100.0,
+                        100.0,
+                        &mut clamped,
+                    )?,
+                    "red" | "green" | "blue" => {
+                        let pobj = v.as_object().with_context(|| {
+                            format!("E_INVALID: delta calibration.{k} must be an object")
+                        })?;
+                        let primary = match k.as_str() {
+                            "red" => &mut updated.calibration.red,
+                            "green" => &mut updated.calibration.green,
+                            _ => &mut updated.calibration.blue,
+                        };
+                        for (pk, pv) in pobj {
+                            match pk.as_str() {
+                                "hue" => add_clamped(
+                                    &mut primary.hue,
+                                    pv,
+                                    &format!("calibration.{k}.hue"),
+                                    -100.0,
+                                    100.0,
+                                    &mut clamped,
+                                )?,
+                                "sat" => add_clamped(
+                                    &mut primary.sat,
+                                    pv,
+                                    &format!("calibration.{k}.sat"),
+                                    -100.0,
+                                    100.0,
+                                    &mut clamped,
+                                )?,
+                                other => {
+                                    bail!("E_INVALID: Unknown delta field calibration.{k}.{other}")
+                                }
+                            }
+                        }
+                    }
+                    other => bail!("E_INVALID: Unknown delta field calibration.{other}"),
+                }
+            }
+        }
+        if let Some(cg) = obj.get("color_grading").and_then(Value::as_object) {
+            for (k, v) in cg {
+                match k.as_str() {
+                    "balance" => add_clamped(&mut updated.color_grading.balance, v, "color_grading.balance", -100.0, 100.0, &mut clamped)?,
+                    "blending" => add_clamped(&mut updated.color_grading.blending, v, "color_grading.blending", 0.0, 100.0, &mut clamped)?,
+                    "shadows" | "midtones" | "highlights" => {
+                        let wobj = v.as_object().with_context(|| format!("E_INVALID: delta color_grading.{k} must be an object"))?;
+                        let wheel = match k.as_str() {
+                            "shadows" => &mut updated.color_grading.shadows,
+                            "midtones" => &mut updated.color_grading.midtones,
+                            _ => &mut updated.color_grading.highlights,
+                        };
+                        for (wk, wv) in wobj {
+                            match wk.as_str() {
+                                "hue" => {
+                                    let d = wv.as_f64().with_context(|| format!("E_INVALID: delta color_grading.{k}.hue must be a number"))?;
+                                    ensure!(d.is_finite(), "E_INVALID: delta hue must be finite");
+                                    wheel.hue = (wheel.hue + d).rem_euclid(360.0);
+                                }
+                                "sat" => add_clamped(&mut wheel.sat, wv, &format!("color_grading.{k}.sat"), 0.0, 100.0, &mut clamped)?,
+                                "luma" => add_clamped(&mut wheel.luma, wv, &format!("color_grading.{k}.luma"), -100.0, 100.0, &mut clamped)?,
+                                other => bail!("E_INVALID: Unknown delta field color_grading.{k}.{other}"),
+                            }
+                        }
+                    }
+                    other => bail!("E_INVALID: Unknown delta field color_grading.{other}"),
+                }
+            }
+        }
+        if let Some(color) = obj.get("color").and_then(Value::as_object) {
+            for (k, v) in color {
+                match k.as_str() {
+                    "vibrance" => add_clamped(&mut updated.color.vibrance, v, "color.vibrance", -100.0, 100.0, &mut clamped)?,
+                    "saturation" => add_clamped(&mut updated.color.saturation, v, "color.saturation", -100.0, 100.0, &mut clamped)?,
+                    "density" => add_clamped(&mut updated.color.density, v, "color.density", -100.0, 100.0, &mut clamped)?,
+                    other => bail!("E_INVALID: Unknown delta field color.{other}"),
+                }
+            }
+        }
+        if let Some(hsl) = obj.get("hsl").and_then(Value::as_object) {
+            for (band, bv) in hsl {
+                let bobj = bv.as_object().with_context(|| format!("E_INVALID: delta hsl.{band} must be an object"))?;
+                let ch = match band.as_str() {
+                    "red" => &mut updated.hsl.red,
+                    "orange" => &mut updated.hsl.orange,
+                    "yellow" => &mut updated.hsl.yellow,
+                    "green" => &mut updated.hsl.green,
+                    "aqua" => &mut updated.hsl.aqua,
+                    "blue" => &mut updated.hsl.blue,
+                    "purple" => &mut updated.hsl.purple,
+                    "magenta" => &mut updated.hsl.magenta,
+                    other => bail!("E_INVALID: Unknown delta field hsl.{other}"),
+                };
+                for (ck, cv) in bobj {
+                    match ck.as_str() {
+                        "h" => add_clamped(&mut ch.h, cv, &format!("hsl.{band}.h"), -100.0, 100.0, &mut clamped)?,
+                        "s" => add_clamped(&mut ch.s, cv, &format!("hsl.{band}.s"), -100.0, 100.0, &mut clamped)?,
+                        "l" => add_clamped(&mut ch.l, cv, &format!("hsl.{band}.l"), -100.0, 100.0, &mut clamped)?,
+                        other => bail!("E_INVALID: Unknown delta field hsl.{band}.{other}"),
+                    }
+                }
+            }
+        }
+        if let Some(detail) = obj.get("detail").and_then(Value::as_object) {
+            for (k, v) in detail {
+                match k.as_str() {
+                    "chroma" => add_clamped(&mut updated.detail.chroma, v, "detail.chroma", 0.0, 100.0, &mut clamped)?,
+                    "luma" => add_clamped(&mut updated.detail.luma, v, "detail.luma", 0.0, 100.0, &mut clamped)?,
+                    "detail" => add_clamped(&mut updated.detail.detail, v, "detail.detail", 0.0, 100.0, &mut clamped)?,
+                    "sharpness" => add_clamped(&mut updated.detail.sharpness, v, "detail.sharpness", 0.0, 100.0, &mut clamped)?,
+                    "sharpness_mask" => add_clamped(&mut updated.detail.sharpness_mask, v, "detail.sharpness_mask", 0.0, 100.0, &mut clamped)?,
+                    other => bail!("E_INVALID: Unknown delta field detail.{other}"),
+                }
+            }
+        }
+        if let Some(vig) = obj.get("vignette").and_then(Value::as_object) {
+            for (k, v) in vig {
+                match k.as_str() {
+                    "amount" => add_clamped(&mut updated.vignette.amount, v, "vignette.amount", -100.0, 100.0, &mut clamped)?,
+                    "midpoint" => add_clamped(&mut updated.vignette.midpoint, v, "vignette.midpoint", 0.0, 100.0, &mut clamped)?,
+                    "roundness" => add_clamped(&mut updated.vignette.roundness, v, "vignette.roundness", -100.0, 100.0, &mut clamped)?,
+                    "feather" => add_clamped(&mut updated.vignette.feather, v, "vignette.feather", 0.0, 100.0, &mut clamped)?,
+                    "highlight_protect" => add_clamped(&mut updated.vignette.highlight_protect, v, "vignette.highlight_protect", 0.0, 100.0, &mut clamped)?,
+                    other => bail!("E_INVALID: Unknown delta field vignette.{other}"),
+                }
+            }
+        }
+        if let Some(gr) = obj.get("grain").and_then(Value::as_object) {
+            for (k, v) in gr {
+                match k.as_str() {
+                    "amount" => add_clamped(&mut updated.grain.amount, v, "grain.amount", 0.0, 100.0, &mut clamped)?,
+                    "size" => add_clamped(&mut updated.grain.size, v, "grain.size", 10.0, 100.0, &mut clamped)?,
+                    "roughness" => add_clamped(&mut updated.grain.roughness, v, "grain.roughness", 0.0, 100.0, &mut clamped)?,
+                    other => bail!("E_INVALID: Unknown delta field grain.{other}"),
+                }
+            }
+        }
+        if let Some(masks) = obj.get("masks").and_then(Value::as_array) {
+            for item in masks {
+                let mobj = item.as_object().context("E_INVALID: delta masks item must be an object")?;
+                let target_id = mobj.get("id").and_then(Value::as_str);
+                let target_name = mobj.get("name").and_then(Value::as_str);
+                let layer = updated
+                    .masks
+                    .iter_mut()
+                    .find(|m| {
+                        target_id.is_some_and(|id| m.id == id)
+                            || (target_id.is_none() && target_name.is_some_and(|n| m.name == n))
+                    })
+                    .context("E_NOT_FOUND: delta mask target id/name not found in current recipe")?;
+                if let Some(op_v) = mobj.get("opacity") {
+                    add_clamped(&mut layer.opacity, op_v, &format!("masks.{}.opacity", layer.id), 0.0, 100.0, &mut clamped)?;
+                }
+                if let Some(adj_obj) = mobj.get("adjustments").and_then(Value::as_object) {
+                    let prefix = format!("masks.{}.adjustments", layer.id);
+                    for (ak, av) in adj_obj {
+                        match ak.as_str() {
+                            "exposure" => add_clamped(&mut layer.adjustments.exposure, av, &format!("{prefix}.exposure"), -4.0, 4.0, &mut clamped)?,
+                            "contrast" => add_clamped(&mut layer.adjustments.contrast, av, &format!("{prefix}.contrast"), -100.0, 100.0, &mut clamped)?,
+                            "highlights" => add_clamped(&mut layer.adjustments.highlights, av, &format!("{prefix}.highlights"), -100.0, 100.0, &mut clamped)?,
+                            "shadows" => add_clamped(&mut layer.adjustments.shadows, av, &format!("{prefix}.shadows"), -100.0, 100.0, &mut clamped)?,
+                            "whites" => add_clamped(&mut layer.adjustments.whites, av, &format!("{prefix}.whites"), -100.0, 100.0, &mut clamped)?,
+                            "blacks" => add_clamped(&mut layer.adjustments.blacks, av, &format!("{prefix}.blacks"), -100.0, 100.0, &mut clamped)?,
+                            "temp" => add_clamped(&mut layer.adjustments.temp, av, &format!("{prefix}.temp"), -100.0, 100.0, &mut clamped)?,
+                            "tint" => add_clamped(&mut layer.adjustments.tint, av, &format!("{prefix}.tint"), -100.0, 100.0, &mut clamped)?,
+                            "saturation" => add_clamped(&mut layer.adjustments.saturation, av, &format!("{prefix}.saturation"), -100.0, 100.0, &mut clamped)?,
+                            "hue" => add_clamped(&mut layer.adjustments.hue, av, &format!("{prefix}.hue"), -180.0, 180.0, &mut clamped)?,
+                            "clarity" => add_clamped(&mut layer.adjustments.clarity, av, &format!("{prefix}.clarity"), -100.0, 100.0, &mut clamped)?,
+                            "dehaze" => add_clamped(&mut layer.adjustments.dehaze, av, &format!("{prefix}.dehaze"), -100.0, 100.0, &mut clamped)?,
+                            "texture" => add_clamped(&mut layer.adjustments.texture, av, &format!("{prefix}.texture"), -100.0, 100.0, &mut clamped)?,
+                            other => bail!("E_INVALID: Unknown delta mask adjustment {other}"),
+                        }
+                    }
+                }
+            }
+        }
+        if obj.contains_key("curve") || obj.contains_key("optics") || obj.contains_key("super_res") {
+            bail!("E_INVALID: delta only supports numeric sections (use patch for curve/optics/super_res)");
+        }
+
+        updated.canonicalize();
+        updated.validate()?;
+        *self = updated;
+        Ok(clamped)
+    }
+
+    /// Server-side hard enforcement of `locked_fields`: restores any locked section, field path
+    /// (e.g. `geometry`, `wb.temp`, `tone.exposure`, `curve.luma`, `color.density`, `hsl.orange`,
+    /// `color_grading.shadows`, `masks`, `masks:<id>`) from `baseline` and returns the list of
+    /// locked fields whose proposed mutations were actually blocked.
+    pub fn enforce_locked_fields(
+        &mut self,
+        baseline: &EditRecipe,
+        locked_fields: &[String],
+    ) -> Vec<String> {
+        let mut blocked = Vec::new();
+        for raw in locked_fields {
+            let key = raw.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let changed = match key {
+                "geometry" => restore_if_diff(&mut self.geometry, &baseline.geometry),
+                "geometry.crop" => restore_if_diff(&mut self.geometry.crop, &baseline.geometry.crop),
+                "geometry.angle" => restore_f64_if_diff(&mut self.geometry.angle, baseline.geometry.angle),
+                "optics" => restore_if_diff(&mut self.optics, &baseline.optics),
+                "wb" => restore_if_diff(&mut self.wb, &baseline.wb),
+                "wb.temp" => restore_f64_if_diff(&mut self.wb.temp, baseline.wb.temp),
+                "wb.tint" => restore_f64_if_diff(&mut self.wb.tint, baseline.wb.tint),
+                "tone" => restore_if_diff(&mut self.tone, &baseline.tone),
+                "tone.exposure" => restore_f64_if_diff(&mut self.tone.exposure, baseline.tone.exposure),
+                "tone.contrast" => restore_f64_if_diff(&mut self.tone.contrast, baseline.tone.contrast),
+                "tone.highlights" => restore_f64_if_diff(&mut self.tone.highlights, baseline.tone.highlights),
+                "tone.shadows" => restore_f64_if_diff(&mut self.tone.shadows, baseline.tone.shadows),
+                "tone.whites" => restore_f64_if_diff(&mut self.tone.whites, baseline.tone.whites),
+                "tone.blacks" => restore_f64_if_diff(&mut self.tone.blacks, baseline.tone.blacks),
+                "presence" => restore_if_diff(&mut self.presence, &baseline.presence),
+                "presence.dehaze" => restore_f64_if_diff(&mut self.presence.dehaze, baseline.presence.dehaze),
+                "presence.clarity" => restore_f64_if_diff(&mut self.presence.clarity, baseline.presence.clarity),
+                "presence.texture" => restore_f64_if_diff(&mut self.presence.texture, baseline.presence.texture),
+                "presence.orton" => restore_f64_if_diff(&mut self.presence.orton, baseline.presence.orton),
+                "curve" => restore_if_diff(&mut self.curve, &baseline.curve),
+                "curve.rgb" => restore_if_diff(&mut self.curve.rgb, &baseline.curve.rgb),
+                "curve.red" => restore_if_diff(&mut self.curve.red, &baseline.curve.red),
+                "curve.green" => restore_if_diff(&mut self.curve.green, &baseline.curve.green),
+                "curve.blue" => restore_if_diff(&mut self.curve.blue, &baseline.curve.blue),
+                "curve.luma" => restore_if_diff(&mut self.curve.luma, &baseline.curve.luma),
+                "calibration" => restore_if_diff(&mut self.calibration, &baseline.calibration),
+                "calibration.shadow_tint" => restore_f64_if_diff(
+                    &mut self.calibration.shadow_tint,
+                    baseline.calibration.shadow_tint,
+                ),
+                "calibration.red" => {
+                    restore_if_diff(&mut self.calibration.red, &baseline.calibration.red)
+                }
+                "calibration.green" => {
+                    restore_if_diff(&mut self.calibration.green, &baseline.calibration.green)
+                }
+                "calibration.blue" => {
+                    restore_if_diff(&mut self.calibration.blue, &baseline.calibration.blue)
+                }
+                "color_grading" => restore_if_diff(&mut self.color_grading, &baseline.color_grading),
+                "color_grading.shadows" => restore_if_diff(&mut self.color_grading.shadows, &baseline.color_grading.shadows),
+                "color_grading.midtones" => restore_if_diff(&mut self.color_grading.midtones, &baseline.color_grading.midtones),
+                "color_grading.highlights" => restore_if_diff(&mut self.color_grading.highlights, &baseline.color_grading.highlights),
+                "color" => restore_if_diff(&mut self.color, &baseline.color),
+                "color.vibrance" => restore_f64_if_diff(&mut self.color.vibrance, baseline.color.vibrance),
+                "color.saturation" => restore_f64_if_diff(&mut self.color.saturation, baseline.color.saturation),
+                "color.density" => restore_f64_if_diff(&mut self.color.density, baseline.color.density),
+                "hsl" => restore_if_diff(&mut self.hsl, &baseline.hsl),
+                "hsl.red" => restore_if_diff(&mut self.hsl.red, &baseline.hsl.red),
+                "hsl.orange" => restore_if_diff(&mut self.hsl.orange, &baseline.hsl.orange),
+                "hsl.yellow" => restore_if_diff(&mut self.hsl.yellow, &baseline.hsl.yellow),
+                "hsl.green" => restore_if_diff(&mut self.hsl.green, &baseline.hsl.green),
+                "hsl.aqua" => restore_if_diff(&mut self.hsl.aqua, &baseline.hsl.aqua),
+                "hsl.blue" => restore_if_diff(&mut self.hsl.blue, &baseline.hsl.blue),
+                "hsl.purple" => restore_if_diff(&mut self.hsl.purple, &baseline.hsl.purple),
+                "hsl.magenta" => restore_if_diff(&mut self.hsl.magenta, &baseline.hsl.magenta),
+                "masks" => restore_if_diff(&mut self.masks, &baseline.masks),
+                "detail" => restore_if_diff(&mut self.detail, &baseline.detail),
+                "vignette" => restore_if_diff(&mut self.vignette, &baseline.vignette),
+                "grain" => restore_if_diff(&mut self.grain, &baseline.grain),
+                "super_res" => restore_if_diff(&mut self.super_res, &baseline.super_res),
+                other if other.starts_with("masks:") => {
+                    let mask_id = &other["masks:".len()..];
+                    let base_layer = baseline.masks.iter().find(|m| m.id == mask_id);
+                    let cur_pos = self.masks.iter().position(|m| m.id == mask_id);
+                    match (base_layer, cur_pos) {
+                        (Some(b), Some(idx)) if self.masks[idx] != *b => {
+                            self.masks[idx] = b.clone();
+                            true
+                        }
+                        (Some(b), None) => {
+                            if self.masks.len() < MAX_MASKS {
+                                self.masks.push(b.clone());
+                            } else if let Some(last) = self.masks.last_mut() {
+                                *last = b.clone();
+                            }
+                            true
+                        }
+                        (None, Some(idx)) => {
+                            self.masks.remove(idx);
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if changed && !blocked.iter().any(|b| b == key) {
+                blocked.push(key.to_owned());
+            }
+        }
+        if !blocked.is_empty() {
+            self.canonicalize();
+        }
+        blocked
+    }
+
+    /// Applies selected top-level sections.
     pub fn apply_sections(&mut self, source: &EditRecipe, sections: &[String]) -> Result<()> {
         for section in sections {
             match section.as_str() {
@@ -1422,11 +2319,16 @@ impl EditRecipe {
                 "optics" => self.optics = source.optics.clone(),
                 "wb" => self.wb = source.wb.clone(),
                 "tone" => self.tone = source.tone.clone(),
+                "presence" => self.presence = source.presence.clone(),
                 "curve" => self.curve = source.curve.clone(),
+                "calibration" => self.calibration = source.calibration.clone(),
+                "color_grading" => self.color_grading = source.color_grading.clone(),
                 "color" => self.color = source.color.clone(),
                 "hsl" => self.hsl = source.hsl.clone(),
                 "masks" => self.masks = source.masks.clone(),
                 "detail" => self.detail = source.detail.clone(),
+                "vignette" => self.vignette = source.vignette.clone(),
+                "grain" => self.grain = source.grain.clone(),
                 "super_res" => self.super_res = source.super_res.clone(),
                 other => bail!("E_INVALID: Unknown edit section {other}"),
             }
@@ -1455,6 +2357,24 @@ impl EditRecipe {
         let bytes = serde_json::to_vec(&clone).unwrap_or_default();
         let digest = Sha256::digest(bytes);
         hex::encode(&digest[..8])
+    }
+}
+
+fn restore_if_diff<T: Clone + PartialEq>(target: &mut T, baseline: &T) -> bool {
+    if target != baseline {
+        *target = baseline.clone();
+        true
+    } else {
+        false
+    }
+}
+
+fn restore_f64_if_diff(target: &mut f64, baseline: f64) -> bool {
+    if (*target - baseline).abs() > 1e-6 {
+        *target = baseline;
+        true
+    } else {
+        false
     }
 }
 
@@ -1718,5 +2638,52 @@ mod tests {
         assert_eq!(target.super_res.scale, 2);
         target.reset_sections(&["super_res".into()]).unwrap();
         assert_eq!(target.super_res.scale, 1);
+    }
+
+    #[test]
+    fn kroma_inspired_sections_delta_and_locked_fields_work() {
+        let mut r = EditRecipe::default();
+        r.merge_patch(&json!({
+            "presence": { "dehaze": 20, "clarity": 15, "texture": 10, "orton": 12 },
+            "curve": { "luma": [[0.0, 0.02], [0.5, 0.54], [1.0, 1.0]] },
+            "color_grading": { "shadows": { "hue": 220, "sat": 14, "luma": -5 }, "balance": 10 },
+            "color": { "density": 18 },
+            "vignette": { "amount": -20, "feather": 65 },
+            "grain": { "amount": 15, "size": 30, "roughness": 40 }
+        }))
+        .unwrap();
+        assert!(!r.is_identity());
+        assert!(r.has_pixel_edits());
+        let encoded = serde_json::to_string(&r).unwrap();
+        let decoded: EditRecipe = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(r, decoded);
+
+        // Delta additive nudging + clamping
+        let clamped = r
+            .apply_delta(&json!({
+                "tone": { "exposure": 6.5 },
+                "presence": { "dehaze": -5 },
+                "wb": { "temp": 300 }
+            }))
+            .unwrap();
+        assert_eq!(r.tone.exposure, 5.0);
+        assert!(clamped.contains(&"tone.exposure".to_owned()));
+        assert_eq!(r.presence.dehaze, 15.0);
+        assert_eq!(r.wb.mode, "custom");
+        assert_eq!(r.wb.temp, 5800.0);
+
+        // Hard lock enforcement restores locked fields from baseline
+        let baseline = r.clone();
+        r.tone.exposure = -1.0;
+        r.presence.dehaze = 50.0;
+        r.vignette.amount = -60.0;
+        let blocked = r.enforce_locked_fields(
+            &baseline,
+            &["tone.exposure".into(), "presence".into()],
+        );
+        assert_eq!(blocked, vec!["tone.exposure", "presence"]);
+        assert_eq!(r.tone.exposure, baseline.tone.exposure);
+        assert_eq!(r.presence.dehaze, baseline.presence.dehaze);
+        assert_eq!(r.vignette.amount, -60.0);
     }
 }

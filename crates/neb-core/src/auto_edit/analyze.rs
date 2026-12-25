@@ -55,6 +55,8 @@ pub struct OpticalAnalysis {
     pub auto_wb: AutoWbEstimate,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lens_profile: Option<LensProfileMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aesthetic_signature: Option<crate::critic::AestheticSignature>,
 }
 
 fn round3(v: f64) -> f64 {
@@ -256,8 +258,21 @@ pub fn analyze_optical_image(
     }
 
     let dark_fraction = (dark_pixels as f64) / total_f;
-    // Night / low-key scene heuristic: majority of frame is dark while highlights aren't globally bright
-    let is_night_scene = percentiles.p50 < 0.26 && dark_fraction > 0.52 && percentiles.p95 < 0.78;
+    // Night / low-key scene heuristic (OKLab L percentiles):
+    // 1. Classic dark/astro night frame
+    // 2. High-contrast low-key night scene with bright neon/headlight spikes
+    // 3. Urban night street scene with warm tungsten/storefront midtones (deep p05 shadow floor, no bright daylight sky p95)
+    let is_night_scene = (percentiles.p50 < 0.26 && dark_fraction > 0.52 && percentiles.p95 < 0.78)
+        || (dark_fraction > 0.44
+            && percentiles.p25 < 0.16
+            && percentiles.p50 < 0.30
+            && percentiles.p95 < 0.90)
+        || (dark_fraction > 0.28
+            && percentiles.p05 < 0.085
+            && percentiles.p25 < 0.22
+            && percentiles.p50 < 0.44
+            && percentiles.p75 < 0.62
+            && percentiles.p95 < 0.86);
 
     // HH1 wavelet MAD noise estimation on original (un-downsampled if possible) or 640px planes.
     // Using the 640px plane is fast (< 1ms) and well-calibrated; compute both luma and opponent chroma.
@@ -299,6 +314,7 @@ pub fn analyze_optical_image(
     let max_rgb_p95 = round3(percentile_from_hist(&max_rgb_hist, total_u64, 0.95));
     let max_rgb_p99 = round3(percentile_from_hist(&max_rgb_hist, total_u64, 0.99));
     let min_rgb_p05 = round3(percentile_from_hist(&min_rgb_hist, total_u64, 0.05));
+    let aesthetic_signature = Some(crate::critic::compute_aesthetic_signature_rgb(&work));
 
     OpticalAnalysis {
         analyzed_width: w as u32,
@@ -327,5 +343,6 @@ pub fn analyze_optical_image(
         auto_level,
         auto_wb,
         lens_profile,
+        aesthetic_signature,
     }
 }

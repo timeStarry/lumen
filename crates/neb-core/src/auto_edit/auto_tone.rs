@@ -226,6 +226,7 @@ pub fn solve_auto_tone_and_color(
     let color = ColorEdit {
         vibrance: (vibrance * s).round(),
         saturation: (saturation * s).round(),
+        density: 0.0,
     };
     let _ = p5; // retained for percentile consistency
     (tone, color)

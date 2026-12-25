@@ -681,6 +681,30 @@ impl Service {
         sandbox_recipe: Option<&neb_core::EditRecipe>,
         compare_before: bool,
     ) -> Result<neb_core::AiProxyRender, CommandError> {
+        self.render_ai_proxy_ext(
+            id,
+            profile,
+            source_mode,
+            sandbox_recipe,
+            compare_before,
+            false,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_ai_proxy_ext(
+        &self,
+        id: &str,
+        profile: neb_core::AiProxyProfile,
+        source_mode: neb_core::AiProxySource,
+        sandbox_recipe: Option<&neb_core::EditRecipe>,
+        compare_before: bool,
+        compare_original: bool,
+        show_mask: Option<&str>,
+        clip_overlay: bool,
+    ) -> Result<neb_core::AiProxyRender, CommandError> {
         (|| -> Result<neb_core::AiProxyRender> {
             let asset = self.core.asset(id)?;
             ensure!(
@@ -695,13 +719,16 @@ impl Service {
             };
             if asset.source_key.is_none() {
                 let path = self.core.local_original_path(id)?;
-                neb_core::render_ai_proxy(
+                neb_core::render_ai_proxy_ext(
                     &path,
                     base_edit.as_ref(),
                     sandbox_recipe,
                     profile,
                     source_mode,
                     compare_before,
+                    compare_original,
+                    show_mask,
+                    clip_overlay,
                     &asset.metadata,
                     focus_center,
                 )
@@ -721,15 +748,199 @@ impl Service {
                     self.render_preview_with_mode(&asset, tier, true, false)?
                 };
                 let source_kind = base_img.source.clone();
-                neb_core::render_ai_proxy_from_jpeg(
+                neb_core::render_ai_proxy_from_jpeg_ext(
                     &base_img.jpeg,
                     source_kind,
                     base_edit.as_ref(),
                     sandbox_recipe,
                     profile,
                     compare_before,
+                    compare_original,
+                    show_mask,
+                    clip_overlay,
                     &asset.metadata,
                     focus_center,
+                )
+            }
+        })()
+        .map_err(Into::into)
+    }
+
+    /// Resolves a candidate sandbox recipe from either a full recipe, merge patch, or numeric delta
+    /// against the asset's currently saved `EditRecipe`. Returns `(resolved_recipe, clamped_fields, current_edit_hash)`.
+    pub fn resolve_sandbox_recipe(
+        &self,
+        id: &str,
+        recipe: Option<&neb_core::EditRecipe>,
+        patch: Option<&Value>,
+        delta: Option<&Value>,
+    ) -> Result<(Option<neb_core::EditRecipe>, Vec<String>, Option<String>), CommandError> {
+        (|| -> Result<(Option<neb_core::EditRecipe>, Vec<String>, Option<String>)> {
+            let asset = self.core.asset(id)?;
+            let current = asset.effective_edit();
+            let current_hash = current.as_ref().map(neb_core::EditRecipe::stable_hash);
+            if let Some(full) = recipe {
+                return Ok((Some(full.clone()), Vec::new(), current_hash));
+            }
+            if let Some(p) = patch {
+                let mut next = current.unwrap_or_default();
+                next.merge_patch(p)?;
+                return Ok((Some(next), Vec::new(), current_hash));
+            }
+            if let Some(d) = delta {
+                let mut next = current.unwrap_or_default();
+                let clamped = next.apply_delta(d)?;
+                return Ok((Some(next), clamped, current_hash));
+            }
+            Ok((None, Vec::new(), current_hash))
+        })()
+        .map_err(Into::into)
+    }
+
+    /// Inspects 1..=4 normalized regions at native 1:1 resolution with Before/After OKLab & EV gap metrics.
+    pub fn inspect_regions(
+        &self,
+        id: &str,
+        source_mode: neb_core::AiProxySource,
+        sandbox_recipe: Option<&neb_core::EditRecipe>,
+        specs: &[neb_core::InspectRegionSpec],
+        build_sheet: bool,
+    ) -> Result<neb_core::InspectRegionsRender, CommandError> {
+        (|| -> Result<neb_core::InspectRegionsRender> {
+            let asset = self.core.asset(id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持局部 1:1 检视"
+            );
+            let base_edit = asset.effective_edit();
+            if asset.source_key.is_none() {
+                let path = self.core.local_original_path(id)?;
+                neb_core::render_inspect_regions(
+                    &path,
+                    base_edit.as_ref(),
+                    sandbox_recipe,
+                    source_mode,
+                    specs,
+                    build_sheet,
+                )
+            } else {
+                let want_raw = source_mode != neb_core::AiProxySource::Embedded && asset.kind == "raw";
+                let base_img = if want_raw {
+                    match self.render_preview_with_mode(&asset, PreviewTier::Full, true, true) {
+                        Ok(img) => img,
+                        Err(_) => {
+                            self.render_preview_with_mode(&asset, PreviewTier::Full, true, false)?
+                        }
+                    }
+                } else {
+                    self.render_preview_with_mode(&asset, PreviewTier::Full, true, false)?
+                };
+                let source_kind = base_img.source.clone();
+                neb_core::render_inspect_regions_from_jpeg(
+                    &base_img.jpeg,
+                    source_kind,
+                    base_edit.as_ref(),
+                    sandbox_recipe,
+                    specs,
+                    build_sheet,
+                )
+            }
+        })()
+        .map_err(Into::into)
+    }
+
+    /// Returns all canonical local library root directories plus the asset's original path (if local)
+    /// so CLI `--overwrite` can guarantee it never modifies any catalog original or library folder.
+    pub fn protected_roots_for_asset(&self, id: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(path) = self.core.local_original_path(id) {
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                out.push(canon);
+            } else {
+                out.push(path);
+            }
+        }
+        if let Ok(libs) = self.core.dispatch("library.list", json!({})) {
+            if let Some(arr) = libs.as_array() {
+                for lib in arr {
+                    if let Some(root) = lib.get("root").and_then(Value::as_str) {
+                        let p = PathBuf::from(root);
+                        if let Ok(canon) = std::fs::canonicalize(&p) {
+                            out.push(canon);
+                        } else if !root.is_empty() {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Samples a normalized `(px, py)` point with optional sandbox edit and returns exact OKLab + mask suggestions.
+    pub fn sample_point(
+        &self,
+        id: &str,
+        source_mode: neb_core::AiProxySource,
+        sandbox_recipe: Option<&neb_core::EditRecipe>,
+        px: f64,
+        py: f64,
+        radius: f64,
+    ) -> Result<(neb_core::PointSampleResult, String), CommandError> {
+        (|| -> Result<(neb_core::PointSampleResult, String)> {
+            let asset = self.core.asset(id)?;
+            ensure!(asset.kind != "video", "E_UNSUPPORTED: 视频暂不支持点吸管采样");
+            let base_edit = asset.effective_edit();
+            let effective = sandbox_recipe.or(base_edit.as_ref());
+            if asset.source_key.is_none() {
+                let path = self.core.local_original_path(id)?;
+                neb_core::render_point_sample(&path, effective, source_mode, px, py, radius)
+            } else {
+                let base_img = self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
+                neb_core::render_point_sample_from_jpeg(
+                    &base_img.jpeg,
+                    base_img.source.clone(),
+                    effective,
+                    px,
+                    py,
+                    radius,
+                )
+            }
+        })()
+        .map_err(Into::into)
+    }
+
+    /// Renders Original (`0`) + `1..=3` candidate recipes into a 2x2 badged comparison grid with Critic metrics.
+    pub fn render_variants_grid(
+        &self,
+        id: &str,
+        source_mode: neb_core::AiProxySource,
+        candidates: &[(String, neb_core::EditRecipe)],
+        tile_max: u32,
+    ) -> Result<neb_core::VariantsGridRender, CommandError> {
+        (|| -> Result<neb_core::VariantsGridRender> {
+            let asset = self.core.asset(id)?;
+            ensure!(
+                asset.kind != "video",
+                "E_UNSUPPORTED: 视频暂不支持多方案对比网格"
+            );
+            if asset.source_key.is_none() {
+                let path = self.core.local_original_path(id)?;
+                neb_core::render_variants_grid_file(
+                    &path,
+                    candidates,
+                    source_mode,
+                    tile_max,
+                    &asset.metadata,
+                )
+            } else {
+                let base_img = self.render_preview_with_mode(&asset, PreviewTier::P2560, true, false)?;
+                neb_core::render_variants_grid_from_jpeg(
+                    &base_img.jpeg,
+                    base_img.source.clone(),
+                    candidates,
+                    tile_max,
+                    &asset.metadata,
                 )
             }
         })()
@@ -2044,11 +2255,19 @@ impl Service {
         }
         if matches!(command, "edit.set" | "edit.reset") {
             let asset_id = string(&params, "id")?.to_owned();
-            self.core.dispatch(command, params)?;
+            let dispatched = self.core.dispatch(command, params)?;
             self.previews
                 .remove_prefix(&format!("preview-v3:{asset_id}:"));
             self.enqueue_remote_xmp_if_enabled(std::slice::from_ref(&asset_id), false);
-            return self.asset_value(&self.core.asset(&asset_id)?);
+            let mut out = self.asset_value(&self.core.asset(&asset_id)?)?;
+            if let (Some(src), Some(dst)) = (dispatched.as_object(), out.as_object_mut()) {
+                for key in ["edit_hash", "clamped_fields", "blocked_locked_fields"] {
+                    if let Some(val) = src.get(key) {
+                        dst.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+            return Ok(out);
         }
         if command == "edit.batch_apply" {
             let value = self.core.dispatch(command, params)?;

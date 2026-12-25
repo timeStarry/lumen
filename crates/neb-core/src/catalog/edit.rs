@@ -187,10 +187,12 @@ impl Core {
                 }
             }
         }
+        let edit_hash = effective.as_ref().map(EditRecipe::stable_hash);
         Ok(json!({
             "id": asset.id,
             "edit": effective,
             "has_edits": effective.is_some(),
+            "edit_hash": edit_hash,
             "external_xmp_advanced": external_xmp_advanced,
         }))
     }
@@ -445,34 +447,107 @@ impl Core {
         );
         let has_recipe = params.get("recipe").is_some();
         let has_patch = params.get("patch").is_some();
+        let has_delta = params.get("delta").is_some();
+        let mode_count = usize::from(has_recipe) + usize::from(has_patch) + usize::from(has_delta);
         ensure!(
-            has_recipe || has_patch,
-            "E_INVALID: edit.set requires recipe or patch"
+            mode_count == 1,
+            "E_INVALID: edit.set requires exactly one of recipe, patch, or delta"
         );
 
-        let next_recipe = if let Some(recipe_val) = params.get("recipe") {
-            if recipe_val.is_null() {
-                None
-            } else {
-                EditRecipe::from_input(recipe_val.clone())?.into_non_identity()?
-            }
-        } else {
-            let patch = params.get("patch").expect("checked above");
-            let mut recipe = current.effective_edit().unwrap_or_default();
-            recipe.merge_patch(patch)?;
-            recipe.into_non_identity()?
+        let locked_fields: Vec<String> = match params.get("locked_fields") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                .context("E_INVALID: locked_fields must be an array of strings")?,
+            _ => Vec::new(),
         };
+        let expected_hash: Option<String> = match params.get("expected_edit_hash") {
+            None => None,
+            Some(Value::Null) => Some(String::new()),
+            Some(Value::String(s)) => Some(s.trim().to_owned()),
+            Some(_) => bail!("E_INVALID: expected_edit_hash must be a string or null"),
+        };
+
+        let current_effective = current.effective_edit();
+        let actual_hash = current_effective.as_ref().map(EditRecipe::stable_hash);
+        if let Some(ref exp) = expected_hash {
+            let matches = if exp.is_empty() || exp.eq_ignore_ascii_case("none") {
+                actual_hash.is_none()
+            } else {
+                actual_hash.as_deref() == Some(exp.as_str())
+            };
+            ensure!(
+                matches,
+                "E_CONFLICT: Asset recipe changed concurrently (expected {}, actual {})",
+                if exp.is_empty() { "none" } else { exp.as_str() },
+                actual_hash.as_deref().unwrap_or("none")
+            );
+        }
+
+        let baseline = current_effective.unwrap_or_default();
+        let mut clamped_fields: Vec<String> = Vec::new();
+        let mut next_mut = if let Some(recipe_val) = params.get("recipe") {
+            if recipe_val.is_null() {
+                EditRecipe::default()
+            } else {
+                EditRecipe::from_input(recipe_val.clone())?
+            }
+        } else if let Some(patch) = params.get("patch") {
+            let mut recipe = baseline.clone();
+            recipe.merge_patch(patch)?;
+            recipe
+        } else {
+            let delta = params.get("delta").expect("checked above");
+            let mut recipe = baseline.clone();
+            clamped_fields = recipe.apply_delta(delta)?;
+            recipe
+        };
+
+        let blocked_locked_fields = if locked_fields.is_empty() {
+            Vec::new()
+        } else {
+            next_mut.enforce_locked_fields(&baseline, &locked_fields)
+        };
+        let next_recipe = next_mut.into_non_identity()?;
+        let next_hash = next_recipe.as_ref().map(EditRecipe::stable_hash);
 
         let (edit_json, crop_json) = serialize_synced_edit(next_recipe)?;
         {
             let mut db = self.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if expected_hash.is_some() {
+                let row: Option<(Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT crop_json, edit_json FROM assets WHERE id=?1 AND trashed_at IS NULL",
+                        [&asset_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((cur_crop, cur_edit)) = row else {
+                    bail!("E_NOT_FOUND: Asset does not exist");
+                };
+                let cur_eff =
+                    parse_effective_edit_columns(cur_edit.as_deref(), cur_crop.as_deref())?;
+                let tx_hash = cur_eff.as_ref().map(EditRecipe::stable_hash);
+                ensure!(
+                    tx_hash == actual_hash,
+                    "E_CONFLICT: Asset recipe changed concurrently during commit"
+                );
+            }
             persist_asset_edit_tx(&tx, &asset_id, edit_json.as_deref(), crop_json.as_deref())?;
             tx.commit()?;
         }
         self.previews.remove_prefix(&format!("{asset_id}:"));
         self.sync_xmp_if_enabled(std::slice::from_ref(&asset_id));
-        Ok(serde_json::to_value(self.asset(&asset_id)?)?)
+        let mut out = serde_json::to_value(self.asset(&asset_id)?)?;
+        if let Some(map) = out.as_object_mut() {
+            map.insert("edit_hash".into(), json!(next_hash));
+            if !clamped_fields.is_empty() {
+                map.insert("clamped_fields".into(), json!(clamped_fields));
+            }
+            if !blocked_locked_fields.is_empty() {
+                map.insert("blocked_locked_fields".into(), json!(blocked_locked_fields));
+            }
+        }
+        Ok(out)
     }
 
     fn edit_reset(&self, params: Value) -> Result<Value> {
@@ -522,7 +597,11 @@ impl Core {
             #[serde(default)]
             patch: Option<Value>,
             #[serde(default)]
+            delta: Option<Value>,
+            #[serde(default)]
             sections: Vec<String>,
+            #[serde(default)]
+            locked_fields: Vec<String>,
         }
         #[derive(Deserialize)]
         struct BatchApplyArgs {
@@ -535,7 +614,11 @@ impl Core {
             #[serde(default)]
             patch: Option<Value>,
             #[serde(default)]
+            delta: Option<Value>,
+            #[serde(default)]
             sections: Vec<String>,
+            #[serde(default)]
+            locked_fields: Vec<String>,
             #[serde(default)]
             label: Option<String>,
             #[serde(default)]
@@ -546,28 +629,38 @@ impl Core {
             Reset,
             Recipe(Box<EditRecipe>),
             Patch(Value),
+            Delta(Value),
         }
         struct ResolvedBatchEntry {
             asset_id: String,
             spec: ResolvedTargetSpec,
             sections: Vec<String>,
+            locked_fields: Vec<String>,
         }
-        fn parse_spec(recipe: Option<&Value>, patch: Option<&Value>) -> Result<ResolvedTargetSpec> {
+        fn parse_spec(
+            recipe: Option<&Value>,
+            patch: Option<&Value>,
+            delta: Option<&Value>,
+        ) -> Result<ResolvedTargetSpec> {
             ensure!(
-                recipe.is_some() || patch.is_some(),
-                "E_INVALID: edit.batch_apply requires recipe or patch"
+                recipe.is_some() || patch.is_some() || delta.is_some(),
+                "E_INVALID: edit.batch_apply requires recipe, patch, or delta"
             );
-            match (recipe, patch) {
-                (Some(v), _) if v.is_null() => Ok(ResolvedTargetSpec::Reset),
-                (Some(v), _) => {
+            match (recipe, patch, delta) {
+                (Some(v), _, _) if v.is_null() => Ok(ResolvedTargetSpec::Reset),
+                (Some(v), _, _) => {
                     let r = EditRecipe::from_input(v.clone())?;
                     Ok(ResolvedTargetSpec::Recipe(Box::new(r)))
                 }
-                (None, Some(p)) => {
+                (None, Some(p), _) => {
                     ensure!(p.is_object(), "E_INVALID: Edit patch must be a JSON object");
                     Ok(ResolvedTargetSpec::Patch(p.clone()))
                 }
-                (None, None) => unreachable!(),
+                (None, None, Some(d)) => {
+                    ensure!(d.is_object(), "E_INVALID: Edit delta must be a JSON object");
+                    Ok(ResolvedTargetSpec::Delta(d.clone()))
+                }
+                (None, None, None) => unreachable!(),
             }
         }
 
@@ -614,11 +707,19 @@ impl Core {
                 let spec = parse_spec(
                     item.recipe.as_ref().or(args.recipe.as_ref()),
                     item.patch.as_ref().or(args.patch.as_ref()),
+                    item.delta.as_ref().or(args.delta.as_ref()),
                 )?;
+                let mut merged_locks = args.locked_fields.clone();
+                for lf in &item.locked_fields {
+                    if !merged_locks.contains(lf) {
+                        merged_locks.push(lf.clone());
+                    }
+                }
                 entries.push(ResolvedBatchEntry {
                     asset_id: item.id.clone(),
                     spec,
                     sections: item_sections,
+                    locked_fields: merged_locks,
                 });
             }
         } else {
@@ -626,8 +727,12 @@ impl Core {
                 (1..=1000).contains(&args.ids.len()),
                 "E_INVALID: A batch must contain 1 to 1000 assets"
             );
-            // Validate shared recipe/patch once up front and clone for each target asset.
-            let shared_spec = parse_spec(args.recipe.as_ref(), args.patch.as_ref())?;
+            // Validate shared recipe/patch/delta once up front and clone for each target asset.
+            let shared_spec = parse_spec(
+                args.recipe.as_ref(),
+                args.patch.as_ref(),
+                args.delta.as_ref(),
+            )?;
             let mut unique_ids = Vec::with_capacity(args.ids.len());
             for raw_id in &args.ids {
                 if !unique_ids.contains(raw_id) {
@@ -639,6 +744,7 @@ impl Core {
                     asset_id,
                     spec: shared_spec.clone(),
                     sections: args.sections.clone(),
+                    locked_fields: args.locked_fields.clone(),
                 });
             }
         }
@@ -648,6 +754,8 @@ impl Core {
         let mut items = Vec::new();
         let mut updated_ids = Vec::new();
         let mut skipped = Vec::new();
+        let mut blocked_locked_by_asset: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
 
         {
             let mut db = self.db()?;
@@ -672,31 +780,44 @@ impl Core {
                     before_edit_json.as_deref(),
                     before_crop_json.as_deref(),
                 )?;
-                let next_recipe = match &entry.spec {
+                let baseline = before_effective.clone().unwrap_or_default();
+                let mut next_mut = match &entry.spec {
                     ResolvedTargetSpec::Reset => {
                         if entry.sections.is_empty() || entry.sections.iter().any(|s| s == "all") {
-                            None
+                            EditRecipe::default()
                         } else {
-                            let mut base = before_effective.unwrap_or_default();
+                            let mut base = baseline.clone();
                             base.reset_sections(&entry.sections)?;
-                            base.into_non_identity()?
+                            base
                         }
                     }
                     ResolvedTargetSpec::Recipe(src) => {
                         if entry.sections.is_empty() || entry.sections.iter().any(|s| s == "all") {
-                            (**src).clone().into_non_identity()?
+                            (**src).clone()
                         } else {
-                            let mut base = before_effective.unwrap_or_default();
+                            let mut base = baseline.clone();
                             base.apply_sections(src, &entry.sections)?;
-                            base.into_non_identity()?
+                            base
                         }
                     }
                     ResolvedTargetSpec::Patch(patch) => {
-                        let mut base = before_effective.unwrap_or_default();
+                        let mut base = baseline.clone();
                         base.merge_patch(patch)?;
-                        base.into_non_identity()?
+                        base
+                    }
+                    ResolvedTargetSpec::Delta(delta) => {
+                        let mut base = baseline.clone();
+                        base.apply_delta(delta)?;
+                        base
                     }
                 };
+                if !entry.locked_fields.is_empty() {
+                    let blocked = next_mut.enforce_locked_fields(&baseline, &entry.locked_fields);
+                    if !blocked.is_empty() {
+                        blocked_locked_by_asset.insert(asset_id.clone(), blocked);
+                    }
+                }
+                let next_recipe = next_mut.into_non_identity()?;
                 let (after_edit_json, after_crop_json) = serialize_synced_edit(next_recipe)?;
                 persist_asset_edit_tx(
                     &tx,
@@ -732,12 +853,16 @@ impl Core {
             self.sync_xmp_if_enabled(&updated_ids);
         }
 
-        Ok(json!({
+        let mut res = json!({
             "batch_id": if updated_ids.is_empty() { Value::Null } else { json!(batch_id) },
             "updated": updated_ids.len(),
             "updated_ids": updated_ids,
             "skipped": skipped,
-        }))
+        });
+        if !blocked_locked_by_asset.is_empty() {
+            res["blocked_locked_fields"] = json!(blocked_locked_by_asset);
+        }
+        Ok(res)
     }
 
     fn edit_batch_undo(&self, params: Value) -> Result<Value> {

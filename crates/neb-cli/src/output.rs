@@ -16,6 +16,36 @@ struct PendingFile {
     requested: PathBuf,
     target: PathBuf,
     temporary: NamedTempFile,
+    overwrite: bool,
+}
+
+fn normalize_for_prefix_compare(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = resolved.to_string_lossy().to_lowercase();
+    if cfg!(windows) {
+        if let Some(stripped) = s.strip_prefix(r"\\?\unc\") {
+            s = format!(r"\\{stripped}");
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_owned();
+        }
+        s = s.replace('/', "\\");
+    }
+    s.trim_end_matches(['\\', '/']).to_owned()
+}
+
+fn same_or_inside_path(candidate: &Path, root: &Path) -> bool {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if cfg!(any(windows, target_os = "macos")) {
+        let c = normalize_for_prefix_compare(candidate);
+        let r = normalize_for_prefix_compare(&canon_root);
+        if r.is_empty() {
+            return false;
+        }
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        c == r || c.starts_with(&format!("{r}{sep}"))
+    } else {
+        candidate == canon_root || candidate.starts_with(&canon_root)
+    }
 }
 
 fn write_error(path: &Path, err: io::Error) -> CommandError {
@@ -28,7 +58,7 @@ fn write_error(path: &Path, err: io::Error) -> CommandError {
 }
 
 impl PendingFile {
-    fn new(path: &Path) -> CliResult<Self> {
+    fn new(path: &Path, overwrite: bool, protected_roots: &[PathBuf]) -> CliResult<Self> {
         let Some(name) = path.file_name() else {
             return Err(error("E_INVALID", "An output filename is required"));
         };
@@ -49,26 +79,56 @@ impl PendingFile {
             .unwrap_or_else(|| Path::new("."));
         let parent = fs::canonicalize(parent).map_err(|e| write_error(path, e))?;
         let target = parent.join(name);
-        // Include dangling symlinks. This early check saves a potentially
-        // expensive remote read, but never replaces the no-clobber commit.
-        match target.symlink_metadata() {
-            Ok(_) => {
-                return Err(error(
-                    "E_EXISTS",
-                    format!(
-                        "{} already exists. Choose a new output path.",
-                        path.display()
-                    ),
-                ))
+        if overwrite {
+            for root in protected_roots {
+                if same_or_inside_path(&target, root) {
+                    return Err(error(
+                        "E_FORBIDDEN",
+                        format!(
+                            "Refusing --overwrite inside catalog library or original path: {}",
+                            path.display()
+                        ),
+                    ));
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(write_error(path, e)),
+            match target.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || meta.is_dir() {
+                        return Err(error(
+                            "E_FORBIDDEN",
+                            format!(
+                                "Refusing --overwrite on symlink or directory: {}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(write_error(path, e)),
+            }
+        } else {
+            // Include dangling symlinks. This early check saves a potentially
+            // expensive remote read, but never replaces the no-clobber commit.
+            match target.symlink_metadata() {
+                Ok(_) => {
+                    return Err(error(
+                        "E_EXISTS",
+                        format!(
+                            "{} already exists. Choose a new output path or pass --overwrite for temporary previews.",
+                            path.display()
+                        ),
+                    ))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(write_error(path, e)),
+            }
         }
         let temporary = NamedTempFile::new_in(parent).map_err(|e| write_error(path, e))?;
         Ok(Self {
             requested: path.to_owned(),
             target,
             temporary,
+            overwrite,
         })
     }
 
@@ -80,9 +140,15 @@ impl PendingFile {
     }
 
     fn publish(self) -> CliResult<PathBuf> {
-        self.temporary
-            .persist_noclobber(self.target)
-            .map_err(|e| write_error(&self.requested, e.error))?;
+        if self.overwrite {
+            self.temporary
+                .persist(self.target)
+                .map_err(|e| write_error(&self.requested, e.error))?;
+        } else {
+            self.temporary
+                .persist_noclobber(self.target)
+                .map_err(|e| write_error(&self.requested, e.error))?;
+        }
         Ok(self.requested)
     }
 }
@@ -94,8 +160,21 @@ pub(crate) struct Outputs {
 
 impl Outputs {
     pub(crate) fn new(main: Option<&Path>, detail: Option<&Path>) -> CliResult<Self> {
-        let main = main.map(PendingFile::new).transpose()?;
-        let detail = detail.map(PendingFile::new).transpose()?;
+        Self::new_with_overwrite(main, detail, false, &[])
+    }
+
+    pub(crate) fn new_with_overwrite(
+        main: Option<&Path>,
+        detail: Option<&Path>,
+        overwrite: bool,
+        protected_roots: &[PathBuf],
+    ) -> CliResult<Self> {
+        let main = main
+            .map(|p| PendingFile::new(p, overwrite, protected_roots))
+            .transpose()?;
+        let detail = detail
+            .map(|p| PendingFile::new(p, overwrite, protected_roots))
+            .transpose()?;
         if let (Some(a), Some(b)) = (&main, &detail) {
             let same = a.target == b.target
                 || (cfg!(any(windows, target_os = "macos"))
@@ -212,5 +291,35 @@ mod tests {
         assert_eq!(fs::read(&main).unwrap(), b"preview");
         assert_eq!(fs::read(&detail).unwrap(), b"other process");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn overwrite_replaces_existing_work_file_but_refuses_protected_library_roots() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        let out_file = work_dir.path().join("iter.jpg");
+        fs::write(&out_file, b"v1").unwrap();
+
+        // Overwrite works outside protected roots
+        let outputs =
+            Outputs::new_with_overwrite(Some(&out_file), None, true, &[lib_dir.path().to_path_buf()])
+                .unwrap();
+        outputs.publish(b"v2", None).unwrap();
+        assert_eq!(fs::read(&out_file).unwrap(), b"v2");
+
+        // Overwrite refuses any target inside a protected library root
+        let lib_photo = lib_dir.path().join("nested").join("photo.jpg");
+        fs::create_dir_all(lib_photo.parent().unwrap()).unwrap();
+        fs::write(&lib_photo, b"original").unwrap();
+        let err = Outputs::new_with_overwrite(
+            Some(&lib_photo),
+            None,
+            true,
+            &[lib_dir.path().to_path_buf()],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.code, "E_FORBIDDEN");
+        assert_eq!(fs::read(&lib_photo).unwrap(), b"original");
     }
 }

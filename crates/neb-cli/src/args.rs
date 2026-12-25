@@ -71,6 +71,21 @@ pub(crate) enum Action {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Inspect 1 to 4 normalized regions at native 1:1 resolution with OKLab & EV contrast metrics.
+    #[command(
+        after_help = "Examples:\n  lumen-cli inspect --id ASSET_ID --boxes \"face:0.35,0.15,0.25,0.25;sky:0.0,0.0,1.0,0.25\" --out check_1to1.jpg\n  lumen-cli inspect --id ASSET_ID --boxes \"subject:0.4,0.3,0.2,0.2\" --patch '{\"tone\":{\"shadows\":25}}' --out sub.jpg\n  lumen-cli inspect --id ASSET_ID --regions '[{\"id\":\"eye\",\"point\":[0.5,0.3]}]' --out eye.jpg"
+    )]
+    Inspect(InspectArgs),
+    /// Sample a normalized point (x,y) to get sRGB, OKLab, and ready-to-use color_range / luma_range mask suggestions.
+    #[command(
+        after_help = "Examples:\n  lumen-cli sample --id ASSET_ID --point 0.48,0.42\n  lumen-cli sample --id ASSET_ID --point 0.72,0.68 --radius 0.015 --patch '{\"wb\":{\"mode\":\"custom\",\"temp\":5800}}'"
+    )]
+    Sample(SampleArgs),
+    /// Render Original (0) plus 1 to 3 candidate patches/recipes in a 2x2 labeled comparison grid with per-variant Critic scores.
+    #[command(
+        after_help = "Examples:\n  lumen-cli variants --id ASSET_ID --patches @warm.json,@cool.json,@film.json --out grid.jpg\n  lumen-cli variants --id ASSET_ID --recipes @r1.json,@r2.json --tile 512 --out grid.jpg --overwrite"
+    )]
+    Variants(VariantsArgs),
     /// Apply automatic edits to a photo. Use --dry-run to inspect them first.
     Auto {
         #[arg(long)]
@@ -133,28 +148,124 @@ pub(crate) struct ProxyArgs {
     #[arg(long, default_value = "auto")]
     pub source: String,
     /// Preview a complete EditRecipe without saving it. Accepts JSON, @file or stdin (-).
-    #[arg(long, value_name = "JSON|@FILE|-")]
+    #[arg(long, value_name = "JSON|@FILE|-", group = "candidate")]
     pub recipe: Option<String>,
-    /// Show the current edit and proposed recipe side by side.
-    #[arg(long, requires = "recipe")]
+    /// Preview an incremental JSON merge patch on top of the saved recipe. Accepts JSON, @file or stdin (-).
+    #[arg(long, value_name = "JSON|@FILE|-", group = "candidate")]
+    pub patch: Option<String>,
+    /// Preview additive numeric deltas on top of the saved recipe. Accepts JSON, @file or stdin (-).
+    #[arg(long, value_name = "JSON|@FILE|-", group = "candidate")]
+    pub delta: Option<String>,
+    /// Show the current edit and proposed recipe/patch/delta side by side.
+    #[arg(long, requires = "candidate", conflicts_with = "compare_original")]
     pub compare_before: bool,
+    /// Show the unedited original photo beside the saved (or proposed) edit.
+    #[arg(long, conflicts_with = "compare_before")]
+    pub compare_original: bool,
+    /// Overlay translucent ruby mask coverage for a mask ID, name, or "all".
+    #[arg(long, value_name = "MASK_ID|NAME|all")]
+    pub show_mask: Option<String>,
+    /// Paint highlight (red) and shadow (blue) clipping indicators onto the preview.
+    #[arg(long)]
+    pub clip_overlay: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct SampleArgs {
+    /// Asset ID from asset.list or file.open.
+    #[arg(long)]
+    pub id: String,
+    /// Normalized coordinates "x,y" in 0..1 (top-left origin).
+    #[arg(long, value_name = "X,Y")]
+    pub point: String,
+    /// Normalized sampling radius (0.002 to 0.25, default 0.02).
+    #[arg(long, default_value_t = 0.02)]
+    pub radius: f64,
+    /// RAW decode preference: auto, raw or embedded.
+    #[arg(long, default_value = "auto")]
+    pub source: String,
+    /// Evaluate with a complete candidate EditRecipe without saving.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["patch", "delta"])]
+    pub recipe: Option<String>,
+    /// Evaluate with an incremental JSON merge patch on top of the saved recipe.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["recipe", "delta"])]
+    pub patch: Option<String>,
+    /// Evaluate with additive numeric deltas on top of the saved recipe.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["recipe", "patch"])]
+    pub delta: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct VariantsArgs {
+    /// Asset ID from asset.list or file.open.
+    #[arg(long)]
+    pub id: String,
+    /// 1 to 3 merge patch specs (JSON or @file), merged onto the saved recipe. Repeat flag or separate @files with commas.
+    #[arg(long, value_name = "JSON|@FILE", value_delimiter = ',', conflicts_with = "recipes")]
+    pub patches: Vec<String>,
+    /// 1 to 3 full EditRecipe specs (JSON or @file). Repeat flag or separate @files with commas.
+    #[arg(long, value_name = "JSON|@FILE", value_delimiter = ',', conflicts_with = "patches")]
+    pub recipes: Vec<String>,
+    /// RAW decode preference: auto, raw or embedded.
+    #[arg(long, default_value = "auto")]
+    pub source: String,
+    /// Max longest edge per tile (256 to 1024, default 512).
+    #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(256..=1024))]
+    pub tile: u32,
+    /// Output JPEG path for the labeled 2x2 grid (0=original, 1..3=candidates).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Allow overwriting an existing temporary output file (never overwrites catalog libraries or originals).
+    #[arg(long)]
+    pub overwrite: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct InspectArgs {
+    /// Asset ID from asset.list or file.open.
+    #[arg(long)]
+    pub id: String,
+    /// Shorthand semicolon-separated boxes: "name:x,y,w,h;name2:x,y,w,h" (or point "name:x,y").
+    #[arg(long, conflicts_with = "regions")]
+    pub boxes: Option<String>,
+    /// JSON array of regions ([{"id":"face","box":[x,y,w,h]}, {"id":"eye","point":[x,y]}]), @file, or -.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with = "boxes")]
+    pub regions: Option<String>,
+    /// RAW decode preference: auto, raw or embedded.
+    #[arg(long, default_value = "auto")]
+    pub source: String,
+    /// Evaluate with a complete candidate EditRecipe without saving.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["patch", "delta"])]
+    pub recipe: Option<String>,
+    /// Evaluate with an incremental JSON merge patch on top of the saved recipe.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["recipe", "delta"])]
+    pub patch: Option<String>,
+    /// Evaluate with additive numeric deltas on top of the saved recipe.
+    #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["recipe", "patch"])]
+    pub delta: Option<String>,
+    /// Optional JPEG path for a Before|After 1:1 region comparison sheet. Existing files are never replaced unless --overwrite is set.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Allow overwriting an existing temporary output file (never overwrites catalog libraries or originals).
+    #[arg(long)]
+    pub overwrite: bool,
 }
 
 #[derive(Args)]
 #[command(
-    after_help = "Examples:\n  lumen-cli preview --id ASSET_ID --tier t512 --out thumb.jpg\n  lumen-cli preview --id ASSET_ID --profile ai-edit --recipe @edit.json --compare-before --out check.jpg\n  lumen-cli preview --id ASSET_ID --profile ai-detail --base64\n\nWithout a profile, --recipe or --base64 alone selects ai-edit. Pass --tier explicitly to encode the catalog preview as base64."
+    after_help = "Examples:\n  lumen-cli preview --id ASSET_ID --tier t512 --out thumb.jpg\n  lumen-cli preview --id ASSET_ID --profile ai-edit --patch '{\"tone\":{\"exposure\":0.4}}' --compare-before --out check.jpg\n  lumen-cli preview --id ASSET_ID --profile ai-edit --delta '{\"tone\":{\"highlights\":-15}}' --compare-before --out nudge.jpg\n  lumen-cli preview --id ASSET_ID --profile ai-detail --base64\n\nWithout a profile, --recipe, --patch, --delta or --base64 alone selects ai-edit. Pass --tier explicitly to encode the catalog preview as base64."
 )]
 pub(crate) struct PreviewArgs {
     #[command(flatten)]
     pub options: ProxyArgs,
     /// Catalog tier: t256, t512, t1024, p2560 (default) or full.
-    #[arg(long, conflicts_with_all = ["profile", "recipe"])]
+    #[arg(long, conflicts_with_all = ["profile", "recipe", "patch", "delta", "compare_original", "show_mask", "clip_overlay"])]
     pub tier: Option<String>,
     /// Request the original frame without the saved crop.
-    #[arg(long, conflicts_with_all = ["profile", "recipe"])]
+    #[arg(long, conflicts_with_all = ["profile", "recipe", "patch", "delta", "compare_original", "show_mask", "clip_overlay"])]
     pub uncropped: bool,
     /// Prefer RAW development for a catalog tier, as in the desktop viewer.
-    #[arg(long, conflicts_with_all = ["profile", "recipe"])]
+    #[arg(long, conflicts_with_all = ["profile", "recipe", "patch", "delta", "compare_original", "show_mask", "clip_overlay"])]
     pub prefer_raw: bool,
     /// New JPEG path. Required for a catalog tier unless --base64 is set.
     #[arg(long)]
@@ -165,6 +276,9 @@ pub(crate) struct PreviewArgs {
     /// Include JPEG bytes as base64 in JSON. May be combined with --out.
     #[arg(long)]
     pub base64: bool,
+    /// Allow overwriting an existing temporary preview file (never overwrites catalog libraries or originals).
+    #[arg(long)]
+    pub overwrite: bool,
 }
 
 fn parse_action(raw: &str) -> Result<String, &'static str> {
