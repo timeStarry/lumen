@@ -230,31 +230,12 @@ vec3 oklabToLinSafe(vec3 lab) {
    -1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3,
    -0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3
   );
-  if (min(rgb.r, min(rgb.g, rgb.b)) >= 0.0) return rgb;
-  float lo = 0.0;
-  float hi = 1.0;
-  vec3 best = vec3(max(lab.x * lab.x * lab.x, 0.0));
-  for (int i = 0; i < 6; i++) {
-    float mid = 0.5 * (lo + hi);
-    float ml = lab.x + 0.39633778 * (lab.y * mid) + 0.21580376 * (lab.z * mid);
-    float mm = lab.x - 0.10556135 * (lab.y * mid) - 0.06385417 * (lab.z * mid);
-    float ms = lab.x - 0.08948418 * (lab.y * mid) - 1.29148555 * (lab.z * mid);
-    float ml3 = ml * ml * ml;
-    float mm3 = mm * mm * mm;
-    float ms3 = ms * ms * ms;
-    vec3 cand = vec3(
-      4.07674166 * ml3 - 3.30771159 * mm3 + 0.23096993 * ms3,
-     -1.26843800 * ml3 + 2.60975740 * mm3 - 0.34131940 * ms3,
-     -0.00419609 * ml3 - 0.70341861 * mm3 + 1.70761470 * ms3
-    );
-    if (min(cand.r, min(cand.g, cand.b)) >= 0.0) {
-      best = cand;
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return max(best, vec3(0.0));
+  float minC = min(rgb.r, min(rgb.g, rgb.b));
+  if (minC >= 0.0) return rgb;
+  // Analytical linear-light gamut projection toward neutral L^3 (zero loop; avoids ANGLE FXC unroll stalls)
+  float y = max(lab.x * lab.x * lab.x, 0.0);
+  float t = clamp(y / max(y - minC, 1e-6), 0.0, 1.0);
+  return max(mix(vec3(y), rgb, t), vec3(0.0));
 }
 vec3 applyPerceptualDehaze(vec3 c, vec3 low, float d) {
   vec3 cc = max(c, vec3(0.0));
@@ -462,6 +443,10 @@ vec2 mapToSourceUv(vec2 uv) {
   return s;
 }
 
+vec3 sampleFast(vec2 uv) {
+  return srgbToLin(texture(uTex, uv).rgb);
+}
+
 vec3 sampleLinear(vec2 uv) {
   if (uTca == 1) {
     vec2 dc = uv - 0.5;
@@ -471,7 +456,7 @@ vec3 sampleLinear(vec2 uv) {
     float b = srgbToLin1(texture(uTex, 0.5 + dc * (1.0 - 0.0008 * r2 * 4.0)).b);
     return vec3(r, g, b);
   }
-  return srgbToLin(texture(uTex, uv).rgb);
+  return sampleFast(uv);
 }
 
 void main() {
@@ -503,10 +488,10 @@ void main() {
 
   // Lightweight GPU preview of chroma / luma denoise
   if (uChromaNr > 0.001 || uLumaNr > 0.001) {
-    vec3 n1 = sampleLinear(suv + vec2(texel.x * 2.0, 0.0));
-    vec3 n2 = sampleLinear(suv - vec2(texel.x * 2.0, 0.0));
-    vec3 n3 = sampleLinear(suv + vec2(0.0, texel.y * 2.0));
-    vec3 n4 = sampleLinear(suv - vec2(0.0, texel.y * 2.0));
+    vec3 n1 = sampleFast(suv + vec2(texel.x * 2.0, 0.0));
+    vec3 n2 = sampleFast(suv - vec2(texel.x * 2.0, 0.0));
+    vec3 n3 = sampleFast(suv + vec2(0.0, texel.y * 2.0));
+    vec3 n4 = sampleFast(suv - vec2(0.0, texel.y * 2.0));
     float yc = luma709(c);
     float w1 = exp(-pow(luma709(n1) - yc, 2.0) / 0.008);
     float w2 = exp(-pow(luma709(n2) - yc, 2.0) / 0.008);
@@ -539,10 +524,10 @@ void main() {
     float longEdge = max(uTexSize.x, uTexSize.y);
     vec2 wide = (longEdge * 0.0047) * texel;
     float m0 = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
-    float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
-    float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
-    float m3 = pow(clamp(luma709(sampleLinear(suv + vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
-    float m4 = pow(clamp(luma709(sampleLinear(suv - vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m1 = pow(clamp(luma709(sampleFast(suv + vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m2 = pow(clamp(luma709(sampleFast(suv - vec2(wide.x, 0.0)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m3 = pow(clamp(luma709(sampleFast(suv + vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
+    float m4 = pow(clamp(luma709(sampleFast(suv - vec2(0.0, wide.y)) * uWbGain * pow(2.0, uExposure)), 0.0, 2.0), 0.45);
     float m = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
     float shW = pow(1.0 - smoothstep(0.04, 0.58, m), 1.5);
     float hlW = pow(smoothstep(0.38, 0.96, m), 1.4);
@@ -584,10 +569,10 @@ void main() {
     vec2 wide = (longEdge * 0.014) * texel;
     vec3 low = (
       c * 2.0
-      + sampleLinear(suv + vec2( wide.x, 0.0)) * gainRatio
-      + sampleLinear(suv + vec2(-wide.x, 0.0)) * gainRatio
-      + sampleLinear(suv + vec2(0.0,  wide.y)) * gainRatio
-      + sampleLinear(suv + vec2(0.0, -wide.y)) * gainRatio
+      + sampleFast(suv + vec2( wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(-wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(0.0,  wide.y)) * gainRatio
+      + sampleFast(suv + vec2(0.0, -wide.y)) * gainRatio
     ) / 6.0;
     if (abs(uPresence.x) > 0.0005) {
       c = applyPerceptualDehaze(c, low, uPresence.x);
@@ -607,10 +592,10 @@ void main() {
       vec2 midStep = (longEdge * 0.0028) * texel;
       float yc = max(luma709(c), 0.0);
       float yBlur = (
-        luma709(sampleLinear(suv + vec2( midStep.x, 0.0)))
-        + luma709(sampleLinear(suv + vec2(-midStep.x, 0.0)))
-        + luma709(sampleLinear(suv + vec2(0.0,  midStep.y)))
-        + luma709(sampleLinear(suv + vec2(0.0, -midStep.y)))
+        luma709(sampleFast(suv + vec2( midStep.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(-midStep.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(0.0,  midStep.y)))
+        + luma709(sampleFast(suv + vec2(0.0, -midStep.y)))
       ) * 0.25 * gainRatio;
       float dog = yc - yBlur;
       float lp = clamp(pow(yc, 0.45), 0.0, 1.0);
@@ -731,10 +716,14 @@ void main() {
 
     // Precompute resolution-independent 5-tap wide perceptual luma once if any mask uses highlights/shadows/clarity.
     bool needsLocalBlur = false;
+    bool needsLocalTex = false;
     for (int mi = 0; mi < 8; mi++) {
       if (mi >= uMaskCount) break;
-      if (abs(uMaskAdjA[mi].z) > 0.001 || abs(uMaskAdjA[mi].w) > 0.001 || abs(uMaskAdjC[mi].y) > 0.001) {
+      if (abs(uMaskAdjA[mi].z) > 0.001 || abs(uMaskAdjA[mi].w) > 0.001 || abs(uMaskAdjC[mi].y) > 0.001 || abs(uMaskAdjD[mi].y) > 0.001) {
         needsLocalBlur = true;
+      }
+      if (abs(uMaskAdjD[mi].z) > 0.001) {
+        needsLocalTex = true;
       }
     }
     float pBlurBase = pow(clamp(luma709(c), 0.0, 2.0), 0.45);
@@ -744,11 +733,22 @@ void main() {
       float curLuma = max(luma709(c), 0.0001);
       float gainRatio = clamp(curLuma / max(origLuma, 0.0001), 0.05, 16.0);
       float m0 = pBlurBase;
-      float m1 = pow(clamp(luma709(sampleLinear(suv + vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
-      float m2 = pow(clamp(luma709(sampleLinear(suv - vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
-      float m3 = pow(clamp(luma709(sampleLinear(suv + vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
-      float m4 = pow(clamp(luma709(sampleLinear(suv - vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
+      float m1 = pow(clamp(luma709(sampleFast(suv + vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
+      float m2 = pow(clamp(luma709(sampleFast(suv - vec2(wide.x, 0.0))) * gainRatio, 0.0, 2.0), 0.45);
+      float m3 = pow(clamp(luma709(sampleFast(suv + vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
+      float m4 = pow(clamp(luma709(sampleFast(suv - vec2(0.0, wide.y))) * gainRatio, 0.0, 2.0), 0.45);
       pBlurBase = (m0 * 2.0 + m1 + m2 + m3 + m4) / 6.0;
+    }
+    float origMidY = origLuma;
+    if (needsLocalTex) {
+      float longEdgeLoc = max(uTexSize.x, uTexSize.y);
+      vec2 midStepLoc = max(longEdgeLoc * 0.0022, 1.0) * texel;
+      origMidY = (
+        luma709(sampleFast(suv + vec2( midStepLoc.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(-midStepLoc.x, 0.0)))
+        + luma709(sampleFast(suv + vec2(0.0,  midStepLoc.y)))
+        + luma709(sampleFast(suv + vec2(0.0, -midStepLoc.y)))
+      ) * 0.25;
     }
 
     for (int mi = 0; mi < 8; mi++) {
@@ -855,15 +855,8 @@ void main() {
 
       if (abs(adjD.z) > 0.0001) {
         float yc = max(luma709(adj), 0.0001);
-        float longEdgeLoc = max(uTexSize.x, uTexSize.y);
-        vec2 midStepLoc = max(longEdgeLoc * 0.0022, 1.0) * texel;
         float gainRatioLoc = clamp(yc / max(origLuma, 0.0001), 0.05, 16.0);
-        float yBlurLoc = (
-          luma709(sampleLinear(suv + vec2( midStepLoc.x, 0.0)))
-          + luma709(sampleLinear(suv + vec2(-midStepLoc.x, 0.0)))
-          + luma709(sampleLinear(suv + vec2(0.0,  midStepLoc.y)))
-          + luma709(sampleLinear(suv + vec2(0.0, -midStepLoc.y)))
-        ) * 0.25 * gainRatioLoc;
+        float yBlurLoc = origMidY * gainRatioLoc;
         float dogLoc = yc - yBlurLoc;
         float lpLoc = clamp(pow(yc, 0.45), 0.0, 1.0);
         float midWLoc = smoothstep(0.06, 0.24, lpLoc) * (1.0 - smoothstep(0.76, 0.96, lpLoc));
@@ -879,14 +872,14 @@ void main() {
   // Edge-masked 9-tap Unsharp Mask sharpness (matches Rust pipeline.rs kernel without DC brightness drift)
   if (uSharpness > 0.001) {
     float yc = luma709(c);
-    float lTL = luma709(sampleLinear(suv + vec2(-texel.x, -texel.y)));
-    float lT  = luma709(sampleLinear(suv + vec2(0.0,      -texel.y)));
-    float lTR = luma709(sampleLinear(suv + vec2( texel.x, -texel.y)));
-    float lL  = luma709(sampleLinear(suv + vec2(-texel.x,  0.0)));
-    float lR  = luma709(sampleLinear(suv + vec2( texel.x,  0.0)));
-    float lBL = luma709(sampleLinear(suv + vec2(-texel.x,  texel.y)));
-    float lB  = luma709(sampleLinear(suv + vec2(0.0,       texel.y)));
-    float lBR = luma709(sampleLinear(suv + vec2( texel.x,  texel.y)));
+    float lTL = luma709(sampleFast(suv + vec2(-texel.x, -texel.y)));
+    float lT  = luma709(sampleFast(suv + vec2(0.0,      -texel.y)));
+    float lTR = luma709(sampleFast(suv + vec2( texel.x, -texel.y)));
+    float lL  = luma709(sampleFast(suv + vec2(-texel.x,  0.0)));
+    float lR  = luma709(sampleFast(suv + vec2( texel.x,  0.0)));
+    float lBL = luma709(sampleFast(suv + vec2(-texel.x,  texel.y)));
+    float lB  = luma709(sampleFast(suv + vec2(0.0,       texel.y)));
+    float lBR = luma709(sampleFast(suv + vec2( texel.x,  texel.y)));
     float origBlur = (lTL + 2.0 * lT + lTR + 2.0 * lL + 4.0 * origLuma + 2.0 * lR + lBL + 2.0 * lB + lBR) / 16.0;
     float hpOrig = origLuma - origBlur;
     float localGain = clamp(yc / max(origLuma, 0.002), 0.15, 6.0);
@@ -903,10 +896,10 @@ void main() {
     float gainRatio = clamp(curLuma / max(origLuma, 0.0001), 0.05, 16.0);
     vec3 br = (
       c * 2.0
-      + sampleLinear(suv + vec2( wide.x, 0.0)) * gainRatio
-      + sampleLinear(suv + vec2(-wide.x, 0.0)) * gainRatio
-      + sampleLinear(suv + vec2(0.0,  wide.y)) * gainRatio
-      + sampleLinear(suv + vec2(0.0, -wide.y)) * gainRatio
+      + sampleFast(suv + vec2( wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(-wide.x, 0.0)) * gainRatio
+      + sampleFast(suv + vec2(0.0,  wide.y)) * gainRatio
+      + sampleFast(suv + vec2(0.0, -wide.y)) * gainRatio
     ) / 6.0;
     float bp = clamp(pow(max(luma709(br), 0.0), 0.45), 0.0, 1.0);
     float glowW = smoothstep(0.28, 0.76, bp);

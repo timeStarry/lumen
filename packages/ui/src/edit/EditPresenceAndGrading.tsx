@@ -1,6 +1,6 @@
 import { Show, createMemo, createSignal } from 'solid-js';
 import { ParameterSlider, Segmented } from '../ui';
-import { EditAccordion } from './EditPanel';
+import { EditAccordion } from './EditAccordion';
 import { defaultRecipe, type EditRecipe } from './recipe';
 
 type WheelKey = 'shadows' | 'midtones' | 'highlights';

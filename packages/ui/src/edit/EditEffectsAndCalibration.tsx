@@ -1,6 +1,6 @@
 import { Show, createMemo, createSignal } from 'solid-js';
 import { ParameterSlider, Segmented } from '../ui';
-import { EditAccordion } from './EditPanel';
+import { EditAccordion } from './EditAccordion';
 import type { EditSectionProps } from './EditPresenceAndGrading';
 import { defaultRecipe } from './recipe';
 
