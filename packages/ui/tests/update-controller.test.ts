@@ -88,14 +88,42 @@ function update(
 describe('update controller', () => {
   it('does not check when unsupported', async () => {
     const { effects, timers } = fakeEffects({
-      support: vi.fn(async () => ({ supported: false, kind: 'portable' })),
+      support: vi.fn(async () => ({ supported: false, can_check: false, kind: 'development' })),
     });
     const controller = createUpdateController(effects);
     await controller.start();
-    expect(controller.state()).toEqual({ kind: 'unsupported', reason: 'portable' });
+    expect(controller.state()).toEqual({ kind: 'unsupported', reason: 'development' });
+    expect(controller.canInstall()).toBe(false);
     await controller.checkNow();
     expect(effects.check).not.toHaveBeenCalled();
     expect(timers).toHaveLength(0);
+  });
+
+  it('portable builds check for updates in manual-only mode and never self-install', async () => {
+    const available = update(async () => undefined);
+    const { effects, timers, calls } = fakeEffects({
+      support: vi.fn(async () => ({ supported: false, can_check: true, kind: 'portable' })),
+      check: vi.fn(async () => available),
+    });
+    const controller = createUpdateController(effects);
+    await controller.start();
+    expect(controller.canInstall()).toBe(false);
+    expect(controller.state()).toEqual({ kind: 'idle' });
+    expect(timers).toHaveLength(1);
+    expect(timers[0].ms).toBe(FIRST_CHECK_DELAY_MS);
+
+    await controller.checkNow();
+    expect(effects.check).toHaveBeenCalledTimes(1);
+    expect(controller.state()).toMatchObject({
+      kind: 'available',
+      version: '0.2.0',
+      manualOnly: true,
+    });
+
+    await controller.install();
+    expect(available.download).not.toHaveBeenCalled();
+    expect(available.install).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 
   it('maps an unknown unsupported kind to unsupported_platform', async () => {

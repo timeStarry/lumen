@@ -190,3 +190,44 @@ fn stale_undo_cannot_reverse_a_later_move_of_the_same_original() {
     );
     assert_eq!(fs::read(original).unwrap(), PHOTO);
 }
+
+#[test]
+fn permanent_delete_removes_pair_from_disk_and_catalog_without_undo_tokens() {
+    let data = tempfile::tempdir().unwrap();
+    let photos = tempfile::tempdir().unwrap();
+    let raw_path = photos.path().join("IMG_0606.cr3");
+    let jpg_path = photos.path().join("IMG_0606.jpg");
+    fs::write(&raw_path, PHOTO).unwrap();
+    fs::write(&jpg_path, PHOTO).unwrap();
+    let svc = Service::open(data.path()).unwrap();
+    let library = library(&svc, photos.path());
+    svc.execute(
+        "library.update",
+        json!({"id": library, "pair_raw_jpeg": true}),
+    )
+    .unwrap();
+    let jpg_id = id_of(&svc, &library, "IMG_0606.jpg");
+
+    // permanent is refused on asset.restore
+    let err = svc
+        .execute(
+            "asset.restore",
+            json!({"ids": [&jpg_id], "permanent": true}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "E_INVALID");
+
+    // permanent delete removes both paired files from disk and catalog, returning empty tokens
+    let result = svc
+        .execute("asset.trash", json!({"ids": [&jpg_id], "permanent": true}))
+        .unwrap();
+    assert_eq!(result["permanent"], json!(true));
+    assert_eq!(result["failed"], json!([]));
+    assert_eq!(result["tokens"], json!({}));
+    assert_eq!(result["trashed"].as_array().unwrap().len(), 2);
+    assert!(!raw_path.exists());
+    assert!(!jpg_path.exists());
+    assert!(listed(&svc, &library).is_empty());
+    // Permanently deleted items are removed from assets, not left in trash
+    assert!(svc.execute("asset.get", json!({"id": &jpg_id})).is_err());
+}

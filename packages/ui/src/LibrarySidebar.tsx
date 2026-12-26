@@ -297,8 +297,8 @@ export default function LibrarySidebar(props: {
                   aria-expanded={
                     props.currentId === library.id ? isLibraryExpanded(library.id) : undefined
                   }
-                  aria-label={`打开图片库 ${library.name}，${props.unavailableLabel(library)}`}
-                  title={`${props.location(library)}${props.currentId === library.id ? ' · 双击可折叠或展开' : ''}`}
+                  aria-label={`打开图片库 ${library.name}${library.removable ? `（移动磁盘${library.volume_label ? ` ${library.volume_label}` : ''}）` : ''}，${props.unavailableLabel(library)}`}
+                  title={`${library.removable ? `移动磁盘${library.volume_label ? `（${library.volume_label}）` : ''} · ` : ''}${props.location(library)}${props.currentId === library.id ? ' · 双击可折叠或展开' : ''}`}
                   onClick={(event) => openLibrary(library, event.detail)}
                   onDblClick={() => {
                     if (props.currentId === library.id) {
@@ -316,7 +316,12 @@ export default function LibrarySidebar(props: {
                     }
                     size={16}
                   />
-                  <span class="nav-library-name" title={library.name}>{library.name}</span>
+                  <span class="nav-library-name" title={library.name}>
+                    {library.name}
+                    <Show when={library.removable && library.volume_label}>
+                      {(vol) => <span class="nav-library-vol"> · {vol()}</span>}
+                    </Show>
+                  </span>
                   <StatusDot
                     state={
                       props.checking?.(library)

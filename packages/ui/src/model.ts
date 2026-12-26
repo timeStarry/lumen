@@ -261,6 +261,7 @@ export interface TrashResult {
   trashed: string[];
   tokens?: Record<string, string>;
   failed: { id: string; message: string }[];
+  permanent?: boolean;
 }
 export interface AssetFacets {
   cameras: { value: string; count: number }[];

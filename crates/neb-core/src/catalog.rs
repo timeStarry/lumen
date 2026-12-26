@@ -739,6 +739,13 @@ impl Core {
                     reviewed.is_none() || command == "asset.trash",
                     "E_INVALID: expected_members only applies to asset.trash"
                 );
+                let permanent = match params.get("permanent") {
+                    None => false,
+                    Some(value) if command == "asset.trash" => value
+                        .as_bool()
+                        .context("E_INVALID: permanent must be a boolean")?,
+                    Some(_) => anyhow::bail!("E_INVALID: permanent only applies to asset.trash"),
+                };
                 let expected: Option<HashMap<String, String>> = params
                     .get("expected")
                     .map(|v| parse(v.clone()))
@@ -753,7 +760,7 @@ impl Core {
                     "E_INVALID: A request must name 1 to 1000 photos"
                 );
                 if command == "asset.trash" {
-                    self.trash_assets(&args.ids, only_rejected, reviewed.as_ref())
+                    self.trash_assets(&args.ids, only_rejected, reviewed.as_ref(), permanent)
                 } else {
                     self.restore_assets(&args.ids, expected.as_ref())
                 }

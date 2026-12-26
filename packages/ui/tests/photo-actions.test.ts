@@ -5,8 +5,10 @@ import {
   exportOriginalUnique,
   exportUnique,
   isNameCollision,
+  isRemovableTrashError,
   restorePhotos,
   trashPhotos,
+  trashSummary,
 } from '../src/photo-actions';
 
 vi.mock('../src/api', () => ({ execute: vi.fn() }));
@@ -109,4 +111,22 @@ it('sends only the reviewed file groups in the current chunk and never drops the
     expected_flag: 'reject',
     expected_members: { 1000: ['1000', 'raw-1000'] },
   });
+});
+
+it('forwards permanent delete flag and detects E_REMOVABLE_TRASH cleanly', async () => {
+  send.mockResolvedValueOnce({ trashed: ['a', 'b'], tokens: {}, failed: [], permanent: true });
+  const perm = await trashPhotos(['a'], { companions: new Map([['a', 'b']]) }, { permanent: true });
+  expect(send).toHaveBeenLastCalledWith('asset.trash', {
+    ids: ['a'],
+    permanent: true,
+    expected_members: { a: ['a', 'b'] },
+  });
+  expect(trashSummary(perm)).toEqual({ notice: '已永久删除 2 个文件（无法恢复）。' });
+
+  const removableErr = {
+    trashed: [],
+    failed: [{ id: 'a', message: 'E_REMOVABLE_TRASH: 此文件位于移动磁盘（无系统回收站），原片未移动。' }],
+  };
+  expect(isRemovableTrashError(removableErr)).toBe(true);
+  expect(trashSummary(removableErr).error).toContain('移动磁盘');
 });

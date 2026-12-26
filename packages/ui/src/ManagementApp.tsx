@@ -53,6 +53,9 @@ import { createTaskCenter } from './tasks';
 import { captureIndexMenuTitle, createIndexJobs } from './library/index-jobs';
 import { createMarkActions } from './library/mark-actions';
 import { createTrashActions } from './library/trash-actions';
+import PermanentDeleteDialog, {
+  type PermanentDeleteRequest,
+} from './library/PermanentDeleteDialog';
 import { createSelectionReader } from './library/selection-files';
 import { createBatchEdits } from './library/batch-edits';
 import { createPregeneration } from './library/pregenerate';
@@ -1010,6 +1013,7 @@ export default function ManagementApp() {
       setError(errorMessage(e));
     }
   }
+  const [permanentDelete, setPermanentDelete] = createSignal<PermanentDeleteRequest | null>(null);
   const { canTrash, trashSelection } = createTrashActions({
     library: currentLibrary,
     ids: selectedIds,
@@ -1024,6 +1028,8 @@ export default function ManagementApp() {
     busy,
     setBusy,
     error: setError,
+    notice: setNotice,
+    confirmPermanent: setPermanentDelete,
     history: feedback.history,
     clear: feedback.clearMessages,
     focus: focusThumbnail,
@@ -1869,7 +1875,13 @@ export default function ManagementApp() {
           ? [
               'separator' as const,
               {
-                label: count > 1 ? `将所选 ${count} 张移到废纸篓` : '移到废纸篓',
+                label: currentLibrary()?.removable
+                  ? count > 1
+                    ? `永久删除所选 ${count} 张…`
+                    : '永久删除…'
+                  : count > 1
+                    ? `将所选 ${count} 张移到废纸篓`
+                    : '移到废纸篓',
                 icon: 'trash' as const,
                 danger: true,
                 disabled: !!busy(),
@@ -2443,12 +2455,16 @@ export default function ManagementApp() {
                     activeCollection()
                       ? `精选集 · ${activeCollection()!.name}`
                       : folder()
-                        ? folder().replaceAll('/', ' / ')
-                        : library().source_kind === 'webdav'
-                          ? 'WebDAV'
-                          : library().source_kind === 's3'
-                            ? 'S3'
-                            : undefined
+                        ? library().removable
+                          ? `${library().volume_label ? `${library().volume_label} · ` : '移动磁盘 · '}${folder().replaceAll('/', ' / ')}`
+                          : folder().replaceAll('/', ' / ')
+                        : library().removable
+                          ? `移动磁盘 · ${library().volume_label ? `${library().volume_label} · ` : ''}${library().root}`
+                          : library().source_kind === 'webdav'
+                            ? 'WebDAV'
+                            : library().source_kind === 's3'
+                              ? 'S3'
+                              : undefined
                   }
                   center={(narrow) => (
                     <Segmented
@@ -3218,6 +3234,11 @@ export default function ManagementApp() {
           }}
         />
       </Show>
+      <Show when={permanentDelete()}>
+        {(req) => (
+          <PermanentDeleteDialog request={req()} onClose={() => setPermanentDelete(null)} />
+        )}
+      </Show>
       <Show when={removing()}>
         {(target) => (
           <ConfirmDialog
@@ -3330,6 +3351,14 @@ export default function ManagementApp() {
             initialAssets={assets()}
             initialMode={context().mode}
             initialQueue={context().queue}
+            removable={currentLibrary()?.removable}
+            removableLocation={
+              currentLibrary()?.removable
+                ? currentLibrary()?.volume_label
+                  ? `移动磁盘 · ${currentLibrary()!.volume_label} · ${currentLibrary()!.root}`
+                  : `移动磁盘 · ${currentLibrary()!.root}`
+                : undefined
+            }
             onClose={closeOverlay}
             onCurrent={(id) => (viewerCurrent = id)}
             onAssetChanged={(asset) => void acceptAsset(asset)}

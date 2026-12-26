@@ -1704,6 +1704,10 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.nav-library-vol {
+  color: var(--nl-text-2);
+  font-size: var(--nl-t-12);
+}
 .skeleton-card {
   aspect-ratio: 1 / 0.86;
   border-radius: var(--nl-r-xs);

@@ -40,7 +40,10 @@ pub enum InstallKind {
 
 #[derive(Debug, Serialize)]
 pub struct UpdateSupport {
+    /// True only when this installation can download and apply in-app updates.
     supported: bool,
+    /// True when this build may perform read-only update checks against latest.json.
+    can_check: bool,
     kind: InstallKind,
 }
 
@@ -105,9 +108,16 @@ pub fn install_kind(executable: &Path, debug: bool, platform: Platform) -> Insta
 fn support(kind: InstallKind, review: bool) -> UpdateSupport {
     // An unrelated uninstall.exe beside an unpackaged review must not make
     // that copy eligible for updates from the normal distribution channel.
-    let kind = if review { InstallKind::Portable } else { kind };
+    if review {
+        return UpdateSupport {
+            supported: false,
+            can_check: false,
+            kind: InstallKind::Portable,
+        };
+    }
     UpdateSupport {
         supported: kind == InstallKind::Installer,
+        can_check: matches!(kind, InstallKind::Installer | InstallKind::Portable),
         kind,
     }
 }
@@ -175,7 +185,24 @@ mod tests {
     fn a_review_copy_never_uses_installer_updates() {
         let status = support(InstallKind::Installer, true);
         assert!(!status.supported);
+        assert!(!status.can_check);
         assert_eq!(status.kind, InstallKind::Portable);
+    }
+
+    #[test]
+    fn portable_builds_can_check_but_cannot_self_install() {
+        let portable = support(InstallKind::Portable, false);
+        assert!(!portable.supported);
+        assert!(portable.can_check);
+        assert_eq!(portable.kind, InstallKind::Portable);
+
+        let installer = support(InstallKind::Installer, false);
+        assert!(installer.supported);
+        assert!(installer.can_check);
+
+        let dev = support(InstallKind::Development, false);
+        assert!(!dev.supported);
+        assert!(!dev.can_check);
     }
 
     #[test]
@@ -252,11 +279,15 @@ mod tests {
     fn support_serializes_snake_case_and_only_installer_is_supported() {
         assert_eq!(
             serde_json::to_value(support(InstallKind::UnsupportedPlatform, false)).unwrap(),
-            serde_json::json!({"supported": false, "kind": "unsupported_platform"})
+            serde_json::json!({"supported": false, "can_check": false, "kind": "unsupported_platform"})
         );
         assert_eq!(
             serde_json::to_value(support(InstallKind::Installer, false)).unwrap(),
-            serde_json::json!({"supported": true, "kind": "installer"})
+            serde_json::json!({"supported": true, "can_check": true, "kind": "installer"})
+        );
+        assert_eq!(
+            serde_json::to_value(support(InstallKind::Portable, false)).unwrap(),
+            serde_json::json!({"supported": false, "can_check": true, "kind": "portable"})
         );
         for kind in [InstallKind::Portable, InstallKind::Development] {
             assert!(!support(kind, false).supported);

@@ -260,14 +260,17 @@ export function exportSummary(
 export async function trashPhotos(
   ids: string[],
   scope: TrashScope = { companions: new Map() },
+  opts?: { permanent?: boolean },
 ): Promise<TrashResult> {
-  const result: TrashResult = { trashed: [], failed: [] };
+  const permanent = !!opts?.permanent;
+  const result: TrashResult = { trashed: [], failed: [], ...(permanent ? { permanent: true } : {}) };
   for (let start = 0; start < ids.length; start += 1000) {
     try {
       const chunk = ids.slice(start, start + 1000);
       const part = await execute<TrashResult>('asset.trash', {
         ids: chunk,
         ...(scope.onlyRejected ? { expected_flag: 'reject' } : {}),
+        ...(permanent ? { permanent: true } : {}),
         expected_members: Object.fromEntries(chunk.map((id) => [id, trashMembers(scope, id)])),
       });
       result.trashed.push(...part.trashed);
@@ -279,6 +282,13 @@ export async function trashPhotos(
     }
   }
   return result;
+}
+
+export function isRemovableTrashError(result: TrashResult): boolean {
+  return (
+    result.failed.length > 0 &&
+    result.failed.some((item) => item.message.includes('E_REMOVABLE_TRASH'))
+  );
 }
 
 export async function restorePhotos(ids: string[], tokens?: Record<string, string>) {
@@ -300,17 +310,35 @@ export async function restorePhotos(ids: string[], tokens?: Record<string, strin
   return result;
 }
 
-export function trashSummary(result: TrashResult) {
+export function trashSummary(result: TrashResult, permanent = !!result.permanent) {
   const moved = result.trashed.length;
+  if (permanent) {
+    if (!result.failed.length) return { notice: `已永久删除 ${moved} 个文件（无法恢复）。` };
+    return {
+      error: `已永久删除 ${moved} 个，${result.failed.length} 个失败：${result.failed
+        .slice(0, 3)
+        .map((item) => item.message)
+        .join('；')}`,
+    };
+  }
   if (!result.failed.length) return { notice: `已把 ${moved} 张照片移到废纸篓。` };
   const remote = result.failed.every((item) => item.message.includes('E_REMOTE'));
+  if (remote) {
+    return {
+      error: `网络存储上的照片不能移到废纸篓${moved ? `；已移走 ${moved} 张本地照片` : ''}。`,
+    };
+  }
+  const removable = result.failed.every((item) => item.message.includes('E_REMOVABLE_TRASH'));
+  if (removable) {
+    return {
+      error: `所选照片位于移动磁盘（无系统回收站），原片未移动。`,
+    };
+  }
   return {
-    error: remote
-      ? `网络存储上的照片不能移到废纸篓${moved ? `；已移走 ${moved} 张本地照片` : ''}。`
-      : `已移走 ${moved} 张，${result.failed.length} 张失败：${result.failed
-          .slice(0, 3)
-          .map((item) => item.message)
-          .join('；')}`,
+    error: `已移走 ${moved} 张，${result.failed.length} 张失败：${result.failed
+      .slice(0, 3)
+      .map((item) => item.message)
+      .join('；')}`,
   };
 }
 

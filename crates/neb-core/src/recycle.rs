@@ -13,6 +13,60 @@ mod windows_trash;
 
 pub(crate) const REMOTE_ERROR: &str = "E_REMOTE: 网络存储上的照片不能通过本机废纸篓移除或恢复。";
 
+/// Permanently remove an ordinary local file without using the system Trash.
+/// Only invoked after explicit user confirmation on drives without a Recycle Bin.
+pub fn permanent_delete(path: &Path) -> Result<()> {
+    require_local(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    ensure!(metadata.is_file(), "E_TRASH: Expected an ordinary file");
+    std::fs::remove_file(path)
+        .context("E_TRASH: 无法永久删除原片，请检查文件权限或是否被其他程序占用。")?;
+    Ok(())
+}
+
+/// Detect whether a local library root sits on a removable / external mount
+/// and return `(is_removable, volume_label, relocatable_path)`.
+pub fn detect_removable_mount(root: &Path, online: bool) -> (bool, Option<String>, Option<String>) {
+    #[cfg(windows)]
+    {
+        let win = windows_trash::detect_removable_mount_windows(root, online);
+        if win.0 {
+            return win;
+        }
+    }
+    let components: Vec<String> = root
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    if components.len() >= 2 && matches!(components[0].as_str(), "Volumes" | "media" | "mnt") {
+        let mount_base = Path::new("/").join(&components[0]);
+        let volume_label = components[1].clone();
+        let relative: PathBuf = components[2..].iter().collect();
+        let relocatable = if !online && !relative.as_os_str().is_empty() && mount_base.is_dir() {
+            std::fs::read_dir(&mount_base)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(64)
+                .filter_map(|entry| {
+                    let candidate = entry.path().join(&relative);
+                    candidate
+                        .is_dir()
+                        .then(|| candidate.to_string_lossy().into_owned())
+                })
+                .next()
+        } else {
+            None
+        };
+        return (true, Some(volume_label), relocatable);
+    }
+    (false, None, None)
+}
+
 fn require_local(path: &Path) -> Result<()> {
     ensure!(
         !crate::is_network_path(&path.to_string_lossy()),

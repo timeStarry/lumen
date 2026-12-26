@@ -20,6 +20,7 @@ export type UpdateState =
       date?: string;
       error?: string;
       restartOnly?: boolean;
+      manualOnly?: boolean;
       dismissed?: boolean;
     }
   | { kind: 'downloading'; version: string; received: number; total?: number }
@@ -41,7 +42,7 @@ export interface AvailableUpdate {
 }
 
 export interface UpdateEffects {
-  support(): Promise<{ supported: boolean; kind: string }>;
+  support(): Promise<{ supported: boolean; can_check?: boolean; kind: string }>;
   check(): Promise<AvailableUpdate | null>;
   prepare(): Promise<unknown>;
   resume(ticket: string): Promise<unknown>;
@@ -78,7 +79,8 @@ function isBusy(state: UpdateState): boolean {
 
 export function createUpdateController(effects: UpdateEffects) {
   let current: UpdateState = { kind: 'idle' };
-  let supported = false;
+  let canCheck = false;
+  let canInstall = false;
   let disposed = false;
   let lastCheckedAt: number | null = null;
   let pending: AvailableUpdate | null = null;
@@ -107,7 +109,7 @@ export function createUpdateController(effects: UpdateEffects) {
 
   function schedule(ms: number) {
     clearTimer();
-    if (disposed || !supported) return;
+    if (disposed || !canCheck) return;
     cancelTimer = effects.setTimer(() => {
       cancelTimer = null;
       void automaticCheck();
@@ -115,7 +117,7 @@ export function createUpdateController(effects: UpdateEffects) {
   }
 
   async function runCheck() {
-    if (disposed || !supported || isBusy(current) || installed) return;
+    if (disposed || !canCheck || isBusy(current) || installed) return;
     set({ kind: 'checking' });
     try {
       const update = await effects.check();
@@ -128,6 +130,7 @@ export function createUpdateController(effects: UpdateEffects) {
           version: update.version,
           notes: update.body ?? '',
           date: update.date,
+          ...(canInstall ? {} : { manualOnly: true }),
         });
       } else {
         set({ kind: 'up-to-date', checkedAt: lastCheckedAt });
@@ -155,6 +158,9 @@ export function createUpdateController(effects: UpdateEffects) {
     state(): UpdateState {
       return current;
     },
+    canInstall(): boolean {
+      return canInstall;
+    },
     subscribe(listener: (state: UpdateState) => void): () => void {
       if (disposed) return () => {};
       listeners.add(listener);
@@ -164,32 +170,38 @@ export function createUpdateController(effects: UpdateEffects) {
     },
     async start(): Promise<void> {
       if (disposed) return;
-      let result: { supported: boolean; kind: string };
+      let result: { supported: boolean; can_check?: boolean; kind: string };
       try {
         const answer = await effects.support();
         // A missing or malformed answer is as untrustworthy as a failed one.
         result =
           answer && typeof answer.supported === 'boolean'
             ? answer
-            : { supported: false, kind: 'unsupported_platform' };
+            : { supported: false, can_check: false, kind: 'unsupported_platform' };
       } catch {
         // Unknown support means the updater cannot be trusted here; never throw out of start.
-        result = { supported: false, kind: 'unsupported_platform' };
+        result = { supported: false, can_check: false, kind: 'unsupported_platform' };
       }
       if (disposed) return;
-      supported = result.supported;
-      if (!supported) {
+      canInstall = result.supported;
+      canCheck =
+        typeof result.can_check === 'boolean'
+          ? result.can_check
+          : result.supported || result.kind === 'portable';
+      if (!canCheck) {
         clearTimer();
         set({ kind: 'unsupported', reason: unsupportedReason(result.kind) });
         return;
       }
+      set({ kind: 'idle' });
       if (effects.readAuto()) schedule(FIRST_CHECK_DELAY_MS);
     },
     checkNow(): Promise<void> {
       return runCheck();
     },
     async install(): Promise<void> {
-      if (disposed || current.kind !== 'available' || !pending) return;
+      if (disposed || !canInstall || current.kind !== 'available' || current.manualOnly || !pending)
+        return;
       const update = pending;
       const version = update.version;
       const notes = current.notes;
