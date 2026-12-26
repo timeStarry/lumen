@@ -40,8 +40,8 @@ async function checkForUpdate(): Promise<AvailableUpdate | null> {
 export const updates = createUpdateController({
   support: () =>
     desktop
-      ? invoke<{ supported: boolean; kind: string }>('update_support')
-      : Promise.resolve({ supported: false, kind: 'browser' }),
+      ? invoke<{ supported: boolean; can_check?: boolean; kind: string }>('update_support')
+      : Promise.resolve({ supported: false, can_check: false, kind: 'browser' }),
   check: checkForUpdate,
   prepare: () => invoke('prepare_for_update'),
   resume: (ticket) => invoke('resume_after_update', { ticket }),

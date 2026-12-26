@@ -6,7 +6,7 @@ const { version: appVersion } = JSON.parse(
 ) as { version: string };
 
 type Fixture = {
-  support: { supported: boolean; kind: string };
+  support: { supported: boolean; can_check?: boolean; kind: string };
   timeoutOnce?: boolean;
   downloadTimeoutOnce?: boolean;
   update: null | { version: string; body: string };
@@ -241,10 +241,29 @@ test('workspace update bar stays compact and dismissing preserves the settings b
   await expect(page.locator('.update-bar')).toHaveCount(0);
 });
 
-test('portable builds explain why updates are unavailable and offer no check', async ({ page }) => {
-  await mockDesktop(page, { support: { supported: false, kind: 'portable' }, update: null });
+test('portable builds can check for updates and direct users to Release download without self-installing', async ({ page }) => {
+  await mockDesktop(page, {
+    support: { supported: false, can_check: true, kind: 'portable' },
+    update: { version: '0.5.1', body: '修复移动磁盘提示与便携版更新检查。' },
+  });
   const about = await openSettings(page);
-  await expect(about).toContainText('独立程序不支持自动更新');
+  await expect(about).toContainText('独立便携版');
+  await about.getByRole('button', { name: '检查更新' }).click();
+  await expect(about.getByRole('region', { name: 'Lumen 0.5.1 可用' })).toBeVisible();
+  await expect(about.getByRole('button', { name: '立即重启安装' })).toHaveCount(0);
+  await about.getByRole('button', { name: '前往下载' }).click();
+  expect(await calls(page)).toContain('open_url:https://github.com/timeStarry/lumen/releases/tag/v0.5.1');
+  expect(await calls(page)).not.toContain('plugin:updater|download');
+  expect(await calls(page)).not.toContain('prepare_for_update');
+});
+
+test('review portable builds disable update checks entirely', async ({ page }) => {
+  await mockDesktop(page, {
+    support: { supported: false, can_check: false, kind: 'portable' },
+    update: null,
+  });
+  const about = await openSettings(page);
+  await expect(about).toContainText('独立程序不支持自动安装更新');
   await expect(about.getByRole('button', { name: '检查更新' })).toHaveCount(0);
   expect(await calls(page)).not.toContain('plugin:updater|check');
 });

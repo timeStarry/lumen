@@ -23,11 +23,13 @@ export default function CullReview(props: {
   rejects: Asset[];
   /** Network-storage photos cannot be moved to the Trash. */
   canTrash: boolean;
+  /** True when the library sits on a removable drive without a system Recycle Bin. */
+  removable?: boolean;
   busy: boolean;
   onBack: () => void;
   onExport: (ids: string[]) => void;
   onExportOriginal?: (ids: string[]) => void;
-  onTrash: (review: TrashReview) => void;
+  onTrash: (review: TrashReview, permanent?: boolean) => void;
 }) {
   let back!: HTMLButtonElement;
   const [confirmation, setConfirmation] = createSignal<string>();
@@ -127,7 +129,9 @@ export default function CullReview(props: {
             </h3>
             <p>
               {props.canTrash
-                ? `仅移走本轮仍标为淘汰的文件。${review().paired ? '配对的 RAW 与 JPEG 一起移动。' : ''}移到系统废纸篓后可以撤销。`
+                ? props.removable
+                  ? `仅删除本轮仍标为淘汰的文件。${review().paired ? '配对的 RAW 与 JPEG 一起删除。' : ''}移动磁盘不支持系统回收站，删除后无法恢复。`
+                  : `仅移走本轮仍标为淘汰的文件。${review().paired ? '配对的 RAW 与 JPEG 一起移动。' : ''}移到系统废纸篓后可以撤销。`
                 : '淘汰标记保留在图片库，原片留在网络位置。'}
             </p>
             <Show
@@ -150,7 +154,7 @@ export default function CullReview(props: {
                       disabled={!props.rejects.length || props.busy}
                       onClick={() => setConfirmation(targets())}
                     >
-                      移到废纸篓…
+                      {props.removable ? '永久删除…' : '移到废纸篓…'}
                     </Button>
                   }
                 >
@@ -160,10 +164,12 @@ export default function CullReview(props: {
                     onClick={() => {
                       if (confirmation() !== targets()) return;
                       setConfirmation(undefined);
-                      props.onTrash(review());
+                      props.onTrash(review(), !!props.removable);
                     }}
                   >
-                    确认移走 {review().files} 个文件
+                    {props.removable
+                      ? `确认永久删除 ${review().files} 个文件（无法恢复）`
+                      : `确认移走 ${review().files} 个文件`}
                   </Button>
                   <Button variant="ghost" onClick={() => setConfirmation(undefined)}>
                     取消

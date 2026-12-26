@@ -25,8 +25,14 @@ export { parseInlineRuns, parseReleaseNotes, type InlineRun, type ReleaseNoteBlo
 
 const GITHUB_URL = 'https://github.com/timeStarry/lumen';
 
+function releaseDownloadUrl(version?: string): string {
+  return version
+    ? `${GITHUB_URL}/releases/tag/v${version.replace(/^v/, '')}`
+    : `${GITHUB_URL}/releases/latest`;
+}
+
 const UNSUPPORTED_COPY: Record<UnsupportedReason, string> = {
-  portable: '独立程序不支持自动更新，请从 Release 页面下载新版本。',
+  portable: '独立程序不支持自动安装更新，请从 Release 页面下载新版本。',
   development: '开发构建不检查更新。',
   unsupported_platform: '当前平台暂未提供安装包更新。',
   browser: '浏览器演示不检查更新。',
@@ -103,6 +109,10 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
   );
   onCleanup(() => clearTimeout(copyTimer));
 
+  const canInstall = () => {
+    state();
+    return updates.canInstall();
+  };
   const unsupported = () => {
     const current = state();
     return current.kind === 'unsupported' ? current.reason : null;
@@ -182,7 +192,14 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
                 data-setting-id="about-update-status"
                 title="版本状态"
                 description={
-                  <Show when={result()} fallback="通过官方通道获取安全更新">
+                  <Show
+                    when={result()}
+                    fallback={
+                      canInstall()
+                        ? '通过官方通道获取安全更新'
+                        : '当前为独立便携版，可检查新版本；更新需前往 Release 页面下载，或改用安装版启用一键升级。'
+                    }
+                  >
                     {(current) => (
                       <SolidSwitch>
                         <Match when={current().kind === 'up-to-date' && current()}>
@@ -236,7 +253,11 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
                           description={
                             <div class="update-about-desc">
                               <span>
-                                {parsed().headline || '请先保存编辑。安装前会检查文件写入并暂停后台索引。'}
+                                {available().manualOnly
+                                  ? parsed().headline ||
+                                    '独立便携版请前往 Release 页面下载新版本，或改用安装版启用一键升级。'
+                                  : parsed().headline ||
+                                    '请先保存编辑。安装前会检查文件写入并暂停后台索引。'}
                               </span>
                               <Show when={available().error}>
                                 <span class="update-note error" role="alert">
@@ -252,13 +273,31 @@ export function AboutPanel(props: { system?: Record<string, unknown> }) {
                                   更新内容
                                 </Button>
                               </Show>
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                onClick={() => void updates.install()}
+                              <Show
+                                when={available().manualOnly}
+                                fallback={
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    onClick={() => void updates.install()}
+                                  >
+                                    {available().restartOnly ? '重新启动' : '立即重启安装'}
+                                  </Button>
+                                }
                               >
-                                {available().restartOnly ? '重新启动' : '立即重启安装'}
-                              </Button>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  icon="external-link"
+                                  onClick={() =>
+                                    void openProjectUrl(releaseDownloadUrl(available().version)).catch(
+                                      () => {},
+                                    )
+                                  }
+                                >
+                                  前往下载
+                                </Button>
+                              </Show>
                             </div>
                           }
                         />
@@ -449,13 +488,31 @@ export function UpdatePrompt() {
                           更新内容
                         </Button>
                       </Show>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        onClick={() => void updates.install()}
+                      <Show
+                        when={available().manualOnly}
+                        fallback={
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => void updates.install()}
+                          >
+                            {available().restartOnly ? '重新启动' : '立即重启安装'}
+                          </Button>
+                        }
                       >
-                        {available().restartOnly ? '重新启动' : '立即重启安装'}
-                      </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          icon="external-link"
+                          onClick={() =>
+                            void openProjectUrl(releaseDownloadUrl(available().version)).catch(
+                              () => {},
+                            )
+                          }
+                        >
+                          前往下载
+                        </Button>
+                      </Show>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -519,9 +576,24 @@ export function UpdatePrompt() {
                   >
                     稍后
                   </Button>
-                  <Button variant="primary" onClick={() => void updates.install()}>
-                    {restartOnly() ? '重新启动' : '立即重启安装'}
-                  </Button>
+                  <Show
+                    when={available()?.manualOnly}
+                    fallback={
+                      <Button variant="primary" onClick={() => void updates.install()}>
+                        {restartOnly() ? '重新启动' : '立即重启安装'}
+                      </Button>
+                    }
+                  >
+                    <Button
+                      variant="primary"
+                      icon="external-link"
+                      onClick={() =>
+                        void openProjectUrl(releaseDownloadUrl(version())).catch(() => {})
+                      }
+                    >
+                      前往下载
+                    </Button>
+                  </Show>
                 </>
               </Match>
               <Match when={state().kind === 'downloading' && state()}>

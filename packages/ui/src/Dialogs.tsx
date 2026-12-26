@@ -1,12 +1,13 @@
 import { For, Show, createSignal, createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
-import { chooseDirectory, desktop, execute } from './api';
+import { chooseDirectory, desktop, execute, listVolumes } from './api';
 import {
   errorMessage,
   type Library,
   type StorageCheck,
   type StorageConfig,
+  type Volume,
 } from './model';
-import { checkedConnection } from './workspace';
+import { checkedConnection, removableSourceForPath } from './workspace';
 import {
   readLastPairRawJpeg,
   readLibrarySyncPolicy,
@@ -176,6 +177,31 @@ export function LibraryDialog(props: {
   const locationMissing = () => (sourceType() === 'local' ? !localRoot().trim() : !sourceId());
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
+  const [volumes, setVolumes] = createSignal<Volume[]>([]);
+  onMount(() => {
+    if (!desktop) return;
+    void listVolumes()
+      .then((list) => setVolumes(list))
+      .catch(() => {});
+  });
+  const removableHint = () => {
+    if (sourceType() !== 'local') return null;
+    const root = localRoot().trim();
+    if (!root) return null;
+    const matchedPath = removableSourceForPath(volumes(), root);
+    if (matchedPath) {
+      const vol = volumes().find((v) => v.path === matchedPath);
+      const label = vol?.name ? `${vol.name} (${matchedPath.replace(/[\\/]+$/, '')})` : matchedPath;
+      return { label, path: root };
+    }
+    if (props.existing?.removable && root.replace(/[\\/]+$/, '') === props.existing.root.replace(/[\\/]+$/, '')) {
+      return {
+        label: props.existing.volume_label || props.existing.root,
+        path: root,
+      };
+    }
+    return null;
+  };
   async function browseLocal() {
     try {
       const path = await chooseDirectory('选择图片库文件夹');
@@ -336,6 +362,15 @@ export function LibraryDialog(props: {
                 </button>
               </div>
             </label>
+            <Show when={removableHint()}>
+              {(hint) => (
+                <Banner
+                  tone="warn"
+                  message={`此目录位于移动磁盘（${hint().label}）`}
+                  detail={`路径：${hint().path}。移动磁盘不支持系统回收站，删除照片时将提示永久删除且无法恢复。`}
+                />
+              )}
+            </Show>
           </Show>
         </Show>
         <Show when={!desktop && !props.existing}>

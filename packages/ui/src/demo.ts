@@ -663,6 +663,7 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
         // The browser catalog has no filesystem pairs.
         return !Array.isArray(group) || group.length !== 1 || group[0] !== id;
       }))) throw new Error('E_CONFLICT: 照片清单已变化，请重新核对。');
+      const permanent = params.permanent === true;
       const trashed: string[] = [];
       const failed = [];
       const tokens: Record<string, string> = {};
@@ -673,13 +674,15 @@ export async function demoCommand<T>(command: string, params: Record<string, unk
           failed.push({ id, message: 'E_CONFLICT: 淘汰标记已更改，已保留该文件。' });
           continue;
         }
-        const token = String(++trashSequence);
-        tokens[id] = token;
-        browserTrash.set(id, { asset: target, token });
+        if (!permanent) {
+          const token = String(++trashSequence);
+          tokens[id] = token;
+          browserTrash.set(id, { asset: target, token });
+        }
         assets.delete(id);
         trashed.push(id);
       }
-      result = { trashed, tokens, failed };
+      result = { trashed, tokens, failed, ...(permanent ? { permanent: true } : {}) };
       break;
     }
     case 'asset.restore': {

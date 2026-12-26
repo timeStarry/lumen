@@ -299,6 +299,7 @@ impl From<anyhow::Error> for CommandError {
             "E_UNSUPPORTED_CODEC",
             "E_UNSUPPORTED",
             "E_NOT_FOUND",
+            "E_REMOVABLE_TRASH",
             "E_TRASH",
             "E_RECOVERY",
             "E_REMOTE",
@@ -2571,38 +2572,7 @@ fn detect_removable_library_mount(
     root: &str,
     online: bool,
 ) -> (bool, Option<String>, Option<String>) {
-    let path = Path::new(root);
-    let components: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
-            _ => None,
-        })
-        .collect();
-    if components.len() >= 2 && matches!(components[0].as_str(), "Volumes" | "media" | "mnt") {
-        let mount_base = Path::new("/").join(&components[0]);
-        let volume_label = components[1].clone();
-        let relative: PathBuf = components[2..].iter().collect();
-        let relocatable = if !online && !relative.as_os_str().is_empty() && mount_base.is_dir() {
-            fs::read_dir(&mount_base)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .take(64)
-                .filter_map(|entry| {
-                    let candidate = entry.path().join(&relative);
-                    candidate
-                        .is_dir()
-                        .then(|| candidate.to_string_lossy().into_owned())
-                })
-                .next()
-        } else {
-            None
-        };
-        return (true, Some(volume_label), relocatable);
-    }
-    (false, None, None)
+    neb_core::recycle::detect_removable_mount(Path::new(root), online)
 }
 
 fn location_of(source: &StorageConfig) -> neb_core::Location {

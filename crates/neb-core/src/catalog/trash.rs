@@ -32,8 +32,18 @@ impl Core {
         ids: &[String],
         only_rejected: bool,
         reviewed: Option<&HashMap<String, Vec<String>>>,
+        permanent: bool,
     ) -> Result<Value> {
-        self.trash_with(ids, &SYSTEM, only_rejected, reviewed)
+        if permanent {
+            self.trash_permanent_with(
+                ids,
+                crate::recycle::permanent_delete,
+                only_rejected,
+                reviewed,
+            )
+        } else {
+            self.trash_with(ids, &SYSTEM, only_rejected, reviewed)
+        }
     }
 
     pub(super) fn restore_assets(
@@ -199,6 +209,103 @@ impl Core {
             }
         }
         Ok(landed.as_deref().and_then(crate::recycle::operation_id))
+    }
+
+    fn trash_permanent_with(
+        &self,
+        ids: &[String],
+        remove_file: fn(&Path) -> Result<()>,
+        only_rejected: bool,
+        reviewed: Option<&HashMap<String, Vec<String>>>,
+    ) -> Result<Value> {
+        if let Some(snapshot) = reviewed {
+            ensure!(
+                snapshot.len() == ids.len()
+                    && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+                    && ids.iter().all(|id| snapshot.get(id).is_some_and(|files| {
+                        (1..=2).contains(&files.len())
+                            && files.contains(id)
+                            && files.iter().all(|file| !file.is_empty())
+                            && (files.len() == 1 || files[0] != files[1])
+                    })),
+                "E_INVALID: Each reviewed photo must include its own ID and at most one companion"
+            );
+        }
+        let mut trashed = Vec::new();
+        let mut failed = Vec::new();
+        for group in self.trash_groups(ids)? {
+            if let Some(snapshot) = reviewed {
+                let changed = group.iter().any(|item| {
+                    snapshot.get(&item.id).is_some_and(|files| {
+                        files.len() != group.len()
+                            || group.iter().any(|actual| !files.contains(&actual.id))
+                    })
+                });
+                if changed {
+                    for item in group.iter().filter(|item| snapshot.contains_key(&item.id)) {
+                        failed.push(json!({
+                            "id": item.id,
+                            "message": "E_CONFLICT: 配对文件已变化，原片已保留。请刷新图库并核对文件。"
+                        }));
+                    }
+                    continue;
+                }
+            }
+            if let Err(error) = group.iter().try_for_each(Original::preflight) {
+                for original in group {
+                    failed.push(json!({"id": original.id, "message": format!("{error:#}")}));
+                }
+                continue;
+            }
+            for original in &group {
+                match self.trash_one_permanent(
+                    original,
+                    remove_file,
+                    only_rejected.then_some(group.as_slice()),
+                ) {
+                    Ok(()) => trashed.push(original.id.clone()),
+                    Err(error) => {
+                        failed.push(json!({"id": original.id, "message": format!("{error:#}")}))
+                    }
+                }
+            }
+        }
+        Ok(json!({"trashed": trashed, "failed": failed, "tokens": {}, "permanent": true}))
+    }
+
+    fn trash_one_permanent(
+        &self,
+        original: &Original,
+        remove_file: fn(&Path) -> Result<()>,
+        rejected_group: Option<&[Original]>,
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(group) = rejected_group {
+            let mut read = tx.prepare_cached("SELECT flag FROM assets WHERE id=?1")?;
+            for member in group {
+                let flag: String = read.query_row([&member.id], |row| row.get(0))?;
+                ensure!(
+                    flag == "reject",
+                    "E_CONFLICT: 照片或配对原片的淘汰标记已更改，已保留该文件。请核对后再删除。"
+                );
+            }
+        }
+        ensure!(
+            Original::load(&tx, &original.id)? == *original,
+            "E_CONFLICT: 照片记录已更新，请刷新后重试。"
+        );
+        let changed = tx.execute(
+            "DELETE FROM assets WHERE id=?1 AND trashed_at IS NULL",
+            [&original.id],
+        )?;
+        ensure!(changed == 1, "E_CONFLICT: 照片已移除或已在废纸篓中。");
+        original.check_source_metadata()?;
+        remove_file(&original.path)?;
+        tx.commit().context(
+            "E_RECOVERY: 原片已从磁盘永久删除，但图片库未能更新。请点击“扫描更新”同步图片库。",
+        )?;
+        Ok(())
     }
 
     fn restore_with(

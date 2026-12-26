@@ -6,7 +6,13 @@ import {
   type Library,
   type TrashResult,
 } from '../model';
-import { trashPhotos, restorePhotos, trashSummary } from '../photo-actions';
+import {
+  isRemovableTrashError,
+  restorePhotos,
+  trashPhotos,
+  trashSummary,
+} from '../photo-actions';
+import type { PermanentDeleteRequest } from './PermanentDeleteDialog';
 import type { createSelection } from '../selection';
 import type { UndoEntry, UndoHistory } from '../undo';
 import type { ViewerSession } from './viewer-session';
@@ -107,6 +113,8 @@ interface TrashPort {
   busy: () => string;
   setBusy: (value: string) => void;
   error: (value: string) => void;
+  notice?: (value: string) => void;
+  confirmPermanent?: (request: PermanentDeleteRequest) => void;
   clear: () => void;
   history: UndoHistory;
   focus: (id: string) => void;
@@ -120,7 +128,31 @@ interface TrashPort {
 export function createTrashActions(port: TrashPort) {
   const canTrash = (item?: Asset) =>
     !!port.library() && !networkLibrary(port.library()) && (!item || !networkAsset(item));
-  async function trashSelection(ids = port.ids()) {
+
+  function describeSelection(
+    ids: string[],
+    companions: ReadonlyMap<string, string>,
+  ): { fileCount: number; paired: boolean; locationHint?: string } {
+    const files = new Set<string>();
+    let paired = false;
+    for (const id of ids) {
+      files.add(id);
+      const other = companions.get(id);
+      if (other) {
+        files.add(other);
+        paired = true;
+      }
+    }
+    const lib = port.library();
+    const locationHint = lib
+      ? lib.volume_label
+        ? `移动磁盘 · ${lib.volume_label} · ${lib.root}`
+        : `移动磁盘 · ${lib.root}`
+      : undefined;
+    return { fileCount: files.size, paired, locationHint };
+  }
+
+  async function runTrash(ids: string[], permanent: boolean) {
     if (!ids.length || port.busy()) return;
     if (!canTrash()) {
       port.error('网络位置的照片不能移到本机废纸篓。可按 X 标记淘汰。');
@@ -174,7 +206,11 @@ export function createTrashActions(port: TrashPort) {
     port.history.dismiss();
     port.cancelRead();
     batch(() => {
-      port.setBusy(`正在移到废纸篓（${ids.length} 张）…`);
+      port.setBusy(
+        permanent
+          ? `正在永久删除（${ids.length} 张）…`
+          : `正在移到废纸篓（${ids.length} 张）…`,
+      );
       port.setItems(before.filter((item) => !requested.has(item.id)));
       port.setTotal(Math.max(0, total - requested.size));
       port.setFileTotal(undefined);
@@ -182,20 +218,41 @@ export function createTrashActions(port: TrashPort) {
     });
     scrollTo(next);
 
-    const finish = reserveTrashUndo(port.history, ids);
+    const finish = permanent ? undefined : reserveTrashUndo(port.history, ids);
     const writing = (async () => {
       let result: TrashResult;
       try {
         await port.beforeWrite();
-        result = await trashPhotos(ids, { companions });
+        result = await trashPhotos(ids, { companions }, { permanent });
       } catch (error) {
         result = { trashed: [], failed: ids.map((id) => ({ id, message: errorMessage(error) })) };
       } finally {
         port.setBusy('');
       }
-      const summary = trashSummary(result);
+      if (!permanent && result.trashed.length === 0 && isRemovableTrashError(result) && port.confirmPermanent) {
+        finish?.();
+        if (current()) {
+          batch(() => {
+            port.setItems(before);
+            port.setTotal(total);
+            port.setFileTotal(fileTotal);
+          });
+          focusBack(ids);
+        }
+        const meta = describeSelection(ids, companions);
+        port.confirmPermanent({
+          ids,
+          fileCount: meta.fileCount,
+          paired: meta.paired,
+          locationHint: meta.locationHint,
+          confirm: () => runTrash(ids, true),
+        });
+        return;
+      }
+      const summary = trashSummary(result, permanent);
       if (summary.error) port.error(summary.error);
-      finish(result, async (restored) => {
+      else if (permanent && summary.notice) port.notice?.(summary.notice);
+      finish?.(result, async (restored) => {
         await refresh();
         focusBack(restored);
       });
@@ -213,6 +270,34 @@ export function createTrashActions(port: TrashPort) {
       await refresh();
     })();
     await writing;
+  }
+
+  async function trashSelection(ids = port.ids()) {
+    if (!ids.length || port.busy()) return;
+    if (!canTrash()) {
+      port.error('网络位置的照片不能移到本机废纸篓。可按 X 标记淘汰。');
+      return;
+    }
+    const lib = port.library();
+    if (lib?.removable && port.confirmPermanent) {
+      const before = port.items().slice();
+      const companions = port.selection.fullCompanions() ?? snapshotCompanions(before);
+      const requested = new Set(ids);
+      if (before.some((item) => requested.has(item.id) && !canTrash(item))) {
+        port.error('所选照片中含有网络位置的文件，已保留全部原片。');
+        return;
+      }
+      const meta = describeSelection(ids, companions);
+      port.confirmPermanent({
+        ids: [...ids],
+        fileCount: meta.fileCount,
+        paired: meta.paired,
+        locationHint: meta.locationHint,
+        confirm: () => runTrash([...ids], true),
+      });
+      return;
+    }
+    await runTrash(ids, false);
   }
   return { canTrash, trashSelection };
 }

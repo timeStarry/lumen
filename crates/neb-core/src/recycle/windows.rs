@@ -9,15 +9,15 @@ use windows::core::{ComObject, HSTRING, PCWSTR};
 use windows::Win32::{
     Foundation::{HANDLE, RPC_E_CHANGED_MODE},
     Storage::FileSystem::{
-        GetDriveTypeW, GetFileInformationByHandle, GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        GetDriveTypeW, GetFileInformationByHandle, GetVolumeInformationW, GetVolumePathNameW,
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     },
     System::{
         Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
             COINIT_APARTMENTTHREADED,
         },
-        WindowsProgramming::DRIVE_FIXED,
+        WindowsProgramming::{DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_REMOVABLE},
     },
     UI::Shell::{
         FOLDERID_RecycleBinFolder, FileOperation, IFileOperation, IFileOperationProgressSink,
@@ -68,12 +68,108 @@ fn require_fixed_volume(path: &Path) -> Result<()> {
     // null-terminated volume root on success.
     unsafe {
         GetVolumePathNameW(&name, &mut volume)?;
+        let drive_type = GetDriveTypeW(PCWSTR(volume.as_ptr()));
         ensure!(
-            GetDriveTypeW(PCWSTR(volume.as_ptr())) == DRIVE_FIXED,
-            "E_TRASH: 仅本地固定磁盘可安全回收，原片未移动。"
+            drive_type == DRIVE_FIXED,
+            if drive_type == DRIVE_REMOVABLE {
+                "E_REMOVABLE_TRASH: 此文件位于移动磁盘（无系统回收站），原片未移动。"
+            } else {
+                "E_REMOVABLE_TRASH: 当前磁盘不支持系统回收站，原片未移动。"
+            }
         );
     }
     Ok(())
+}
+
+fn drive_letter_and_relative(path: &Path) -> Option<(u8, PathBuf)> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0].to_ascii_uppercase();
+        let rest = trimmed[2..].trim_start_matches(['\\', '/']);
+        return Some((drive, PathBuf::from(rest)));
+    }
+    None
+}
+
+fn volume_label_for_drive(drive: u8) -> Option<String> {
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    let mut name = [0u16; 261];
+    // SAFETY: root is NUL-terminated and name is a writable UTF-16 buffer.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut name),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let label = String::from_utf16_lossy(&name[..len]).trim().to_owned();
+    (!label.is_empty()).then_some(label)
+}
+
+fn format_drive_label(drive: u8, label: Option<String>) -> String {
+    let letter = drive as char;
+    match label {
+        Some(name) if !name.is_empty() => format!("{name} ({letter}:)"),
+        _ => format!("{letter}:"),
+    }
+}
+
+pub(super) fn detect_removable_mount_windows(
+    root: &Path,
+    online: bool,
+) -> (bool, Option<String>, Option<String>) {
+    if crate::is_network_path(&root.to_string_lossy()) {
+        return (false, None, None);
+    }
+    let Some((drive, relative)) = drive_letter_and_relative(root) else {
+        return (false, None, None);
+    };
+    let drive_root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: drive_root is a valid NUL-terminated drive root path.
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(drive_root.as_ptr())) };
+    if drive_type == DRIVE_REMOVABLE {
+        let label = format_drive_label(drive, volume_label_for_drive(drive));
+        return (true, Some(label), None);
+    }
+    if !online && drive_type == DRIVE_NO_ROOT_DIR {
+        let relocatable = if !relative.as_os_str().is_empty() {
+            (b'A'..=b'Z').find_map(|candidate_drive| {
+                if candidate_drive == drive {
+                    return None;
+                }
+                let cand_root = [candidate_drive as u16, b':' as u16, b'\\' as u16, 0];
+                // SAFETY: cand_root is a valid NUL-terminated drive root path.
+                let kind = unsafe { GetDriveTypeW(PCWSTR(cand_root.as_ptr())) };
+                if kind != DRIVE_REMOVABLE {
+                    return None;
+                }
+                let cand_path =
+                    PathBuf::from(format!("{}:\\", candidate_drive as char)).join(&relative);
+                cand_path
+                    .is_dir()
+                    .then(|| cand_path.to_string_lossy().into_owned())
+            })
+        } else {
+            None
+        };
+        if relocatable.is_some() {
+            return (true, Some(format!("{}:", drive as char)), relocatable);
+        }
+    }
+    (false, None, None)
 }
 
 struct Apartment;

@@ -132,12 +132,16 @@ import {
   originalExportSummary,
   resolveOriginalExportPlan,
   targetsForOriginalChoice,
+  isRemovableTrashError,
   trashPhotos,
   trashSummary,
   type OriginalExportPlan,
   type OriginalExportTarget,
 } from './photo-actions';
 import { afterRemoval, reserveTrashUndo } from './library/trash-actions';
+import PermanentDeleteDialog, {
+  type PermanentDeleteRequest,
+} from './library/PermanentDeleteDialog';
 import { snapshotCompanions, type TrashScope } from './library/trash-review';
 import { FolderBrowser, listFolder } from './folder-browser';
 import ContextMenu, { type ContextMenuState } from './ContextMenu';
@@ -167,6 +171,10 @@ export default function Viewer(props: {
   onCurrent?: (id: string) => void;
   /** Photos left the library (moved to the Trash or put back). */
   onTrashed?: () => void;
+  /** True when the photo's library sits on a removable drive without a system Recycle Bin. */
+  removable?: boolean;
+  /** Human-readable drive/path hint shown in the permanent-delete confirmation dialog. */
+  removableLocation?: string;
   /** Navigate to Settings -> AI & Super-Resolution packs (embedded viewer only). */
   onOpenAiSettings?: () => void;
 }) {
@@ -191,6 +199,7 @@ export default function Viewer(props: {
     return !loading() && shown?.id === id() ? shown : undefined;
   };
   const [error, setError] = createSignal('');
+  const [permanentDelete, setPermanentDelete] = createSignal<PermanentDeleteRequest | null>(null);
   const notice = createViewerNotice();
   const setNotice = notice.show;
   const [busy, setBusy] = createSignal('');
@@ -1041,7 +1050,7 @@ export default function Viewer(props: {
           ? [
               'separator' as const,
               {
-                label: '移到废纸篓',
+                label: props.removable ? '永久删除…' : '移到废纸篓',
                 icon: 'trash' as const,
                 shortcut: '⌘⌫',
                 danger: true,
@@ -2173,16 +2182,31 @@ export default function Viewer(props: {
     if (!photo || !expectedId || !eligible()) return;
     const companions = snapshotCompanions([photo]);
     cancelPulse();
+    if (props.removable) {
+      const fileCount = companions.has(expectedId) ? 2 : 1;
+      setPermanentDelete({
+        ids: [expectedId],
+        fileCount,
+        paired: companions.has(expectedId),
+        locationHint: props.removableLocation || (photo.path ? `移动磁盘 · ${photo.path}` : '移动磁盘'),
+        confirm: async () => {
+          await flushEditAndProceed(() => {
+            if (eligible()) return trash([expectedId], { companions }, true);
+          });
+        },
+      });
+      return;
+    }
     void flushEditAndProceed(() => {
       if (eligible()) return trash([expectedId], { companions });
     });
   }
   /** Preserve the order and folder context even when the last photo is removed. */
-  async function trash(targets: string[], scope: TrashScope) {
+  async function trash(targets: string[], scope: TrashScope, permanent = false) {
     if (!targets.length || busy()) return;
-    await closeGuard.track(movePhotos(targets, scope));
+    await closeGuard.track(movePhotos(targets, scope, permanent));
   }
-  async function movePhotos(targets: string[], scope: TrashScope) {
+  async function movePhotos(targets: string[], scope: TrashScope, permanent = false) {
     const before = ids().slice();
     const previous = slotId();
     const library = asset()?.library_id;
@@ -2196,25 +2220,65 @@ export default function Viewer(props: {
       setId(focus);
     };
     update(before.filter((item) => !requested.has(item)), next);
-    const finish = reserveTrashUndo(history, targets, before.length, props.session);
+    const finish = permanent ? undefined : reserveTrashUndo(history, targets, before.length, props.session);
     let result: Awaited<ReturnType<typeof trashPhotos>> | undefined;
-    await action(`正在移到废纸篓（${targets.length} 张）…`, async () => {
-      if (!(await viewerMarks.flush())) throw new Error('标记未保存，已取消移到废纸篓。');
-      result = await trashPhotos(targets, scope);
-    });
+    await action(
+      permanent
+        ? `正在永久删除（${targets.length} 张）…`
+        : `正在移到废纸篓（${targets.length} 张）…`,
+      async () => {
+        if (!(await viewerMarks.flush())) {
+          throw new Error(permanent ? '标记未保存，已取消删除。' : '标记未保存，已取消移到废纸篓。');
+        }
+        result = await trashPhotos(targets, scope, { permanent });
+      },
+    );
     if (!result) {
-      finish();
+      finish?.();
       const message = error();
       update(before, previous);
       setError(message);
       return false;
     }
-    const summary = trashSummary(result);
+    if (!permanent && result.trashed.length === 0 && isRemovableTrashError(result)) {
+      finish?.();
+      update(before, previous);
+      setError('');
+      const files = new Set<string>();
+      let paired = false;
+      for (const target of targets) {
+        files.add(target);
+        if (scope.onlyRejected) {
+          for (const m of scope.members.get(target) ?? []) {
+            files.add(m);
+            if (m !== target) paired = true;
+          }
+        } else {
+          const other = scope.companions.get(target);
+          if (other) {
+            files.add(other);
+            paired = true;
+          }
+        }
+      }
+      const photoPath = asset()?.path;
+      setPermanentDelete({
+        ids: [...targets],
+        fileCount: files.size,
+        paired,
+        locationHint: props.removableLocation || (photoPath ? `移动磁盘 · ${photoPath}` : '移动磁盘'),
+        confirm: async () => {
+          await trash(targets, scope, true);
+        },
+      });
+      return false;
+    }
+    const summary = trashSummary(result, permanent);
     const gone = new Set(result.trashed);
     const current = id();
     const focus = !current || current === next ? previous : current;
     update(before.filter((each) => !gone.has(each)), afterRemoval(before, focus, gone));
-    finish(result, async (restored) => {
+    finish?.(result, async (restored) => {
       if (browser === folder()) {
         const visible = new Set([...ids(), ...restored]);
         const back = before.filter((each) => visible.has(each));
@@ -2226,6 +2290,7 @@ export default function Viewer(props: {
       await librarySynced(library);
     });
     if (summary.error) setError(summary.error);
+    else if (permanent && summary.notice) setNotice(summary.notice);
     if (scope.onlyRejected && result.failed.length) {
       const refreshed = await viewerMarks.refreshFlags(result.failed.map((item) => item.id));
       if (!refreshed) setError(`${summary.error} 部分标记未能刷新，请重新打开核对。`);
@@ -3614,6 +3679,7 @@ export default function Viewer(props: {
           picks={picks()}
           rejects={rejects()}
           canTrash={!rejects().some(networkAsset)}
+          removable={props.removable}
           busy={!!busy()}
           onBack={() => {
             setReview(false);
@@ -3631,12 +3697,23 @@ export default function Viewer(props: {
             setExportTargets(targets);
           }}
           onExportOriginal={(targets) => void requestViewerOriginalExport(targets)}
-          onTrash={(reviewed) => {
+          onTrash={(reviewed, permanent) => {
             setReview(false);
             container.focus({ preventScroll: true });
-            void trash(reviewed.ids, reviewed);
+            void trash(reviewed.ids, reviewed, !!permanent);
           }}
         />
+      </Show>
+      <Show when={permanentDelete()}>
+        {(req) => (
+          <PermanentDeleteDialog
+            request={req()}
+            onClose={() => {
+              setPermanentDelete(null);
+              container.focus({ preventScroll: true });
+            }}
+          />
+        )}
       </Show>
       <Show when={editOpen() && !loading() && asset() && asset()!.kind !== 'video'}>
         <EditPanel
