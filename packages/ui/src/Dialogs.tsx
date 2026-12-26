@@ -181,7 +181,9 @@ export function LibraryDialog(props: {
   onMount(() => {
     if (!desktop) return;
     void listVolumes()
-      .then((list) => setVolumes(list))
+      .then((list) => {
+        if (Array.isArray(list)) setVolumes(list);
+      })
       .catch(() => {});
   });
   const removableHint = () => {
